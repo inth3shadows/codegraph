@@ -45,6 +45,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a CodeGraph server could fail to record that it had finished catching up when another CodeGraph process read its lock file at that moment, so a second session in the same project waited half a minute before answering; the server now records it.
 - A fault in the native engine on one unusual file no longer stops indexing: that file is read by the fallback parser instead.
 - TypeScript: a canvas context taken straight off a project function that returns a canvas (`createCanvas().getContext('2d')!`) is no longer linked to the project's only method of the name called on it. (#3608)
+- Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
+- TypeScript: a local set by a method call on a const imported from another file (`const parent = client.create()`) now takes the type that method returns, as it already did for a parameter or a const of the same file, so calls on it link to the right method. (#3572)
 
 
 ## [1.6.7] - 2026-11-30

@@ -12218,8 +12218,8 @@ function rustLibModule(crateDir: string, context: ResolutionContext): RustModule
  * glob's view of `m` from outside it: only a module `m` declares `pub`, or
  * passes on with a `pub use`.
  */
-function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, depth = 0, publicOnly = false): RustModule | null {
-  if (m.choices) return rustCfgChoice(m.choices.map((c) => rustSubmodule(c, name, context, depth, publicOnly)).filter((c) => c !== null));
+function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, depth = 0, publicOnly = false, walk?: RustWalk): RustModule | null {
+  if (m.choices) return rustCfgChoice(m.choices.map((c) => rustSubmodule(c, name, context, depth, publicOnly, walk)).filter((c) => c !== null));
   const dir = rustJoin(m.dir, name);
   const layout = rustUsesOf(m.file, context);
   // A `mod name;` without `pub` keeps the name to `m` and the modules in it.
@@ -12241,12 +12241,47 @@ function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, 
     if (context.fileExists(file)) return { file, dir, block: null, root: false };
   }
   if (depth >= 8) return null;
-  for (const p of layout.paths.get(name) ?? []) {
+  const paths = layout.paths.get(name);
+  if (!paths) return null;
+  // Only here can a lookup lead back to itself, so only here is it kept (RustWalk).
+  let table = walk;
+  let key: string | null | undefined;
+  let found: RustModule | null = null;
+  for (const p of paths) {
     if (p.scope || (publicOnly && !p.pub) || rustBlockAt(layout.blocks, p.at) !== m.block) continue;
-    const passed = rustWalkModules(p.segs, m, context, depth + 1);
-    if (passed !== null && passed !== 'outside') return passed;
+    if (key === undefined) {
+      table ??= new Map();
+      key = depth > 0 ? `s\0${rustWalkKey(m)}\0${name}\0${depth}\0${publicOnly ? 1 : 0}` : null;
+      const hit = key === null ? undefined : table.get(key);
+      if (hit !== undefined) return hit;
+    }
+    const passed = rustWalkModules(p.segs, m, context, depth + 1, true, table);
+    if (passed !== null && passed !== 'outside') {
+      found = passed;
+      break;
+    }
   }
-  return null;
+  if (key) table!.set(key, found);
+  return found;
+}
+
+/**
+ * The lookups one walk of a `use` path has made that can lead back to
+ * themselves, by module, name and depth (rustWalkKey): the `use`s that pass a
+ * name on (rustSubmodule) and the globs a walk looks a first segment up in
+ * (rustGlobbedSubmodule). Each answers the same whenever it is asked again, so
+ * it is made once. A path that starts with the name it brings in — rustfmt's
+ * import tests write `use a::{d, e, b, a, f};`, `use g::a;`, `use h::{a};` —
+ * looks itself up through every such `use` at every depth down to the cut, and
+ * without this the walk was those `use`s to the eighth power. Made only when a
+ * walk reaches such a lookup; one at depth 0 is asked once a segment of the
+ * path, so it is not kept.
+ */
+type RustWalk = Map<string, RustModule | null>;
+
+/** A module, not a choice of cfg alternatives, as a key of the walk's lookups: everything a lookup in it reads of it. */
+function rustWalkKey(m: RustModule): string {
+  return `${m.file}\0${m.dir}\0${m.block?.open ?? -1}\0${m.root ? 1 : 0}\0${m.alt ?? ''}`;
 }
 
 /**
@@ -12265,9 +12300,11 @@ function rustGlobbedSubmodule(
   depth: number,
   publicOnly: boolean,
   seen: Set<string>,
+  walk?: RustWalk,
+  first = false,
 ): RustModule | null {
   if (m.choices) {
-    return rustCfgChoice(m.choices.map((c) => rustGlobbedSubmodule(c, name, context, depth, publicOnly, seen)).filter((c) => c !== null));
+    return rustCfgChoice(m.choices.map((c) => rustGlobbedSubmodule(c, name, context, depth, publicOnly, seen, walk)).filter((c) => c !== null));
   }
   if (depth >= 8) return null;
   const layout = rustUsesOf(m.file, context);
@@ -12275,17 +12312,29 @@ function rustGlobbedSubmodule(
   const key = `${m.file}\0${m.block?.open ?? -1}\0${name}\0${publicOnly ? 1 : 0}`;
   if (seen.has(key)) return null;
   seen.add(key);
+  // The lookup a walk starts with a set of its own (`first`) answers the same
+  // each time it is asked: below depth 0 it is kept (RustWalk).
+  let table = walk;
+  let kept: string | null | undefined;
+  let found: RustModule | null = null;
   for (const g of layout.globPaths) {
     if (g.scope || (publicOnly && !g.pub) || rustBlockAt(layout.blocks, g.at) !== m.block) continue;
-    const globbed = rustWalkModules(g.segs, m, context, depth + 1, false);
+    if (kept === undefined) {
+      table ??= new Map();
+      kept = first && depth > 0 ? `g\0${rustWalkKey(m)}\0${name}\0${depth}` : null;
+      const hit = kept === null ? undefined : table.get(kept);
+      if (hit !== undefined) return hit;
+    }
+    const globbed = rustWalkModules(g.segs, m, context, depth + 1, false, table);
     if (globbed === null || globbed === 'outside') continue;
     // What a glob brings in is what its module lets `m` see: all of it from inside.
     const outside = !rustModuleWithin(m, globbed, context);
-    const found = rustSubmodule(globbed, name, context, depth + 1, outside) ??
-      rustGlobbedSubmodule(globbed, name, context, depth + 1, outside, seen);
-    if (found) return found;
+    found = rustSubmodule(globbed, name, context, depth + 1, outside, table) ??
+      rustGlobbedSubmodule(globbed, name, context, depth + 1, outside, seen, table);
+    if (found) break;
   }
-  return null;
+  if (kept) table!.set(kept, found);
+  return found;
 }
 
 /** One module for the cfg alternatives `mods`; null for none. */
@@ -12322,7 +12371,14 @@ function rustSuperModule(m: RustModule, context: ResolutionContext): RustModule 
  * finds no module the project holds. Without `globs`, a first segment that
  * only a glob of `from` brings in is none.
  */
-function rustWalkModules(segs: readonly string[], from: RustModule, context: ResolutionContext, depth = 0, globs = true): RustModule | 'outside' | null {
+function rustWalkModules(
+  segs: readonly string[],
+  from: RustModule,
+  context: ResolutionContext,
+  depth = 0,
+  globs = true,
+  walk?: RustWalk,
+): RustModule | 'outside' | null {
   const [first, ...rest] = segs;
   if (first === undefined) return from;
   let at: RustModule | null;
@@ -12331,9 +12387,9 @@ function rustWalkModules(segs: readonly string[], from: RustModule, context: Res
   else if (first === 'super') at = rustSuperModule(from, context);
   else if (RUST_STD_ROOTS.has(first)) return 'outside';
   else {
-    at = rustSubmodule(from, first, context, depth);
+    at = rustSubmodule(from, first, context, depth, false, walk);
     // One a glob of `from` brings in: `gzip::write()` under `use super::*` (#3253).
-    if (at === null && globs) at = rustGlobbedSubmodule(from, first, context, depth, false, new Set());
+    if (at === null && globs) at = rustGlobbedSubmodule(from, first, context, depth, false, new Set(), walk, true);
     if (at === null) {
       const graph = rustCrateGraph(context);
       const own = rustCrateDirOf(from.file, graph);
@@ -12345,7 +12401,7 @@ function rustWalkModules(segs: readonly string[], from: RustModule, context: Res
   }
   for (const seg of rest) {
     if (at === null) return null;
-    at = seg === 'self' ? at : seg === 'super' ? rustSuperModule(at, context) : rustSubmodule(at, seg, context, depth);
+    at = seg === 'self' ? at : seg === 'super' ? rustSuperModule(at, context) : rustSubmodule(at, seg, context, depth, false, walk);
   }
   return at;
 }
@@ -25134,6 +25190,8 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   AWAITED_TYPE_MEMO.delete(context);
   AWAITED_FILES.delete(context);
   TS_IMPORTED_TYPE_FILES.delete(context);
+  TS_IMPORTED_CONSTS.delete(context);
+  TS_IMPORTED_CONST_NODES.delete(context);
   TS_NAMED_CLASSES.delete(context);
   TS_AMBIENT_MODULE_FILES.delete(context);
   TS_GLOBAL_SCOPES.delete(context);
@@ -27309,7 +27367,7 @@ function jsReceiverBindingReading(receiver: string, ref: UnresolvedRef, context:
  * reading consulted, for a sync to re-open the answer when one of them
  * changes (`typeFrom`).
  */
-type JsReadElsewhere = JsBindingReading & { file: string; language: Language; bound: number; from: string[] };
+type JsReadElsewhere = JsBindingReading & { file: string; language: Language; bound: number; from: string[]; via?: string };
 
 /**
  * Where the `(`, `[` or `{` at `open` closes in `code`, counting only those
@@ -27774,7 +27832,8 @@ export function jsReceiverTypeFile(receiver: string, ref: UnresolvedRef, context
   if (!reading) return jsOutsideValueBinding(receiver, ref, context)?.from;
   const decl: GoReceiverDecl = {};
   if (inferLocalReceiverType(receiver, ref, context, decl) && decl.line !== undefined && decl.line >= reading.bound) return undefined;
-  return reading.file !== ref.filePath ? reading.file : reading.from[0];
+  // Through a const the file imports, the const's file decides the receiver (#3572).
+  return reading.via ?? (reading.file !== ref.filePath ? reading.file : reading.from[0]);
 }
 
 /**
@@ -28093,7 +28152,8 @@ function jsDeclaredFunctionParameterReading(
 }
 
 /** A type as a file of the project writes it (`raw`, on `line` of `file`, read as `language`), and every file the reading looked at (`from`); `args` when a declaration wrote it with type arguments, which `raw` leaves out. */
-type TsTypeRead = { raw: string; file: string; language: Language; line: number; from: string[]; args?: boolean };
+/** `via`: the file of a const the file imports that the reading went through (#3572). */
+type TsTypeRead = { raw: string; file: string; language: Language; line: number; from: string[]; args?: boolean; via?: string };
 
 /** Per context: `<file>\0<start line>\0<name>` → tsReturnedType's answer. */
 const TS_RETURNED_TYPES = new WeakMap<ResolutionContext, Map<string, TsTypeRead | null>>();
@@ -28233,25 +28293,86 @@ function tsValueType(file: JsScopeFile, at: number, where: UnresolvedRef, contex
   // the class's one static method of the name says it returns (#2946).
   if (!site && /^[A-Z]/.test(head!)) {
     const cls = tsNamedType(head!, { filePath: where.filePath, language: where.language, id: '' }, where, context);
-    if (!cls || cls === 'outside' || cls.kind !== 'class') return null;
-    const read = tsStaticReturnedType(cls, member!, where, context);
-    return read && { ...read, from: [...read.from, cls.filePath] };
+    if (cls && cls !== 'outside' && cls.kind === 'class') {
+      const read = tsStaticReturnedType(cls, member!, where, context);
+      return read && { ...read, from: [...read.from, cls.filePath] };
+    }
+    // `API.create()` on a const the file imports is read as one (#3572).
+    if (!jsFileImportsName(head!, where, context)) return null;
   }
-  const reading = site ? jsBindingReading(head!, site, file) : null;
+  // A const the file imports is typed where it is declared (#3572).
+  const imported = site ? null : jsImportedConstReading(head!, at + lead, file, where, context);
+  const reading = site ? jsBindingReading(head!, site, file) : imported?.reading ?? null;
   if (!reading) return null;
+  const there = imported?.there ?? where;
+  // What the reading stands on includes the const's own file (#3572).
+  const viaConst = (r: TsTypeRead | null): TsTypeRead | null =>
+    r && imported ? { ...r, from: [...r.from, there.filePath], via: r.via ?? there.filePath } : r;
   const typeName = reading.raw.replace(/\s*<[\s\S]*$/, '');
-  const owner = tsNamedType(typeName, { filePath: where.filePath, language: where.language, id: '' }, where, context);
+  const owner = tsNamedType(typeName, { filePath: there.filePath, language: there.language, id: '' }, there, context);
   if (owner === 'outside') return null;
   if (owner?.kind === 'class') {
-    const methods = tsClassMethods(owner, member!, where, context, 0);
+    const methods = tsClassMethods(owner, member!, there, context, 0);
     const args = tsTopLevelParts(code.slice(open + 1, close));
     if (methods.length === 1 && tsReturnsItsArgument(methods[0]!, context) && args && args.length === 1) {
       const inner = tsValueType(file, open + 1, where, context, walk, false);
-      return inner && { ...inner, from: [...inner.from, owner.filePath, methods[0]!.filePath] };
+      return viaConst(inner && { ...inner, from: [...inner.from, owner.filePath, methods[0]!.filePath] });
     }
   }
   // `recv.make()`: what the one declaration of `make` on recv's type says it returns (#3422).
-  return tsMemberReturnedType(typeName, owner, member!, where, context);
+  return viaConst(tsMemberReturnedType(typeName, owner, member!, there, context));
+}
+
+/** Whether the file imports a binding of the name (importsBoundTo, not a pass over its imports). */
+function jsFileImportsName(name: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const mappings = context.getImportMappings?.(ref.filePath, ref.language);
+  return !!mappings && importsBoundTo(mappings, name).length > 0;
+}
+
+/** Per context: an imported const's node id → its reading where it is declared, or null (#3572). */
+const TS_IMPORTED_CONSTS = new WeakMap<ResolutionContext, Map<string, JsBindingReading | null>>();
+/** Per context: `<file>\0<name>` → the project const the file's import of the name is, or null (#3572). */
+const TS_IMPORTED_CONST_NODES = new WeakMap<ResolutionContext, Map<string, Node | null>>();
+
+/**
+ * What a `const` the file imports by name from a project module says its
+ * value is (jsBindingReading), read at its declaration in that module, with
+ * a ref located there for the names its type is written with (#3572). Null
+ * for anything else: a `let` or `var` the module may reassign, a const with
+ * nothing written that says its value, an import from outside the project.
+ */
+function jsImportedConstReading(
+  name: string, at: number, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext,
+): { reading: JsBindingReading; there: UnresolvedRef } | null {
+  let memo = TS_IMPORTED_CONSTS.get(context);
+  if (!memo) TS_IMPORTED_CONSTS.set(context, (memo = new Map()));
+  // What the file's import of the name resolves to is asked once per file and name.
+  const key = `${ref.filePath}\0${name}`;
+  let found = TS_IMPORTED_CONST_NODES.get(context)?.get(key);
+  if (found === undefined) {
+    let nodes = TS_IMPORTED_CONST_NODES.get(context);
+    if (!nodes) TS_IMPORTED_CONST_NODES.set(context, (nodes = new Map()));
+    found = null;
+    if (jsFileImportsName(name, ref, context)) {
+      const line = jsLineOf(file, at);
+      const resolved = context.resolveImport?.({ ...ref, referenceName: name, referenceKind: 'calls', line, column: at - file.lineStarts[line - 1]! });
+      const node = resolved ? context.getNodeById?.(resolved.targetNodeId) : undefined;
+      if (node && node.kind === 'constant' && node.qualifiedName === node.name && ESM_FAMILY.has(node.language)) found = node;
+    }
+    nodes.set(key, found);
+  }
+  const node = found;
+  if (!node) return null;
+  let reading = memo.get(node.id);
+  if (reading === undefined) {
+    // The declaring file is read once per const, not once per call on it.
+    const declared = jsScopeFile(node.filePath, context);
+    const site = declared && jsBindingAt(node.name, declared, (declared.lineStarts[node.startLine - 1] ?? declared.code.length) + node.startColumn);
+    reading = declared && site && site.kind === 'declaration' && /^const\b/.test(declared.code.slice(site.decl ?? site.at, (site.decl ?? site.at) + 6))
+      ? jsBindingReading(node.name, site, declared) : null;
+    memo.set(node.id, reading);
+  }
+  return reading && { reading, there: { ...ref, filePath: node.filePath, language: node.language, line: node.startLine, column: node.startColumn } };
 }
 
 /**
@@ -28280,6 +28401,7 @@ function jsCallResultReading(
       language: read.language,
       bound: jsLineOf(file, site.at),
       from: [...new Set(read.from)].filter((f) => f !== ref.filePath),
+      ...(read.via ? { via: read.via } : {}),
     },
     from: valueAt,
   };
@@ -28576,7 +28698,8 @@ function jsLocalHoldsOutsideValue(
       if (read && !read.args && /^[A-Za-z_$][\w$]*$/.test(read.raw) && !JS_BUILT_INS.has(read.raw) && !TS_PRIMITIVE_TYPES.has(read.raw)) {
         const there: UnresolvedRef = { ...where, filePath: read.file, language: read.language };
         is = tsImportedTypeFile(read.raw, there, context) === undefined && isUndeclaredTypeName(read.raw, there, context);
-        if (is) inner.from = [read.file, ...read.from].find((f) => f !== where.filePath);
+        // Through an imported const, its file is the one a sync waits for (#3572).
+        if (is) inner.from = read.via ?? [read.file, ...read.from].find((f) => f !== where.filePath);
       }
     }
     if (inner.capped) {
