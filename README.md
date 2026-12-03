@@ -32,6 +32,9 @@
 >   `createCanvas().getContext('2d')` on a function declared to return `HTMLCanvasElement` or
 >   `OffscreenCanvas` no longer links the next call to the project's only method of that name
 >   (fork fix for upstream #3608, PR #3610).
+> - **A member call on an imported const has the member's type.** `const parent = client.create()`
+>   with `client` a typed const imported from another file now takes the type `create` returns, so
+>   `parent.extend()` links the right method (fork fix for upstream #3572, PR #3616).
 > - **TypeScript parses the way tsc reads it.** The TypeScript and TSX grammars come from our
 >   own fork, [inth3shadows/tree-sitter-typescript](https://github.com/inth3shadows/tree-sitter-typescript)
 >   v0.25.2 (`tree-sitter-typescript-next` on crates.io and npm), which its CI checks against tsc.
