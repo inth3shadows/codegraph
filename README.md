@@ -28,6 +28,10 @@
 > - **An import type's `default` is the module's default export.** `import("./m").default` links
 >   that module's default export (including `export { X as default }`), never a default forwarded
 >   by `export *` or a property named `default` (fork fix).
+> - **A canvas context chained on a project factory takes no project method.**
+>   `createCanvas().getContext('2d')` on a function declared to return `HTMLCanvasElement` or
+>   `OffscreenCanvas` no longer links the next call to the project's only method of that name
+>   (fork fix for upstream #3608, PR #3610).
 > - **TypeScript parses the way tsc reads it.** The TypeScript and TSX grammars come from our
 >   own fork, [inth3shadows/tree-sitter-typescript](https://github.com/inth3shadows/tree-sitter-typescript)
 >   v0.25.2 (`tree-sitter-typescript-next` on crates.io and npm), which its CI checks against tsc.
