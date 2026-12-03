@@ -44,6 +44,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `codegraph index` now works while your agent's CodeGraph server is running without the shared daemon (with `CODEGRAPH_NO_DAEMON=1`, or when the daemon could not start): the server steps aside for the rebuild and picks up the rebuilt index when it is done, where before the rebuild was refused until that session ended; the same now holds for a project your agent reached by `projectPath`, such as a sub-project of a workspace, while every other project keeps answering.
 - On Windows a CodeGraph server could fail to record that it had finished catching up when another CodeGraph process read its lock file at that moment, so a second session in the same project waited half a minute before answering; the server now records it.
 - A fault in the native engine on one unusual file no longer stops indexing: that file is read by the fallback parser instead.
+- TypeScript: a canvas context taken straight off a project function that returns a canvas (`createCanvas().getContext('2d')!`) is no longer linked to the project's only method of the name called on it. (#3608)
 
 
 ## [1.6.7] - 2026-11-30
