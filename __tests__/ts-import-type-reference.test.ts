@@ -41,6 +41,66 @@ function refs(cg: CodeGraph, file: string, name: string): string[] {
 }
 
 describe('TypeScript import types', () => {
+  it.each([
+    { extension: 'ts', decoy: false }, { extension: 'ts', decoy: true },
+    { extension: 'tsx', decoy: false }, { extension: 'tsx', decoy: true },
+  ])('excludes defaults from wildcard barrels in $extension (decoy $decoy)', async ({ extension, decoy }) => {
+    const cg = await indexed({
+      'src/named.ts': 'export class Other {}\nexport class Named { run(): void {} }\n// export { Other as default };\nexport { Named as default };\n',
+      'src/direct.ts': 'export default class Direct { run(): void {} }\n',
+      'src/star-named.ts': 'export * from "./named";\n',
+      'src/star-direct.ts': 'export * from "./direct";\n',
+      'src/explicit.ts': 'export { default } from "./named";\n',
+      ...(decoy ? { 'src/decoy.ts': 'export interface Options { default: string }\n' } : {}),
+      [`src/use.${extension}`]: [
+        'export interface Holder {',
+        '  named: import("./star-named").default;',
+        '  direct: typeof import("./star-direct").default;',
+        '  explicit: import("./explicit").default;',
+        '  own: import("./named").default;',
+        '}',
+        '',
+      ].join('\n'),
+    });
+    try {
+      expect(refs(cg, `src/use.${extension}`, 'named')).toEqual([]);
+      expect(refs(cg, `src/use.${extension}`, 'direct')).toEqual([]);
+      expect(refs(cg, `src/use.${extension}`, 'explicit')).toEqual(['src/named.ts:Named']);
+      expect(refs(cg, `src/use.${extension}`, 'own')).toEqual(['src/named.ts:Named']);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it.each(['ts', 'tsx'])('follows default exports and rejects missing defaults in %s', async (extension) => {
+    const cg = await indexed({
+      'src/service.ts': 'export default class Service { run(): void {} }\n',
+      'src/barrel.ts': 'export { default } from "./service";\n',
+      'src/named.ts': 'export interface Named { value: string }\n',
+      'src/decoy.ts': 'export interface Options { default: string }\n',
+      [`src/use.${extension}`]: [
+        'export interface Holder {',
+        '  direct: import("./service").default;',
+        '  query: typeof import("./service").default;',
+        '  forwarded: import("./barrel").default;',
+        '  missing: import("./named").default;',
+        '  unknown: import("./absent").default;',
+        '}',
+        'export function load(): typeof import("./service").default { throw 0; }',
+        '',
+      ].join('\n'),
+    });
+    try {
+      for (const name of ['direct', 'query', 'forwarded', 'load']) {
+        expect(refs(cg, `src/use.${extension}`, name), name).toEqual(['src/service.ts:Service']);
+      }
+      expect(refs(cg, `src/use.${extension}`, 'missing')).toEqual([]);
+      expect(refs(cg, `src/use.${extension}`, 'unknown')).toEqual([]);
+    } finally {
+      cg.close();
+    }
+  });
+
   it('reach the export of the module they name, not a namesake elsewhere', async () => {
     const cg = await indexed({
       'src/shapes.ts': 'export interface Shape { a: number }\n',

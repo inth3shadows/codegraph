@@ -9,8 +9,7 @@
  *   - `daemon.pid` — atomic-create lockfile holding the daemon's pid + version.
  *
  * Both live under `.codegraph/` so the project-scoped uninstall (`codegraph
- * uninit`) sweeps them up for free — the socket unless it falls back to
- * tmpdir or, for a group-writable `.codegraph/`, the runtime folder (below).
+ * uninit`) sweeps them up for free.
  *
  * Special-case: Unix domain socket paths have a hard length limit (~104 on
  * macOS, ~108 on Linux); when the in-project path exceeds it we fall back to
@@ -27,6 +26,13 @@
  * daemon binds the first that works (relocating past a capability error); the
  * proxy connects the first that answers. Both walk the SAME list, so they still
  * converge on whichever the daemon bound with zero coordination.
+ *
+ * Third special-case (#3417): a folder other users can write to. The prompt
+ * hook refuses a socket there, since they could put their own in its place
+ * (`isDaemonSocketFolderPrivate`), and `.codegraph/` is such a folder under a
+ * umask of 0002, the default where each user has a private group. The daemon
+ * skips the in-project candidate then (`getDaemonBindCandidates`) and binds
+ * the tmpdir one, which whoever connects finds by walking the same list.
  */
 
 import * as fs from 'fs';
@@ -63,56 +69,6 @@ function tmpdirSocketPath(projectRoot: string): string {
 }
 
 /**
- * Whether users other than its owner could replace a socket in a folder with
- * this `mode`: its group or others can write to it, and no sticky bit keeps a
- * file for its owner to remove. The prompt hook connects to no socket in such
- * a folder (see `./hook-client`).
- */
-export function othersCanReplaceIn(mode: number): boolean {
-  return (mode & 0o022) !== 0 && (mode & 0o1000) === 0;
-}
-
-/**
- * The socket path in this user's runtime folder, or null when there is none to
- * trust: an absolute `$XDG_RUNTIME_DIR`, else `/run/user/<uid>`, the folder
- * systemd makes for each user and sets the variable to. So a process started
- * without the variable (cron, a host that clears the environment) finds the
- * same folder, and so does one whose variable names a folder others can write
- * to (WSLg's shared one). Either must be a folder this user owns that no one
- * else can write to, so a socket in it can be neither planted nor swapped.
- */
-function runtimeDirSocketPath(projectRoot: string): string | null {
-  const uid = process.getuid?.();
-  if (uid === undefined) return null;
-  const fromEnv = process.env.XDG_RUNTIME_DIR;
-  for (const dir of [fromEnv && path.isAbsolute(fromEnv) ? fromEnv : null, `/run/user/${uid}`]) {
-    if (!dir || !privateFolderOf(dir, uid)) continue;
-    const socketPath = path.join(dir, `codegraph-${projectHash(projectRoot)}.sock`);
-    if (socketPath.length <= POSIX_SOCKET_PATH_LIMIT) return socketPath;
-  }
-  return null;
-}
-
-/** Whether `dir` is a folder `uid` owns that no one else can write to. */
-function privateFolderOf(dir: string, uid: number): boolean {
-  try {
-    const stat = fs.statSync(dir);
-    return stat.isDirectory() && stat.uid === uid && (stat.mode & 0o022) === 0;
-  } catch {
-    return false;
-  }
-}
-
-/** Whether others could replace a socket in `folder`; false when it can't be read. */
-function folderOthersCanReplace(folder: string): boolean {
-  try {
-    return othersCanReplaceIn(fs.statSync(folder).mode);
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Ordered socket / named-pipe path candidates the daemon should try to bind (and
  * the proxy should try to connect) for `projectRoot`, most-preferred first.
  * Deterministic given a project root, so independent processes converge without
@@ -125,10 +81,6 @@ function folderOthersCanReplace(folder: string): boolean {
  *     project first, fall back to tmpdir if its FS can't host a socket (#997).
  *   - Long in-project path (deep monorepos, Bazel out dirs): `[ <tmpdir> ]` only
  *     — bind would throw ENAMETOOLONG, so we skip straight to tmpdir.
- *   - `.codegraph/` writable by its group or others (umask 0002; #3417), with a
- *     private runtime folder: `[ <runtime dir> , .codegraph/daemon.sock ,
- *     <tmpdir> ]`. The list then also depends on that folder's mode and on the
- *     environment, which the daemon and its clients share.
  */
 export function getDaemonSocketCandidates(projectRoot: string): string[] {
   if (process.platform === 'win32') {
@@ -137,26 +89,64 @@ export function getDaemonSocketCandidates(projectRoot: string): string[] {
   const inProject = path.join(getCodeGraphDir(projectRoot), 'daemon.sock');
   const tmp = tmpdirSocketPath(projectRoot);
   if (inProject.length > POSIX_SOCKET_PATH_LIMIT) return [tmp];
-  // A `.codegraph/` its group can write to, as a umask of 0002 makes it, holds
-  // no socket the prompt hook will trust (#3417). The runtime folder comes
-  // first then: no one else can plant a socket there, as they can in tmpdir.
-  if (folderOthersCanReplace(path.dirname(inProject))) {
-    const runtime = runtimeDirSocketPath(projectRoot);
-    if (runtime) return [runtime, inProject, tmp];
-  }
   return [inProject, tmp];
 }
 
 /**
- * The PREFERRED (primary) socket path — candidate 0. Use this only where a
- * single representative path is wanted (the lockfile's informational
- * `socketPath` field, status display). For binding/connecting, walk the full
- * {@link getDaemonSocketCandidates} list — the daemon may bind a fallback when
- * candidate 0 is unusable.
+ * Whether a socket in `folder` can only be the one its owner put there: the
+ * folder is this user's or root's, and no one else can write to it unless a
+ * sticky bit keeps each file for its owner to remove, as `/tmp` has. Anyone
+ * who can write to a folder without one can move a socket aside and listen in
+ * its place, and the folder's owner can remove any file in it. False for a
+ * folder that can't be read. A Windows named pipe is in no folder.
+ *
+ * The prompt hook asks this of the folder of a socket before it connects, and
+ * the daemon of the in-project folder before it binds there, so the two agree
+ * on where the daemon is ({@link getDaemonBindCandidates}).
+ */
+export function isDaemonSocketFolderPrivate(folder: string): boolean {
+  if (process.platform === 'win32') return true;
+  try {
+    const uid = process.getuid?.();
+    const stat = fs.statSync(folder);
+    const othersCanReplace = (stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0;
+    return (stat.uid === uid || stat.uid === 0) && !othersCanReplace;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The candidates the daemon binds, most-preferred first: those of {@link
+ * getDaemonSocketCandidates}, without the in-project path when its folder is
+ * there and other users can write to it (#3417). `codegraph init` creates
+ * `.codegraph/` with the mode the umask gives it, group-writable under 0002,
+ * and the prompt hook refuses a socket in such a folder, so a daemon bound
+ * there was one the hook never asked. Skipped like a path too long to bind,
+ * the tmpdir candidate is the one bound: `/tmp` has the sticky bit, and the
+ * hook and the proxy reach it by walking the full list.
+ *
+ * Only the daemon's bind reads this. Whoever connects or cleans up walks every
+ * candidate, so a daemon bound in the project before the folder's mode changed
+ * is still found. A folder that is not there yet has no mode to judge.
+ */
+export function getDaemonBindCandidates(projectRoot: string): string[] {
+  const candidates = getDaemonSocketCandidates(projectRoot);
+  if (process.platform === 'win32' || candidates.length < 2) return candidates;
+  const folder = path.dirname(candidates[0]!);
+  return !fs.existsSync(folder) || isDaemonSocketFolderPrivate(folder) ? candidates : candidates.slice(1);
+}
+
+/**
+ * The PREFERRED (primary) socket path: the first the daemon tries to bind.
+ * Use this only where a single representative path is wanted (the lockfile's
+ * informational `socketPath` field, status display). For connecting, walk the
+ * full {@link getDaemonSocketCandidates} list — the daemon may bind a fallback
+ * when its first candidate is unusable.
  */
 export function getDaemonSocketPath(projectRoot: string): string {
   // The candidate list is never empty (≥1 on every platform), so [0] is safe.
-  return getDaemonSocketCandidates(projectRoot)[0]!;
+  return getDaemonBindCandidates(projectRoot)[0]!;
 }
 
 /** Whether `CODEGRAPH_NO_DAEMON` was set to a truthy value. */

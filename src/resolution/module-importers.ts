@@ -29,6 +29,7 @@ import { isDeclarationFile, scanAmbientModules } from './ambient-modules';
 import { moduleReferenceKeys } from '../db/reference-tail';
 import { readCommonJsForwarder } from './commonjs-export-members';
 import { objectLiteralMembers } from './name-matcher';
+import { withoutObjectDataMembers } from './object-members';
 
 /**
  * Languages whose import bindings name what their references are written as:
@@ -494,7 +495,7 @@ export function reopenReferencesThroughBarrels(
   if (level.length === 0) return 0;
   const waiting = new Set(queries.getFailedModuleKeys());
   const keys = new Set<string>();
-  const declared = new Set(queries.getNodesByFiles(level.map((module) => module.path)).map((node) => node.name));
+  const declared = new Set(withoutObjectDataMembers(queries.getNodesByFiles(level.map((module) => module.path))).map((node) => node.name));
   // The importers below a barrel, with the names it passes the files on as,
   // and with those of them the files never declare.
   const importers: Importers = new Map();

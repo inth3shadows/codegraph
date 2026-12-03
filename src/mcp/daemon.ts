@@ -51,6 +51,7 @@ import {
   decodeLockInfo,
   encodeLockInfo,
   getDaemonPidPath,
+  getDaemonBindCandidates,
   getDaemonSocketCandidates,
   getDaemonSocketPath,
 } from './daemon-paths';
@@ -65,7 +66,6 @@ import {
   type WriterLockInfo,
 } from './writer-lock';
 import { registerDaemon, deregisterDaemon } from './daemon-registry';
-import { readRegularFile } from '../file-limits';
 
 /** Default idle linger after the last client disconnects. */
 const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
@@ -166,30 +166,12 @@ export function projectGoneReason(projectRoot: string, pidPath: string, pid: num
   }
   let raw: string;
   try {
-    raw = readRegularFile(pidPath, 'utf8');
+    raw = fs.readFileSync(pidPath, 'utf8');
   } catch (err) {
     return isMissing(err) ? `its lock file ${pidPath} was removed` : null;
   }
   const holder = decodeLockInfo(raw)?.pid;
   return holder === undefined || holder === pid ? null : `its lock file ${pidPath} now names pid ${holder}`;
-}
-
-/**
- * Why the socket this daemon listens on is gone, or null while it is there.
- * A socket in the user's runtime folder (#3417) goes with the folder when
- * their last login session ends, and one in the project goes if someone
- * deletes it; either way no client can reach the daemon any more, while it
- * still holds the project's locks. Windows pipes have no file. Exported for
- * testing.
- */
-export function socketGoneReason(socketPath: string): string | null {
-  if (process.platform === 'win32') return null;
-  try {
-    fs.lstatSync(socketPath);
-    return null;
-  } catch (err) {
-    return isMissing(err) ? `its socket ${socketPath} was removed` : null;
-  }
 }
 
 /**
@@ -361,7 +343,7 @@ export class Daemon {
 
     let initialLockContents: string;
     try {
-      initialLockContents = readRegularFile(this.pidPath, 'utf8');
+      initialLockContents = fs.readFileSync(this.pidPath, 'utf8');
       if (decodeLockInfo(initialLockContents)?.pid !== process.pid) {
         throw new Error('daemon lock belongs to another process');
       }
@@ -377,7 +359,19 @@ export class Daemon {
     // `listen` closure clears a stale socket (left by a SIGKILL'd previous daemon)
     // before each attempt — safe because we hold the lockfile, so no live daemon
     // owns it; without it `listen` would wedge on EADDRINUSE.
-    const candidates = getDaemonSocketCandidates(this.projectRoot);
+    //
+    // The in-project path is left out when other users can write to its folder
+    // (#3417): the prompt hook refuses a socket there, so the daemon binds
+    // where the hook accepts one. A socket an earlier daemon left in the
+    // project is cleared all the same, so nobody connecting tries it first.
+    const candidates = getDaemonBindCandidates(this.projectRoot);
+    const every = getDaemonSocketCandidates(this.projectRoot);
+    if (candidates.length < every.length) {
+      try { fs.unlinkSync(every[0]!); } catch { /* not-exists is fine */ }
+      process.stderr.write(
+        `[CodeGraph daemon] Other users can write to ${path.dirname(every[0]!)}; binding ${candidates[0]!} instead.\n`
+      );
+    }
     const listen = (socketPath: string): Promise<net.Server> =>
       new Promise<net.Server>((resolve, reject) => {
         if (process.platform !== 'win32') {
@@ -661,8 +655,7 @@ export class Daemon {
    * check and the clock are injected for tests; the timer passes the real ones.
    */
   checkProject(
-    gone: () => string | null = () =>
-      projectGoneReason(this.projectRoot, this.pidPath, process.pid) ?? socketGoneReason(this.socketPath),
+    gone: () => string | null = () => projectGoneReason(this.projectRoot, this.pidPath, process.pid),
     now: number = Date.now(),
   ): boolean {
     if (this.stopping) return false;
@@ -757,7 +750,7 @@ export class Daemon {
       if (fs.existsSync(this.pidPath)) {
         // Only remove if it still belongs to us — another daemon may have
         // already taken over while we were shutting down (extremely rare).
-        const raw = readRegularFile(this.pidPath, 'utf8');
+        const raw = fs.readFileSync(this.pidPath, 'utf8');
         const info = decodeLockInfo(raw);
         if (info && info.pid === process.pid) {
           fs.unlinkSync(this.pidPath);
@@ -795,7 +788,7 @@ export function refreshDaemonLock(
     fs.writeFileSync(tmpPid, encodeLockInfo(lock), { mode: 0o600 });
     for (let attempt = 0; ; attempt++) {
       // A retry must never replace a record whose owner changed while waiting.
-      if (readRegularFile(pidPath, 'utf8') !== initialContents) {
+      if (fs.readFileSync(pidPath, 'utf8') !== initialContents) {
         throw new Error('Lost daemon lock ownership after binding.');
       }
       try {
@@ -908,7 +901,7 @@ export function tryAcquireDaemonLock(projectRoot: string): AcquireResult {
   let existing: DaemonLockInfo | null = null;
   let lockContents: string | null = null;
   try {
-    lockContents = readRegularFile(pidPath, 'utf8');
+    lockContents = fs.readFileSync(pidPath, 'utf8');
     existing = decodeLockInfo(lockContents);
   } catch { /* unreadable lockfile — treat as malformed */ }
   return { kind: 'taken', existing, lockContents, pidPath };
@@ -957,7 +950,7 @@ export function clearStaleDaemonLock(
   opts: { allowLivePid?: boolean; expectedLockContents?: string } = {}
 ): boolean {
   try {
-    const raw = readRegularFile(pidPath, 'utf8');
+    const raw = fs.readFileSync(pidPath, 'utf8');
     // The identity record changed after the caller inspected it. Even the same
     // PID may now advertise a newly-bound socket, so this snapshot was never
     // disproved and must not be deleted.

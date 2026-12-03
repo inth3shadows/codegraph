@@ -7,7 +7,8 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { readRegularFile } from '../file-limits';
+import { parse as parseJsonc } from 'jsonc-parser';
+import { readRegularFileSync } from '../file-limits';
 import { Language, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
 import { skipString } from './frameworks/object-literal';
@@ -364,7 +365,9 @@ function esmDefaultExport(filePath: string, idx: FileExportIndex, context: Resol
   const stated = statedDefaultExport(filePath, idx, context);
   if (stated === 'anonymous') return undefined;
   if (stated !== 'unstated') return stated;
-  return idx.defaultComponent ?? idx.defaultFnClass;
+  // A local `export { Binding as default }` names the binding explicitly;
+  // it must beat the fallback to whichever exported class appeared first.
+  return exportedByName(filePath, idx, 'default', context) ?? idx.defaultComponent ?? idx.defaultFnClass;
 }
 
 /**
@@ -407,7 +410,8 @@ function exportedByName(filePath: string, idx: FileExportIndex, name: string, co
     idx.clauseAliases = new Map();
     const content = context.readFile(filePath);
     if (content && content.includes('export')) {
-      for (const { exportedName, localName } of extractLocalExportAliases(content)) {
+      const code = blankStringContents(stripCommentsForRegex(content, 'typescript'));
+      for (const { exportedName, localName } of extractLocalExportAliases(code)) {
         if (idx.byName.has(exportedName) || idx.clauseAliases.has(exportedName)) continue;
         const decl = moduleBindingsFirst(filePath, nodesInFileNamed(filePath, localName, context))[0];
         if (decl) idx.clauseAliases.set(exportedName, decl);
@@ -622,13 +626,17 @@ function resolveCobolCopybook(
  * Two kinds of root, both derived from evidence:
  *  - PROJECT roots — what `sys.path` holds for any code in the repo: the repo
  *    root; each service root (a directory with its own `pyproject.toml`,
- *    `setup.cfg` or `setup.py`); the `src/` of any of those; and the package
- *    directories their build config declares. These may answer an importer
- *    anywhere, but only unambiguously.
+ *    `setup.cfg` or `setup.py`); the `src/` of any of those; the package
+ *    directories their build config declares; and the import paths a config
+ *    at the top of the repo declares for pytest or Pyright ({@link
+ *    declaredPythonImportPaths}). These may answer an importer anywhere, but
+ *    only unambiguously.
  *  - LOCAL roots — the parent of every top-level regular package, a script's
- *    own directory, a namespace package's parent seen from inside it. These
- *    answer only importers within their REACH: a fixture's `tests/fixtures/
- *    proj/requests/` must never become the application's `requests`.
+ *    own directory, a namespace package's parent seen from inside it, and an
+ *    import path declared by a config below the top, or lying in a folder
+ *    like `tests/` ({@link pythonImportRootAt}). These answer only importers
+ *    within their REACH: a fixture's `tests/fixtures/proj/requests/` must
+ *    never become the application's `requests`.
  *
  * A service root counts as a project root unless it is nested inside a
  * package (its reach is then itself) or under a directory whose NAME marks
@@ -773,22 +781,61 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
     while (top && packageDirs.has(parentDir(top))) top = parentDir(top);
     if (top) addLocal(parentDir(top), parentDir(top));
   }
+  // Whether `dir` is a regular package or lies inside one.
+  const inPackage = (dir: string): boolean => {
+    for (let d = dir; d; d = parentDir(d)) if (packageDirs.has(d)) return true;
+    return false;
+  };
+  // The directories that hold another directory of Python.
+  const withSubdirs = new Set<string>();
+  for (const dir of dirs) if (dir) withSubdirs.add(parentDir(dir));
   for (const service of dirs) {
     const hasConfig =
       files.has(joinRel(service, 'setup.py')) ||
       context.fileExists(joinRel(service, 'pyproject.toml')) ||
       context.fileExists(joinRel(service, 'setup.cfg'));
-    if (!hasConfig && service !== '') continue;
-    const reach = service === '' ? null : serviceReach(service);
-    const roots = [service];
-    const src = joinRel(service, 'src');
-    if (dirs.has(src) && !packageDirs.has(src)) roots.push(src);
-    for (const declared of declaredPythonRoots(context, service)) {
-      if (dirs.has(declared)) roots.push(declared);
+    const isService = hasConfig || service === '';
+    // A tool's own config file (`pytest.ini`, `pyrightconfig.json`) can sit
+    // in a folder with no build config, and looking for one is six probes of
+    // the disk ({@link PYTHON_TOOL_CONFIGS}). So it is looked for only where
+    // it can name a folder: in one that holds another folder of Python, and
+    // is no part of a package, which is not where a tool is run from. That
+    // leaves out the leaves of the tree, nearly all of it, and a tree of
+    // packages whole.
+    if (!isService && (!withSubdirs.has(service) || inPackage(service))) continue;
+    // The folder's config files, each read once. A build config is read as it
+    // always was, outright, and a folder that is no service was just asked
+    // for both and has neither. A tool's own file is read only if it is
+    // there: a probe for a missing file is a fraction of a failed read.
+    const texts = new Map<string, string | null>();
+    const read = (name: string): string | null => {
+      let text = texts.get(name);
+      if (text === undefined) {
+        const file = joinRel(service, name);
+        if (name === 'pyproject.toml' || name === 'setup.cfg') text = isService ? context.readFile(file) : null;
+        else text = context.fileExists(file) ? context.readFile(file) : null;
+        texts.set(name, text);
+      }
+      return text;
+    };
+    if (isService) {
+      const reach = service === '' ? null : serviceReach(service);
+      const roots = [service];
+      const src = joinRel(service, 'src');
+      if (dirs.has(src) && !packageDirs.has(src)) roots.push(src);
+      for (const declared of declaredPythonRoots(read, service)) {
+        if (dirs.has(declared)) roots.push(declared);
+      }
+      for (const root of roots) {
+        if (reach === null) projectRoots.add(root);
+        else addLocal(root, reach);
+      }
     }
-    for (const root of roots) {
-      if (reach === null) projectRoots.add(root);
-      else addLocal(root, reach);
+    for (const written of declaredPythonImportPaths(read)) {
+      const declared = pythonImportRootAt(service, written);
+      if (declared === null || !dirs.has(declared.root)) continue;
+      if (declared.reach === '') projectRoots.add(declared.root);
+      else addLocal(declared.root, declared.reach);
     }
   }
   for (const root of projectRoots) localRoots.delete(root);
@@ -803,16 +850,17 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
  * `[tool.setuptools]`), poetry `packages = [{ from = … }]`, hatch
  * `packages = ["src/pkg"]`, and `setup.cfg`'s `[options] package_dir` and
  * `[options.packages.find] where`. A miss only costs the namespace-package
- * case, which the `__init__.py` chain can't see either.
+ * case, which the `__init__.py` chain can't see either. `read` gives a file
+ * of the service by name, or null.
  */
-function declaredPythonRoots(context: ResolutionContext, service: string): string[] {
+function declaredPythonRoots(read: (name: string) => string | null, service: string): string[] {
   const out: string[] = [];
   const add = (raw: string): void => {
     const dir = raw.trim().replace(/^["']|["']$/g, '').replace(/^\.(?:\/|$)/, '').replace(/\/+$/, '');
     if (!dir || dir.startsWith('..') || path.isAbsolute(dir)) return;
     out.push(joinRel(service, dir));
   };
-  const toml = context.readFile(joinRel(service, 'pyproject.toml'));
+  const toml = read('pyproject.toml');
   if (toml) {
     for (const [table, body] of iniTables(toml)) {
       if (table === 'tool.setuptools.packages.find') {
@@ -838,7 +886,7 @@ function declaredPythonRoots(context: ResolutionContext, service: string): strin
       }
     }
   }
-  const cfg = context.readFile(joinRel(service, 'setup.cfg'));
+  const cfg = read('setup.cfg');
   if (cfg) {
     for (const [table, body] of iniTables(cfg)) {
       if (table === 'options') {
@@ -853,16 +901,217 @@ function declaredPythonRoots(context: ResolutionContext, service: string): strin
   return out;
 }
 
-/** `[table]` sections of a TOML / INI file, with the body under each. */
-function iniTables(content: string): Array<[string, string]> {
-  const out: Array<[string, string]> = [];
-  const headers = [...content.matchAll(/^[ \t]*\[([^\[\]\n]+)\][ \t]*(?:#.*)?$/gm)];
-  headers.forEach((h, i) => {
-    const end = i + 1 < headers.length ? headers[i + 1]!.index! : content.length;
-    out.push([h[1]!.trim().replace(/["']/g, ''), content.slice(h.index! + h[0].length, end)]);
-  });
+/**
+ * The import paths the tool configs of one folder declare, as written there:
+ * pytest's `pythonpath` and Pyright's `extraPaths`, the two settings that say
+ * "modules are imported from this folder" and nothing else (#3470). `import
+ * helpers` in `tests/test_attr.py` is `server/helpers.py` in a project whose
+ * `pyproject.toml` says `pythonpath = ["server"]`, and no `__init__.py` chain
+ * or `src/` convention shows it.
+ *
+ * Each tool is read as it reads itself, so a setting it ignores declares
+ * nothing:
+ *  - pytest takes one config file, the first of `pytest.toml`, `.pytest.toml`,
+ *    `pytest.ini` and `.pytest.ini` that exists, whatever it holds, then
+ *    `pyproject.toml` with a `[tool.pytest]` or `[tool.pytest.ini_options]`
+ *    table, `tox.ini` with `[pytest]`, `setup.cfg` with `[tool:pytest]`.
+ *  - Pyright and BasedPyright take `pyrightconfig.json`, and their
+ *    `pyproject.toml` tables only without one. The `extraPaths` of one
+ *    execution environment are that environment's, and are not read.
+ *
+ * `read` gives a file of the folder by name, or null. Exported for the tests.
+ */
+export function declaredPythonImportPaths(read: (name: string) => string | null): string[] {
+  const out: string[] = [];
+  for (const written of [...pytestPythonPath(read), ...pyrightExtraPaths(read)]) {
+    if (written && !out.includes(written)) out.push(written);
+  }
   return out;
 }
+
+/**
+ * The config files of the tools themselves, which {@link
+ * declaredPythonImportPaths} reads beside the two build configs. For the top
+ * of the project a sync asks the disk for these, not its memo of what exists,
+ * so that one added there since the last sync is found by the next.
+ */
+export const PYTHON_TOOL_CONFIGS: ReadonlySet<string> = new Set([
+  'pytest.toml', '.pytest.toml', 'pytest.ini', '.pytest.ini', 'tox.ini', 'pyrightconfig.json',
+]);
+
+/** The bodies of the tables of `content` named one of `names`; none for a file that is not there. */
+function tableBodies(content: string | null, names: readonly string[]): string[] {
+  if (!content) return [];
+  return iniTables(content).filter(([name]) => names.includes(name)).map(([, body]) => body);
+}
+
+/** pytest's `pythonpath`, from the one config file pytest takes ({@link declaredPythonImportPaths}). */
+function pytestPythonPath(file: (name: string) => string | null): string[] {
+  const toml = (bodies: string[]): string[] => bodies.flatMap((body) => tomlPathList(body, 'pythonpath', true));
+  const ini = (bodies: string[]): string[] => bodies.flatMap((body) => iniPathList(body));
+  for (const name of ['pytest.toml', '.pytest.toml']) {
+    const text = file(name);
+    if (text !== null) return toml(tableBodies(text, ['pytest']));
+  }
+  for (const name of ['pytest.ini', '.pytest.ini']) {
+    const text = file(name);
+    if (text !== null) return ini(tableBodies(text, ['pytest']));
+  }
+  // The other three are pytest's only with its table in them.
+  const pyproject = tableBodies(file('pyproject.toml'), ['tool.pytest', 'tool.pytest.ini_options']);
+  if (pyproject.length > 0) return toml(pyproject);
+  const tox = tableBodies(file('tox.ini'), ['pytest']);
+  if (tox.length > 0) return ini(tox);
+  return ini(tableBodies(file('setup.cfg'), ['tool:pytest']));
+}
+
+/** Pyright's and BasedPyright's project-wide `extraPaths` ({@link declaredPythonImportPaths}). */
+function pyrightExtraPaths(file: (name: string) => string | null): string[] {
+  const json = file('pyrightconfig.json');
+  if (json !== null) {
+    // Pyright reads it as JSON with comments and trailing commas.
+    const config: unknown = parseJsonc(json, [], { allowTrailingComma: true });
+    const extra = config && typeof config === 'object' ? (config as { extraPaths?: unknown }).extraPaths : null;
+    return Array.isArray(extra) ? extra.filter((item): item is string => typeof item === 'string') : [];
+  }
+  return tableBodies(file('pyproject.toml'), ['tool.pyright', 'tool.basedpyright']).flatMap((body) =>
+    tomlPathList(body, 'extraPaths', false)
+  );
+}
+
+/** Where the value of each key {@link tomlPathList} reads starts, on a line of a table body. */
+const TOML_PATH_KEYS = {
+  pythonpath: /^[ \t]*["']?pythonpath["']?[ \t]*=[ \t]*/m,
+  extraPaths: /^[ \t]*["']?extraPaths["']?[ \t]*=[ \t]*/m,
+};
+
+/**
+ * The strings of the TOML value of `key` in a table body: the items of an
+ * array, which may run over lines with comments and a trailing comma, or,
+ * where `splitString` says a plain string is a space-separated list (pytest's
+ * `ini_options`, kept in the form of the INI file they replace), its words.
+ */
+function tomlPathList(body: string, key: 'pythonpath' | 'extraPaths', splitString: boolean): string[] {
+  const at = TOML_PATH_KEYS[key].exec(body);
+  if (!at) return [];
+  let i = at.index + at[0].length;
+  /** The string that starts at `i`, leaving `i` past it; null where there is none on that line. */
+  const string = (): string | null => {
+    const quote = body[i];
+    if ((quote !== '"' && quote !== "'") || body.startsWith(quote.repeat(3), i)) return null;
+    let value = '';
+    for (i++; i < body.length; i++) {
+      const ch = body[i]!;
+      if (ch === quote) {
+        i++;
+        return value;
+      }
+      if (ch === '\n' || ch === '\r') return null;
+      // A basic string escapes a backslash or a quote; a literal one escapes nothing.
+      value += ch === '\\' && quote === '"' ? body[++i] ?? '' : ch;
+    }
+    return null;
+  };
+  if (body[i] !== '[') {
+    const one = splitString ? string() : null;
+    return one === null ? [] : one.split(/\s+/).filter(Boolean);
+  }
+  const out: string[] = [];
+  for (i++; i < body.length && body[i] !== ']'; ) {
+    const ch = body[i]!;
+    if (ch === '#') {
+      while (i < body.length && body[i] !== '\n') i++;
+    } else if (ch === ',' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+    } else {
+      const item = string();
+      // Anything else is no path list: keep what was read.
+      if (item === null) break;
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+/**
+ * The paths of the INI value of `pythonpath` in a section body, as pytest
+ * reads a list of paths: split on spaces, over the indented lines that
+ * continue the value, with quotes around a path that has a space. A comment
+ * is a line of its own; what follows ` #` on a line is dropped too, which
+ * costs a folder with that name and never adds one.
+ */
+function iniPathList(body: string): string[] {
+  const value = /^pythonpath[ \t]*[=:](.*(?:\r?\n[ \t]+.*)*)/m.exec(body);
+  if (!value) return [];
+  const out: string[] = [];
+  for (const line of value[1]!.split(/\r?\n/)) {
+    const text = line.trim();
+    if (text.startsWith('#') || text.startsWith(';')) continue;
+    for (const word of text.replace(/\s[#;].*$/, '').matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
+      out.push(word[1] ?? word[2] ?? word[3]!);
+    }
+  }
+  return out;
+}
+
+/**
+ * The root a declared import path names, and the folder whose code it
+ * answers. `written` is relative to `service`, the folder of the config, and
+ * may climb out of it (`../code` in `tests/pytest.ini`) but not out of the
+ * repo; an absolute path, a home folder or a variable names nothing the index
+ * holds. The config governs the code of its own folder, so that is the reach
+ * (the whole project, for a config at the top), except for a path through a
+ * folder named as non-project code ({@link PYTHON_NON_PROJECT_DIRS}):
+ * `pythonpath = ["tests/support"]` puts the helpers of the tests on the path
+ * of the tests, and must not make `tests/support/requests.py` the
+ * application's `requests`. Null for a path that names no folder of the repo.
+ */
+function pythonImportRootAt(service: string, written: string): { root: string; reach: string } | null {
+  const rel = written.trim().replace(/\\/g, '/');
+  if (!rel || rel.startsWith('/') || rel.startsWith('~') || /^[A-Za-z]:/.test(rel) || rel.includes('$')) return null;
+  const joined = path.posix.normalize(joinRel(service, rel)).replace(/\/+$/, '');
+  if (joined === '..' || joined.startsWith('../')) return null;
+  const root = joined === '.' ? '' : joined;
+  let reach = service;
+  if (isWithin(root, service)) {
+    const below = service ? root.slice(service.length + 1) : root;
+    let at = service;
+    for (const segment of below.split('/')) {
+      if (!segment) break;
+      at = joinRel(at, segment);
+      if (PYTHON_NON_PROJECT_DIRS.has(segment)) {
+        reach = at;
+        break;
+      }
+    }
+  }
+  return { root, reach };
+}
+
+/**
+ * `[table]` sections of a TOML / INI file, with the body under each. A TOML
+ * `[[array.of.tables]]` header ends the table before it and is kept under its
+ * doubled brackets, so that no key of one of its entries reads as a key of
+ * the table above it.
+ */
+function iniTables(content: string): Array<[string, string]> {
+  // A service's `pyproject.toml` is asked for its tables three times in a
+  // row: for package roots, for pytest and for Pyright.
+  if (lastIniTables?.content === content) return lastIniTables.tables;
+  const out: Array<[string, string]> = [];
+  const headers = [...content.matchAll(/^[ \t]*(\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\])[ \t]*(?:#.*)?$/gm)];
+  headers.forEach((h, i) => {
+    const end = i + 1 < headers.length ? headers[i + 1]!.index! : content.length;
+    const header = h[1]!;
+    const name = header.replace(/^\[+|\]+$/g, '').trim().replace(/["']/g, '');
+    out.push([header.startsWith('[[') ? `[[${name}]]` : name, content.slice(h.index! + h[0].length, end)]);
+  });
+  lastIniTables = { content, tables: out };
+  return out;
+}
+
+/** The last file {@link iniTables} split, and its tables. */
+let lastIniTables: { content: string; tables: Array<[string, string]> } | null = null;
 
 /**
  * The module file at `base` (dir-relative path), in Python's own order: a
@@ -1837,7 +2086,7 @@ export function loadCppIncludeDirsFromCompileDB(projectRoot: string): string[] |
 /** The include directories the compilation database at `dbPath` names; null when it can't be read. */
 export function readCompileDbIncludeDirs(dbPath: string, projectRoot: string): string[] | null {
   try {
-    const content = readRegularFile(dbPath, 'utf-8');
+    const content = readRegularFileSync(dbPath, 'utf-8');
     const entries = JSON.parse(content) as Array<{
       directory: string;
       command?: string;
@@ -3124,7 +3373,12 @@ export function resolveTsQualifiedTypeRef(ref: UnresolvedRef, context: Resolutio
     // strategies (undefined), as a namespace import's path does.
     const imp = { source: qualifier.importType, isDefault: false, isNamespace: true, exportedName: '*' };
     const target = importedTypeMember(imp, [...qualifier.names, ref.referenceName], ref, context);
-    if (target === undefined) return undefined;
+    // An explicitly requested default must never fall through to a same-named
+    // property elsewhere when its module has no resolvable default export.
+    if (target === undefined) {
+      const first = qualifier.names[0] ?? ref.referenceName;
+      return first === 'default' ? null : undefined;
+    }
     return target ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' } : null;
   }
   const head = qualifier.names[0]!;
@@ -3310,7 +3564,9 @@ function importedTypeMember(imp: Pick<ImportMapping, 'source' | 'isDefault' | 'i
   let found: Node | undefined;
   let rest: string[];
   if (imp.isNamespace) {
-    const want = { isDefault: false, isNamespace: true, exportedName: path[0]!, memberName: path[0]! };
+    // `default` is an export name, including an ES default declaration;
+    // namespace member lookup alone only sees exports declared by name.
+    const want = { isDefault: false, isNamespace: path[0] !== 'default', exportedName: path[0]!, memberName: path[0] === 'default' ? null : path[0]! };
     found = findImportedExport(imp.source, file, want, ref, context);
     if (found && path.length === 1) return found;
     rest = path.slice(1);
@@ -4809,7 +5065,8 @@ function findExportedSymbolWalk(
   //    export of the name answers before any source's member of an object,
   //    whichever `export *` line comes first (#3233): the members are the
   //    second pass, over the same sources afresh.
-  const wildcards = reExports.filter((rex) => rex.kind === 'wildcard');
+  // ES export * excludes default even when requested as a named export.
+  const wildcards = ESM_IMPORT_LANGUAGES.has(language) && targetName === 'default' ? [] : reExports.filter((rex) => rex.kind === 'wildcard');
   const passes: MemberAnswers[] = members === 'after' && wildcards.length > 0 ? ['no', 'yes'] : [members];
   const before = passes.length > 1 ? new Set(visited) : visited;
   for (const [i, pass] of passes.entries()) {

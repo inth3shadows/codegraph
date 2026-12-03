@@ -19,7 +19,7 @@
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
-import { daemonOptOutSet, getDaemonSocketCandidates, othersCanReplaceIn } from './daemon-paths';
+import { daemonOptOutSet, getDaemonSocketCandidates, isDaemonSocketFolderPrivate } from './daemon-paths';
 import { daemonProofMatches, newDaemonChallenge, readDaemonKey } from './daemon-proof';
 import { PROMPT_EXPLORE_METHOD } from './prompt-explore';
 import { CodeGraphPackageVersion } from './version';
@@ -62,14 +62,14 @@ const UNAVAILABLE: DaemonExplore = { status: 'unavailable' };
  * connected to: where others can write and no sticky bit keeps a file for its
  * owner to remove, they could put their own socket in its place in between.
  * The folder's owner can remove any file in it, so that is this user or root.
+ * The daemon asks the same of the project's folder before it binds there
+ * (`isDaemonSocketFolderPrivate`), so it is not bound where this refuses it.
  */
 function boundByThisUser(socketPath: string): boolean {
   if (process.platform === 'win32') return true;
   try {
-    const uid = process.getuid?.();
     const socket = fs.lstatSync(socketPath);
-    const folder = fs.statSync(path.dirname(socketPath));
-    return socket.isSocket() && socket.uid === uid && (folder.uid === uid || folder.uid === 0) && !othersCanReplaceIn(folder.mode);
+    return socket.isSocket() && socket.uid === process.getuid?.() && isDaemonSocketFolderPrivate(path.dirname(socketPath));
   } catch {
     return false;
   }

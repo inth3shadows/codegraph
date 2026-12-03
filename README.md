@@ -8,14 +8,6 @@
 >   instructions at 4,096 characters, so the rules for stale-index warnings and unindexed
 >   projects never reached the agent; the guidance now fits, with those rules first
 >   (upstream [#1529](https://github.com/colbymchenry/codegraph/pull/1529) by zyrill).
-> - **A named pipe can't stall indexing.** A FIFO named like a file CodeGraph reads (`package.json`,
->   `go.mod`, `.gitignore`, `codegraph.json`, a `.vbproj`, or a lock file in `.codegraph/`) made
->   `codegraph init`, `index` and `sync` wait forever; it is now skipped
->   (upstream [#3309](https://github.com/colbymchenry/codegraph/pull/3309), fixes #3308).
-> - **The prompt hook reaches the running daemon under a umask of `0002`.** With Ubuntu's default
->   umask, `.codegraph/` is group-writable, so the hook refused the daemon's socket and ran its own
->   cold explore on every prompt; the daemon now listens in the private runtime folder instead
->   (upstream [#3418](https://github.com/colbymchenry/codegraph/pull/3418), fixes #3417).
 > - **Bash and shell scripts are indexed.** `.sh`, `.bash`, `.bats` and shebang scripts get their
 >   functions, variables and `source` edges, and a call links only to a function the shell would
 >   run there: one the script defines or sources, the last definition read winning, never a
@@ -33,18 +25,9 @@
 > - **A member call on an imported function isn't a call of the function.** `express.static()` no
 >   longer links to `createApplication`, nor `User.all()` to `User`, and such a call never falls back
 >   to an unrelated class's method of the same name (fork fix).
-> - **A canvas context in an untyped local takes no project method by name.** In TypeScript,
->   `const ctx = document.createElement('canvas').getContext('2d')!`, a local holding that canvas,
->   or a canvas from a same-file function declared to return `HTMLCanvasElement` no longer links
->   `ctx.translate()` to the project's only `translate`; a project's own augmentation of the DOM
->   types keeps its edges (upstream [#3499](https://github.com/colbymchenry/codegraph/pull/3499),
->   fixes #3444).
-> - **A `.tsx` call takes no lone method of its name past a `.ts` one.** An untyped receiver in a
->   `.tsx` file no longer links to the only `.tsx` method of a name when a `.ts` file has a method of
->   that name too (and the other way round), unless that method is in the same class hierarchy or the
->   by-name filters would drop it: excalidraw's `scene.mutateElement()` in components stops going to
->   `App.mutateElement` (upstream [#3500](https://github.com/colbymchenry/codegraph/pull/3500),
->   fixes #3443).
+> - **An import type's `default` is the module's default export.** `import("./m").default` links
+>   that module's default export (including `export { X as default }`), never a default forwarded
+>   by `export *` or a property named `default` (fork fix).
 > - **TypeScript parses the way tsc reads it.** The TypeScript and TSX grammars come from our
 >   own fork, [inth3shadows/tree-sitter-typescript](https://github.com/inth3shadows/tree-sitter-typescript)
 >   v0.25.2 (`tree-sitter-typescript-next` on crates.io and npm), which its CI checks against tsc.
@@ -55,10 +38,13 @@
 >   longer turn a function, or a whole file, into a parse error that indexes as almost nothing;
 >   expressions nest as tsc nests them (`await f<T>()`, `a ?? b as T`, `a + b!`); and an import
 >   type `import("m").T` links that module's `T`, not a namesake. Re-index TypeScript projects after
->   updating (upstream [#3226](https://github.com/colbymchenry/codegraph/pull/3226) covers variance
->   only; see `docs/grammars/tree-sitter-typescript.md`).
+>   updating (upstream's grammar reads variance only, as #3520; see
+>   `docs/grammars/tree-sitter-typescript.md`).
 >
-> Earlier fork fixes are now in upstream: PHP includes built from `__DIR__` (#3327, landed as our
+> Earlier fork fixes are now in upstream: TypeScript canvas contexts and `.tsx` lone guesses
+> (#3499, #3500, as upstream #3524, which links fewer project-augmented DOM calls than ours did),
+> named pipes CodeGraph reads (#3309, as upstream #3521), the prompt hook
+> under a umask of `0002` (#3418, as upstream #3523), PHP includes built from `__DIR__` (#3327, landed as our
 > commit in #3404, with the native-kernel side), a Rust method passed as a value through its path (#3330,
 > landed as our commit), installed but undeclared packages (#3278, likewise), impact's single edge
 > query (#3249, likewise), Python `typing.overload` calls (#3216's approach, as upstream #3349), Java
@@ -488,6 +474,7 @@ The installer will:
 - Ask whether configs apply to all your projects or just this one
 - Write each chosen agent's MCP server config, plus a small marker-fenced CodeGraph section in the agent's instructions file (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md` / `QWEN.md`) — that's how subagents and non-MCP agents learn the `codegraph explore` command, since the MCP server's own guidance only reaches the main agent. Removed cleanly by `codegraph uninstall`.
 - Set up auto-allow permissions when Claude Code or Qwen Code is one of the targets
+- Offer to add CodeGraph context to your "how / where / trace" prompts when Claude Code or Codex CLI is one of the targets. In Codex, review the new hook once with `/hooks` ([Codex prompt hook](#codex-prompt-hook))
 
 The installer **wires up your agents only — it does not index your code.** After it finishes, build each project's graph yourself with `codegraph init` (step 3). One global `codegraph install` covers every project; you run `codegraph init` once per project.
 
@@ -932,7 +919,7 @@ agents learn the `codegraph explore` command:
 
 - **Claude Code**
 - **Cursor**
-- **Codex CLI** — the Codex IDE extension reads the same config: a global install writes `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), and a local install writes `.codex/config.toml`, which Codex uses only in a project you've marked as trusted
+- **Codex CLI** — the Codex IDE extension reads the same config: a global install writes `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), and a local install writes `.codex/config.toml`, which Codex uses only in a project you've marked as trusted. The optional [prompt hook](#codex-prompt-hook) goes in `hooks.json` beside it
 - **opencode** — MCP entry is OpenCode 2's `mcp.servers.codegraph` with `codemode: false` (keeps `codegraph_explore` on the native tool list; `codegraph install` migrates the older `mcp.codegraph` shape)
 - **Hermes Agent**
 - **Gemini CLI**
@@ -948,6 +935,27 @@ agents learn the `codegraph explore` command:
 - **Kimi Code** (`kimi`) — `$KIMI_CODE_HOME/mcp.json` (default `~/.kimi-code`), or `.kimi-code/mcp.json`, which Kimi Code uses only in a trusted folder
 - **Qoder CLI** (`qoder`) — `$QODER_CONFIG_DIR/settings.json` (default `~/.qoder`), or `.qoder/settings.local.json`; in the Qoder IDE, add the server under Settings > MCP
 - **Pi** (`pi`) — `mcp.json` in Pi's agent directory (default `~/.pi/agent`), or `.pi/mcp.json`, which Pi reads once you trust the project; `exposure: "direct"` keeps `codegraph_explore` on the model's tool list
+
+### Codex prompt hook
+
+Say yes to the installer's front-load question with Codex CLI chosen, and it adds one entry to Codex's hooks: `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`), or `.codex/hooks.json` for a local install. When a prompt asks how something works, where something is, or what a change affects, Codex gets the relevant code from your index before the model picks its first tool. Any other prompt gets nothing and waits for nothing.
+
+- **Review it once.** Codex runs a new hook only after you have trusted it. Open Codex, type `/hooks`, and trust the CodeGraph prompt hook; until then Codex skips it. A local install also needs the project to be trusted.
+- **Turn it off** by running `codegraph install` again and answering no, or with `CODEGRAPH_NO_PROMPT_HOOK=1` in the environment. `codegraph uninstall` removes it. Your other hooks are left as they are.
+- **Upgrading does not add it.** If Codex was set up by an earlier version, run `codegraph install` again to be asked.
+- **Hooks kept in `config.toml`.** Codex warns when one layer declares hooks in both files, so the installer adds no `hooks.json` beside hooks written in `config.toml`. Add the entry there yourself:
+
+  ```toml
+  [[hooks.UserPromptSubmit]]
+
+  [[hooks.UserPromptSubmit.hooks]]
+  type = "command"
+  command = "codegraph prompt-hook"
+  commandWindows = "codegraph.cmd prompt-hook"
+  timeout = 60
+  statusMessage = "Checking CodeGraph"
+  additionalContextLimit = 10000
+  ```
 
 ## Supported Languages
 
@@ -966,7 +974,7 @@ agents learn the `codegraph explore` command:
 | Ruby | `.rb` | Full support |
 | C | `.c`, `.h` | Full support |
 | C++ | `.cpp`, `.hpp`, `.cc` | Full support |
-| Objective-C | `.m`, `.mm`, `.h` | Partial support (classes, protocols, methods, `@property`, `#import`, message sends; `.mm` ObjC++ may parse incompletely) |
+| Objective-C | `.m`, `.mm`, `.h` | Partial support (classes, protocols, methods, `@property`, `#import`, message sends). In a `.mm` file, the C++ written outside `@interface` / `@implementation` blocks (functions, classes, namespaces, out-of-line methods) is read as C++; C++ inside an Objective-C method may still parse incompletely |
 | Metal | `.metal` | Full support (vertex/fragment/kernel functions, structs, type aliases, call edges — MSL parses as C++, with `[[attribute]]` annotations handled) |
 | CUDA | `.cu`, `.cuh` | Full support (kernels and device/host functions, structs, classes, host→kernel call edges through `<<<grid, block>>>` launch syntax — templated launches, function-pointer launches (`auto kernel = &fn<...>`), `dim3{...}` configs, and macro-defined kernels included; `__global__`/`__device__`/`__launch_bounds__` specifiers handled; CUDA in plain `.h`/`.hpp` headers recognized by content) |
 | Swift | `.swift` | Full support |

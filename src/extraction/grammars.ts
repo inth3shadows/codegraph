@@ -509,6 +509,10 @@ export async function initGrammars(): Promise<void> {
  * parse identically and per-language routing stays graph-neutral:
  *   - our fork inth3shadows/tree-sitter-typescript (marionebl 53071c9 + patch) → typescript + tsx
  *   - tree-sitter/tree-sitter-javascript v0.25.0 (44c892e) → javascript + jsx
+ *     (this release refuses a reserved word as a JSX name, `<div class="x">`
+ *     or `<this.props.as />`: the JavaScript extractor's preParse reads those
+ *     under a stand-in, languages/jsx-reserved-names.ts, #3498, and its test
+ *     fails when a later release reads them itself)
  *   - tree-sitter/tree-sitter-java v0.23.5 (94703d5) → java
  *   - tree-sitter/tree-sitter-python v0.23.6 (bffb65a) → python
  *   - tree-sitter/tree-sitter-go v0.23.4 (3c3775f) → go

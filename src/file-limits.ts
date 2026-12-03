@@ -56,19 +56,27 @@ export function readSourceText(file: string, encoding: BufferEncoding = 'utf-8')
   }
 }
 
+/** What a name that isn't a regular file throws: to every caller, a file that can't be read. */
+function notRegularFile(file: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`ENOTSUP: not a regular file, open '${file}'`), { code: 'ENOTSUP', syscall: 'open', path: file });
+}
+
 /**
- * Read a project file that is not source (a manifest, a build config, an ignore file) whole, but
- * only when it is a regular file. Opening a FIFO for reading waits for a writer, so a named pipe
- * with a config file's name would otherwise stop indexing for good; the open here does not wait.
- * Anything that is not a regular file throws, as a missing one does, so a caller's existing
- * catch treats it as unreadable. No size limit: a compile database can be far larger than source.
+ * `fs.readFileSync` for a file found by its name: a manifest, an ignore file,
+ * a project file. Only a regular file is read, and a link to one is one.
+ * Anything else under the name throws as an unreadable file does, so each
+ * caller does with it what it already does with that. A FIFO with no writer
+ * parks `readFileSync` until one arrives, and `init` and `sync` with it
+ * (#3308); a device can answer without end. Checked on the open file, as
+ * readSourceText does, with O_NONBLOCK keeping the open itself from waiting.
+ * No size limit, unlike readSourceText: a compile database runs to megabytes.
  */
-export function readRegularFile(file: string): Buffer;
-export function readRegularFile(file: string, encoding: BufferEncoding): string;
-export function readRegularFile(file: string, encoding?: BufferEncoding): string | Buffer {
+export function readRegularFileSync(file: string): Buffer;
+export function readRegularFileSync(file: string, encoding: BufferEncoding): string;
+export function readRegularFileSync(file: string, encoding?: BufferEncoding): string | Buffer {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   try {
-    if (!fs.fstatSync(fd).isFile()) throw new Error(`Not a regular file: ${file}`);
+    if (!fs.fstatSync(fd).isFile()) throw notRegularFile(file);
     return encoding ? fs.readFileSync(fd, encoding) : fs.readFileSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -76,15 +84,23 @@ export function readRegularFile(file: string, encoding?: BufferEncoding): string
 }
 
 /**
- * Whether something other than a regular file (a FIFO, a socket, a directory) sits at `file`. A
- * caller that writes a file back after reading it checks this first: a write would open a FIFO
- * and wait for a reader, and the thing there is not the caller's to replace.
+ * `fs.writeFileSync` for the same kind of name: it replaces a regular file's
+ * text, or creates the file. Opening a FIFO to write waits for a reader as
+ * opening it to read waits for a writer, so a reader that writes its file back
+ * (`codegraph.json`, `.codegraph/.gitignore`) hangs there instead. With
+ * O_NONBLOCK that open fails at once when nothing reads the FIFO; when
+ * something does, the check on the open file stops the write. Either way this
+ * throws, having written nothing, and nothing is emptied before it is known
+ * to be a regular file.
  */
-export function isNonRegularFile(file: string): boolean {
+export function writeRegularFileSync(file: string, text: string): void {
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | (fs.constants.O_NONBLOCK ?? 0), 0o666);
   try {
-    return !fs.statSync(file).isFile();
-  } catch {
-    return false; // absent, or a link to nothing: free to write
+    if (!fs.fstatSync(fd).isFile()) throw notRegularFile(file);
+    fs.ftruncateSync(fd, 0);
+    fs.writeFileSync(fd, text, 'utf-8');
+  } finally {
+    fs.closeSync(fd);
   }
 }
 

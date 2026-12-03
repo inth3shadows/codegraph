@@ -74,7 +74,6 @@ import { installMainThreadWatchdog, WatchdogHandle } from './liveness-watchdog';
 import { armStartupHandshakeTimeout } from './startup-handshake';
 import { treatStdinFailureAsShutdown } from './stdin-teardown';
 import { HOST_PPID_ENV } from '../extraction/wasm-runtime-flags';
-import { readRegularFile } from '../file-limits';
 
 /** Default worker cap for a direct (single-client) session; see MCPEngineOptions.queryPoolDefaultMax (#1465). */
 const DIRECT_QUERY_POOL_MAX = 2;
@@ -114,9 +113,11 @@ const HANDOVER_CANDIDATE_WAIT_MS = 5_000;
  * Say so on stderr: otherwise a session that quietly stopped syncing looks
  * the same as a healthy one in the logs.
  */
-function readOnlyFallback(holder: string): MCPEngine {
+function readOnlyFallback(root: string, holder: string): MCPEngine {
   process.stderr.write(`[CodeGraph MCP] Serving reads in-process without auto-sync: ${holder}.\n`);
-  return new MCPEngine({ readOnly: true });
+  // Its read handle would keep `codegraph index` from replacing the database
+  // on Windows, so it steps aside for a rebuild like a writing fallback.
+  return new MCPEngine({ readOnly: true, rebuildHandover: { root } });
 }
 
 /**
@@ -128,7 +129,7 @@ function makeFallbackEngine(root: string): MCPEngine {
   assertNoRebuild(root);
   let existing: ReturnType<typeof decodeLockInfo> = null;
   try {
-    existing = decodeLockInfo(readRegularFile(getDaemonPidPath(root), 'utf8'));
+    existing = decodeLockInfo(fs.readFileSync(getDaemonPidPath(root), 'utf8'));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT') {
@@ -148,10 +149,10 @@ function makeFallbackEngine(root: string): MCPEngine {
   if (writer && writer.pid > 0 && isProcessAlive(writer.pid)) {
     // Another process owns updates. A fallback may still serve read-only WAL
     // queries without claiming a second writer or starting a watcher (#1963).
-    return readOnlyFallback(`writer lock held by PID ${writer.pid} (${writer.mode} mode)`);
+    return readOnlyFallback(root, `writer lock held by PID ${writer.pid} (${writer.mode} mode)`);
   }
   if (existing && isProcessAlive(existing.pid)) {
-    return readOnlyFallback(`live daemon PID ${existing.pid} holds the project lock`);
+    return readOnlyFallback(root, `live daemon PID ${existing.pid} holds the project lock`);
   }
   // This session's own install was upgraded or removed underneath it (#2335):
   // its code no longer loads whole, so as the project's writer it would only
@@ -159,9 +160,13 @@ function makeFallbackEngine(root: string): MCPEngine {
   // for the same reason, which is how it got here.
   if (CodeGraphPackageVersion !== '0.0.0-unknown' &&
       installChangedReason(CodeGraphPackageJsonPath, CodeGraphPackageVersion) !== null) {
-    return readOnlyFallback('this session\'s CodeGraph install was upgraded or removed; restart the session to use the current one');
+    return readOnlyFallback(root, 'this session\'s CodeGraph install was upgraded or removed; restart the session to use the current one');
   }
-  return new MCPEngine({ writerLockRoot: root, queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX });
+  // The MCP host's own process, which `codegraph index` must not stop: it steps
+  // aside for the rebuild and comes back after it.
+  return new MCPEngine({
+    writerLockRoot: root, queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX, rebuildHandover: { root },
+  });
 }
 
 /**
@@ -437,7 +442,7 @@ async function outwaitCandidate(root: string, handoverFrom: number | null, pid: 
   while (Date.now() < deadline) {
     if (!heldForUs()) return false;
     let holder: number | undefined;
-    try { holder = decodeLockInfo(readRegularFile(getDaemonPidPath(root), 'utf8'))?.pid; } catch { holder = undefined; }
+    try { holder = decodeLockInfo(fs.readFileSync(getDaemonPidPath(root), 'utf8'))?.pid; } catch { holder = undefined; }
     if (holder !== pid || !isProcessAlive(pid)) return true;
     await sleep(25);
   }
@@ -611,6 +616,10 @@ export class MCPServer {
       // a client that only lists the tools, which is what most sessions in a
       // folder with no index do, never needs one (#3250).
       onWorkBegins: () => this.armLivenessWatchdog(),
+      // This process is the MCP host's own: `codegraph index` cannot stop it as
+      // it stops the shared daemon, so it steps aside for the rebuild (closing
+      // the index, releasing the writer lock taken above) and comes back after.
+      rebuildHandover: { root: writerRoot },
     });
     const transport = new StdioTransport({ exitOnClose: false, onClose: () => { void this.stop(); } });
     this.session = new MCPSession(transport, this.engine, {
