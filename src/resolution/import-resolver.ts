@@ -5091,7 +5091,12 @@ function findExportedSymbolWalk(
  */
 function exportedMember(idx: FileExportIndex, want: { isDefault: boolean; isNamespace: boolean; exportedName: string; memberName: string | null }): Node | undefined {
   const name = want.isDefault ? null : want.isNamespace ? want.memberName : want.exportedName;
-  return name ? idx.members.get(name) : undefined;
+  const member = name ? idx.members.get(name) : undefined;
+  // `default` asked for by name (`import("./m").default`) is the module's
+  // default export: CommonJS's `module.exports = { default }` is, an exported
+  // object's `default` property (`export const o = { default }`) is not (fork).
+  if (member && name === 'default' && !want.isNamespace && !/^(module\.)?exports::/.test(member.qualifiedName)) return undefined;
+  return member;
 }
 
 /** Node kinds that own static members reachable as `Container.member`. */

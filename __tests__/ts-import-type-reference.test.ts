@@ -101,6 +101,40 @@ describe('TypeScript import types', () => {
     }
   });
 
+  it.each(['ts', 'tsx'])('never take an object member named default for a module without one in %s', async (extension) => {
+    const cg = await indexed({
+      'src/schema.ts': 'export const schema = { default: () => 1 };\nexport class Svc {}\n',
+      'src/both.ts': 'export const schema = { default: () => 1 };\nexport default class Both {}\n',
+      [`src/use.${extension}`]: [
+        'export interface Holder {',
+        '  missing: import("./schema").default;',
+        '  real: import("./both").default;',
+        '}',
+        '',
+      ].join('\n'),
+    });
+    try {
+      expect(refs(cg, `src/use.${extension}`, 'missing')).toEqual([]);
+      expect(refs(cg, `src/use.${extension}`, 'real')).toEqual(['src/both.ts:Both']);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('keep a CommonJS module.exports default member for a destructured require', async () => {
+    const cg = await indexed({
+      'src/m.js': 'module.exports = { default: function runIt() { return 1; } };\n',
+      'src/use.js': 'const { default: d } = require("./m");\nfunction b() { d(); }\nmodule.exports = { b };\n',
+    });
+    try {
+      const b = cg.searchNodes('b', { limit: 20 }).map((r) => r.node).find((n) => n.name === 'b' && n.filePath === 'src/use.js');
+      expect(b).toBeDefined();
+      expect(cg.getCallees(b!.id).filter((r) => r.edge.kind === 'calls').map((r) => r.node.qualifiedName)).toEqual(['module.exports::default']);
+    } finally {
+      cg.close();
+    }
+  });
+
   it('reach the export of the module they name, not a namesake elsewhere', async () => {
     const cg = await indexed({
       'src/shapes.ts': 'export interface Shape { a: number }\n',
