@@ -38,6 +38,8 @@
 > - **`this.m()` across many classes indexes in linear time.** A project where many classes declare
 >   a method of the same name and call it through `this` no longer indexes in time that grows with the
 >   square of the class count; the graph is unchanged (fork fix for upstream #3631, PR #3633).
+> - **Python `self.m()` across many classes indexes in linear time.** The same fix for Python's `self`
+>   and `cls` calls, and for its `@overload` check (fork fix for upstream #3638, PR #3640).
 > - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
 >   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
 >   to an unrelated project `useForm` the file never imports. A name that could be a project alias
