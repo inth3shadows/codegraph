@@ -24,6 +24,12 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ColdFusion files are read with a newer CFML parser, so code it used to stumble over is now indexed: `elseif` chains, brace-less `try`, `savecontent` and function-listener expressions, dotted struct keys and property names, `java:` and `cfml:` static calls, and word operators such as `EQV` in queries; text that ColdFusion itself prints as written, like a `#…#` in a function without `output="true"` or inside a CFML comment, is no longer mistaken for calls.
 - ColdFusion (CFML) files are now read by the native engine by default, which indexes most CFML projects faster.
 - Python files with syntax errors are now read by the native engine as well, with the same results as before.
+- PHP files with syntax errors are now read by the native engine as well, with the same results as before.
+- C# files with syntax errors are now read by the native engine as well, with the same results as before.
+- Ruby files with syntax errors are now read by the native engine as well, with the same results as before.
+- Rust files with syntax errors are now read by the native engine as well, with the same results as before.
+- CFScript and CFQuery files with syntax errors are now read by the native engine as well, with the same results as before.
+- TypeScript and JavaScript files with syntax errors are now read by the native engine as well, with the same results as before.
 - Nix files with syntax errors are now read by the native engine as well, with the same results as before.
 - COBOL files with syntax errors are now read by the native engine as well, with the same results as before.
 - Erlang files with syntax errors are now read by the native engine as well, with the same results as before.
@@ -37,6 +43,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Indexing a JavaScript or TypeScript project where many classes declare a method of the same name, and their methods call it through `this`, no longer slows down with the square of the number of those classes (#3631).
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
 - A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
