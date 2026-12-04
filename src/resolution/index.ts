@@ -400,6 +400,25 @@ function readPackageJson(abs: string): Record<string, unknown> | null {
   }
 }
 
+/**
+ * Fork (#26): a script that can declare a module alias, by its file name: a
+ * bundler's, test runner's or framework's config, however a project splits it
+ * (`webpack.common.js`, `vite.config.base.ts`, `build/webpack.base.conf.js`,
+ * `electron.vite.config.ts`, CRA's `config-overrides.js`), and Babel's. The
+ * tool's name starts the file name or follows a separator, so `InviteForm.js`
+ * is no config. `build/` is not indexed, so the script is also looked for in
+ * a `build` or `config` folder beside an indexed file.
+ */
+const ALIAS_CONFIG_SCRIPT = /(?:^|[^a-z])(?:webpack|vite|rollup|rspack|rsbuild|babel|craco|metro|jest|esbuild|tsup|parcel|snowpack|razzle|quasar|config-overrides)[^/]*\.[cm]?[jt]s$|^(?:next|nuxt|svelte|astro|remix|vue)\.config\.[cm]?[jt]s$|^\.babelrc\.[cm]?js$/i;
+/** Fork (#26): Storybook's main config, whose `webpackFinal` / `viteFinal` can add an alias. */
+const ALIAS_CONFIG_STORYBOOK = /(?:^|\/)\.storybook\/main\.[cm]?[jt]s$/;
+/**
+ * Fork (#26): a data config that can declare one: an import map, Deno's
+ * config, Babel's JSON configs, and package.json (Parcel's `alias`, Jest's
+ * `moduleNameMapper`, the `browser` field).
+ */
+const ALIAS_CONFIG_DATA = /^(?:deno\.jsonc?|import[-_]?map\.json|\.babelrc(?:\.json)?|babel\.config\.json|jsconfig\.json|package\.json)$/i;
+
 /** A dependency spec that takes the package from the project: a protocol, or npm's bare local path. */
 const LOCAL_DEPENDENCY_SPEC = /^(?:(?:workspace|file|link|portal):|\.{1,2}\/|~\/|\/)/;
 
@@ -859,6 +878,9 @@ export class ReferenceResolver {
     this.searchedModules.clear();
     this.realModulesDirs.clear();
     this.ownPackageNames = null;
+    this.pathNames = null;
+    this.aliasConfigs = null;
+    this.aliasConfigMentions.clear();
     this.phpWebRoots = null;
     this.installedNames.clear();
     this.knownNames = null;
@@ -5034,6 +5056,12 @@ export class ReferenceResolver {
   private realModulesDirs = new Map<string, string>();
   /** The package names the project's own manifests give (see projectPackageNames). */
   private ownPackageNames: Set<string> | null = null;
+  /** Fork (#26): folder names and file stems the index holds (see projectPathNames). */
+  private pathNames: Set<string> | null = null;
+  /** Fork (#26): the texts of the configs that can declare an alias (see aliasConfigTexts). */
+  private aliasConfigs: string[] | null = null;
+  /** Fork (#26): whether an alias config names a package, by name. */
+  private aliasConfigMentions = new Map<string, boolean>();
   /** The name an installed package's own package.json gives, by `node_modules` folder and import name ('' for none). */
   private installedNames = new Map<string, string>();
 
@@ -5070,22 +5098,130 @@ export class ReferenceResolver {
    * qualifies, so `$lib/…`, `~/…`, `@/…` and `#…` keep the project's.
    */
   private isInstalledPackage(source: string, fromFile: string): boolean {
+    const install = this.packageInstall(source, fromFile);
+    if (install === null) return false;
+    // Fork (#26): no install anywhere and nothing in the project that could
+    // answer the name as an alias, so it is a package that isn't installed.
+    if (install.installed === undefined) return !this.mayBeProjectAlias(install.name);
+    return install.installed;
+  }
+
+  /**
+   * Where `source`'s package is installed, as Node would find it from
+   * `fromFile`: `installed` is true for a registry copy, false for a link to
+   * or a copy of one of the project's own packages, undefined when no
+   * `node_modules` folder Node searches holds it. Null when `source` is not a
+   * package name, or names the project's own package or a workspace member.
+   */
+  private packageInstall(source: string, fromFile: string): { name: string; installed: boolean | undefined } | null {
     const segments = source.split('/');
     const name = source.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]!;
     // Capitals only in a name npm accepted before it stopped, like `JSONStream`:
     // the folder listing below matches the spelling exactly.
-    if (!/^(?:@[A-Za-z0-9][\w.~-]*\/)?[A-Za-z0-9][\w.~-]*$/.test(name)) return false;
+    if (!/^(?:@[A-Za-z0-9][\w.~-]*\/)?[A-Za-z0-9][\w.~-]*$/.test(name)) return null;
     const normalized = fromFile.replace(/\\/g, '/');
     const fromDir = normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '';
     const scope = this.manifestScope(fromDir);
-    if (scope.own.has(name) || this.context.getWorkspacePackages?.()?.byName.has(name)) return false;
+    if (scope.own.has(name) || this.context.getWorkspacePackages?.()?.byName.has(name)) return null;
     for (const modules of this.modulesSearchedFrom(fromDir)) {
       // Not there at all: no answer to keep for it.
       if (this.listing(modules) === null) continue;
       const copy = this.isRegistryCopy(modules, name);
-      if (copy !== undefined) return copy && !this.isProjectPackageCopy(modules, name);
+      if (copy !== undefined) return { name, installed: copy && !this.isProjectPackageCopy(modules, name) };
     }
-    return false;
+    return { name, installed: undefined };
+  }
+
+  /**
+   * Could the package name `name`, which nothing installs, be an alias this
+   * resolver doesn't read, so the project's? It could when it is one of the
+   * project's own package names, when a folder or a file stem in the project
+   * is spelled the same (an alias usually names the folder it points at:
+   * `config`, a scoped `@app/utils`), or when a bundler or import-map config
+   * names it (webpack's `ui: path.resolve(…)`, Deno's `"helpers": "./h.ts"`).
+   */
+  private mayBeProjectAlias(name: string): boolean {
+    if (this.projectPackageNames().has(name)) return true;
+    const parts = name.startsWith('@') ? [name.slice(1, name.indexOf('/')), name.slice(name.indexOf('/') + 1)] : [name];
+    const paths = this.projectPathNames();
+    if (parts.some((p) => paths.has(p.toLowerCase()))) return true;
+    let answer = this.aliasConfigMentions.get(name);
+    if (answer === undefined) {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+      // A key (`ds:`), a quoted name or one of its paths (`'ds'`, `"ds/x"`),
+      // and the anchored shapes of webpack (`'ds$'`), Jest (`'^ds/(.*)$'`)
+      // and a Vite regex (`/^ds\//`). Only ever keeps an alias, never drops one.
+      const keyed = new RegExp(`(?:^|[^\\w$@/.-])${escaped}\\s*:|['"\`/]\\^?${escaped}(?:\\$|\\\\?/|['"\`])`);
+      answer = this.aliasConfigTexts().some((text) => keyed.test(text));
+      this.aliasConfigMentions.set(name, answer);
+    }
+    return answer;
+  }
+
+  /** Every folder name and file stem (lowercased, before the first dot) the index holds a file under. */
+  private projectPathNames(): Set<string> {
+    if (this.pathNames) return this.pathNames;
+    const names = new Set<string>();
+    for (const file of this.knownFiles ?? this.queries.getAllFilePaths()) {
+      for (const part of file.replace(/\\/g, '/').toLowerCase().split('/')) {
+        const dot = part.indexOf('.', 1);
+        names.add(dot === -1 ? part : part.slice(0, dot));
+      }
+    }
+    this.pathNames = names;
+    return names;
+  }
+
+  /**
+   * The text of every config file that can declare an alias: a bundler, test
+   * runner or framework config the index holds, and an import map or Babel
+   * config beside any indexed file (JSON the index may not hold).
+   */
+  private aliasConfigTexts(): string[] {
+    if (this.aliasConfigs) return this.aliasConfigs;
+    const texts: string[] = [];
+    const dirs = new Set<string>();
+    const seen = new Set<string>();
+    const add = (abs: string): void => {
+      if (seen.has(abs)) return;
+      seen.add(abs);
+      // A dangling link, an unreadable file or one deleted since indexing is
+      // no config: it must not stop resolution.
+      try {
+        const text = readSourceText(abs);
+        if (text !== null) texts.push(text);
+      } catch { /* not readable: skipped */ }
+    };
+    for (const file of this.knownFiles ?? this.queries.getAllFilePaths()) {
+      const normalized = file.replace(/\\/g, '/');
+      const base = normalized.slice(normalized.lastIndexOf('/') + 1);
+      if (ALIAS_CONFIG_SCRIPT.test(base) || ALIAS_CONFIG_STORYBOOK.test(normalized)) add(path.join(this.projectRoot, normalized));
+      // The file's folder and every enclosing one up to the root: an import
+      // map usually sits at the root, beside no source file.
+      let dir = normalized;
+      do {
+        dir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
+        if (dirs.has(dir)) break;
+        dirs.add(dir);
+      } while (dir !== '');
+    }
+    for (const dir of dirs) {
+      const listed = this.listing(path.join(this.projectRoot, dir));
+      if (!listed) continue;
+      for (const entry of listed) {
+        if (ALIAS_CONFIG_DATA.test(entry)) add(path.join(this.projectRoot, dir, entry));
+        // A script config the index left out: in an ignored folder such as
+        // vue-cli 2's `build/webpack.base.conf.js`, or not indexed beside one.
+        if (entry === 'build' || entry === 'config') {
+          const inner = path.join(this.projectRoot, dir, entry);
+          for (const name of this.listing(inner) ?? []) {
+            if (ALIAS_CONFIG_SCRIPT.test(name)) add(path.join(inner, name));
+          }
+        }
+      }
+    }
+    this.aliasConfigs = texts;
+    return texts;
   }
 
   /**

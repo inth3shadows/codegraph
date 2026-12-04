@@ -32,6 +32,11 @@
 >   `createCanvas().getContext('2d')` on a function declared to return `HTMLCanvasElement` or
 >   `OffscreenCanvas` no longer links the next call to the project's only method of that name
 >   (fork fix for upstream #3608, PR #3610).
+> - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
+>   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
+>   to an unrelated project `useForm` the file never imports. A name that could be a project alias
+>   still links: one a project folder or file shares, or one a bundler, Jest, Storybook or
+>   import-map config names (fork fix for fork #26; upstream #3369 covers installed packages only).
 > - **TypeScript parses the way tsc reads it.** The TypeScript and TSX grammars come from our
 >   own fork, [inth3shadows/tree-sitter-typescript](https://github.com/inth3shadows/tree-sitter-typescript)
 >   v0.25.2 (`tree-sitter-typescript-next` on crates.io and npm), which its CI checks against tsc.

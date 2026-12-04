@@ -27,9 +27,10 @@ function write(root: string, files: Record<string, string>): void {
 }
 
 /** Index `files` (relative to the temp dir) as a project rooted at `projectDir`. */
-async function index(files: Record<string, string>, projectDir = ''): Promise<CodeGraph> {
+async function index(files: Record<string, string>, projectDir = '', prepare?: (root: string) => void): Promise<CodeGraph> {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-undeclared-pkg-'));
   write(tempDir, files);
+  prepare?.(tempDir);
   cg = await CodeGraph.init(path.join(tempDir, projectDir), { index: true });
   return cg;
 }
@@ -421,5 +422,100 @@ describe('an undeclared specifier with no install evidence keeps linking', () =>
       'packages/app/src/main.ts': "import { makeKit } from '@acme/kit';\nexport function run() {\n  return makeKit();\n}\n",
     });
     expect(edgesFrom(graph, 'packages/app/src/main.ts')).toContain('calls packages/kit/src/index.ts:makeKit');
+  });
+});
+
+// Fork (inth3shadows/codegraph#26): a package nothing installs (a fresh clone,
+// or no package.json at all) is the package's too, unless something in the
+// project could answer its name as an alias.
+describe('fork #26: a name imported from a package nothing installs', () => {
+  it('links to no project export when there is no package.json and no node_modules', async () => {
+    const graph = await index({ 'main.ts': MAIN, 'decoy.ts': DECOY });
+    expect(edgesFrom(graph, 'main.ts')).toEqual([]);
+  });
+
+  it('links to no project export when package.json does not list it and nothing is installed', async () => {
+    const graph = await index({
+      'package.json': JSON.stringify({ name: 'app', dependencies: { react: '^18.0.0' } }),
+      'src/main.ts': MAIN,
+      'src/decoy.ts': DECOY,
+    });
+    expect(edgesFrom(graph, 'src/main.ts')).toEqual([]);
+  });
+
+  it('links to no project export from a scoped or subpath import', async () => {
+    const graph = await index({
+      'main.ts': "import { useForm } from '@hookform/core/form';\nexport function entry() {\n  return useForm();\n}\n",
+      'decoy.ts': DECOY,
+    });
+    expect(edgesFrom(graph, 'main.ts')).toEqual([]);
+  });
+
+  it('keeps linking a bare name a project folder shares (an alias to config/)', async () => {
+    const graph = await index({
+      'config/index.ts': 'export function load() { return 1; }\n',
+      'src/app.ts': "import { load } from 'config';\nexport function App() {\n  return load();\n}\n",
+    });
+    expect(edgesFrom(graph, 'src/app.ts')).toContain('calls config/index.ts:load');
+  });
+
+  it('keeps linking a Vite alias whose name no project path shares', async () => {
+    const graph = await index({
+      'vite.config.ts': "import path from 'path';\nexport default { resolve: { alias: { ds: path.resolve(__dirname, 'src/design') } } };\n",
+      'src/design/index.ts': 'export function Button() { return 1; }\n',
+      'src/app.ts': "import { Button } from 'ds';\nexport function App() {\n  return Button();\n}\n",
+    });
+    expect(edgesFrom(graph, 'src/app.ts')).toContain('calls src/design/index.ts:Button');
+  });
+
+  it('keeps linking an alias declared in a split webpack config (webpack.common.js)', async () => {
+    const graph = await index({
+      'webpack.common.js': "const path = require('path');\nmodule.exports = { resolve: { alias: { 'ds$': path.resolve(__dirname, 'src/design/index.ts') } } };\n",
+      'src/design/index.ts': 'export function Button() { return 1; }\n',
+      'src/app.ts': "import { Button } from 'ds';\nexport function App() {\n  return Button();\n}\n",
+    });
+    expect(edgesFrom(graph, 'src/app.ts')).toContain('calls src/design/index.ts:Button');
+  });
+
+  it("keeps linking an alias Jest's moduleNameMapper declares in package.json", async () => {
+    const graph = await index({
+      'package.json': JSON.stringify({ name: 'app', jest: { moduleNameMapper: { '^ds/(.*)$': '<rootDir>/src/design/$1' } } }),
+      'src/design/button.ts': 'export function Button() { return 1; }\n',
+      'src/app.ts': "import { Button } from 'ds/button';\nexport function App() {\n  return Button();\n}\n",
+    });
+    expect(edgesFrom(graph, 'src/app.ts')).toContain('calls src/design/button.ts:Button');
+  });
+
+  it("keeps linking an alias in vue-cli 2's build/webpack.base.conf.js, a folder the index skips", async () => {
+    const graph = await index({
+      'build/webpack.base.conf.js': "const path = require('path');\nmodule.exports = { resolve: { alias: { ds: path.resolve(__dirname, '../src/design') } } };\n",
+      'src/design/index.ts': 'export function Button() { return 1; }\n',
+      'src/app.ts': "import { Button } from 'ds';\nexport function App() {\n  return Button();\n}\n",
+    });
+    expect(edgesFrom(graph, 'src/app.ts')).toContain('calls src/design/index.ts:Button');
+  });
+
+  it('keeps linking an alias a Storybook main config adds', async () => {
+    const graph = await index({
+      '.storybook/main.ts': "export default { viteFinal: (c) => ({ ...c, resolve: { alias: { ds: '/src/design' } } }) };\n",
+      'src/design/index.ts': 'export function Button() { return 1; }\n',
+      'src/app.ts': "import { Button } from 'ds';\nexport function App() {\n  return Button();\n}\n",
+    });
+    expect(edgesFrom(graph, 'src/app.ts')).toContain('calls src/design/index.ts:Button');
+  });
+
+  it('keeps linking a scoped alias whose package part a project folder shares (@app/utils)', async () => {
+    const graph = await index({
+      'src/utils/index.ts': 'export function fmt() { return 1; }\n',
+      'src/app.ts': "import { fmt } from '@app/utils';\nexport function App() {\n  return fmt();\n}\n",
+    });
+    expect(edgesFrom(graph, 'src/app.ts')).toContain('calls src/utils/index.ts:fmt');
+  });
+
+  it.runIf(process.platform !== 'win32')('still resolves when a config beside the source is a dangling link', async () => {
+    const graph = await index({ 'main.ts': MAIN, 'decoy.ts': DECOY }, '', (root) => {
+      fs.symlinkSync(path.join(root, 'missing.json'), path.join(root, 'deno.json'));
+    });
+    expect(edgesFrom(graph, 'main.ts')).toEqual([]);
   });
 });
