@@ -35,6 +35,11 @@
 > - **A member call on an imported const has the member's type.** `const parent = client.create()`
 >   with `client` a typed const imported from another file now takes the type `create` returns, so
 >   `parent.extend()` links the right method (fork fix for upstream #3572, PR #3616).
+> - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
+>   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
+>   to an unrelated project `useForm` the file never imports. A name that could be a project alias
+>   still links: one a project folder or file shares, or one a bundler, Jest, Storybook or
+>   import-map config names (fork fix for fork #26; upstream #3369 covers installed packages only).
 > - **TypeScript parses the way tsc reads it.** The TypeScript and TSX grammars come from our
 >   own fork, [inth3shadows/tree-sitter-typescript](https://github.com/inth3shadows/tree-sitter-typescript)
 >   v0.25.2 (`tree-sitter-typescript-next` on crates.io and npm), which its CI checks against tsc.
