@@ -35,6 +35,9 @@
 > - **A member call on an imported const has the member's type.** `const parent = client.create()`
 >   with `client` a typed const imported from another file now takes the type `create` returns, so
 >   `parent.extend()` links the right method (fork fix for upstream #3572, PR #3616).
+> - **`this.m()` across many classes indexes in linear time.** A project where many classes declare
+>   a method of the same name and call it through `this` no longer indexes in time that grows with the
+>   square of the class count; the graph is unchanged (fork fix for upstream #3631, PR #3633).
 > - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
 >   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
 >   to an unrelated project `useForm` the file never imports. A name that could be a project alias
