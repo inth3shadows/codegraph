@@ -107,8 +107,21 @@ interface BashMemo {
   names: Set<string> | null;
   sources: Map<string, Array<{ pos: Pos; target: string }>>;
   defs: Map<string, Node[]>;
+  /** What each file defines by its end when the shell starts reading it fresh. */
   ends: Map<string, Map<string, Node>>;
-  reading: Set<string>;
+  /** The files being read, outermost first, with their depth. */
+  reading: Map<string, number>;
+  /** The same files, by depth. */
+  stack: string[];
+  /**
+   * Within one outermost walk, a file's state where a sourcing cycle cut it
+   * short (`loopedTo`: the file it looped back to). Used again only while that
+   * file is still being read, and dropped when the walk ends: the same file
+   * read fresh defines more.
+   */
+  partial: Map<string, { state: Map<string, Node>; loopedTo: string }>;
+  /** The shallowest depth the walk below the current file looped back to. */
+  cut: number;
   /** File -> the files that source or load it. */
   importers: Map<string, string[]> | null;
   /** `file\0name` -> the definition every importer agrees on (null: none or disagreement). */
@@ -126,7 +139,7 @@ const memos = new WeakMap<ResolutionContext, BashMemo>();
 function memoFor(context: ResolutionContext): BashMemo {
   let memo = memos.get(context);
   if (!memo) memos.set(context, (memo = {
-    names: null, sources: new Map(), defs: new Map(), ends: new Map(), reading: new Set(),
+    names: null, sources: new Map(), defs: new Map(), ends: new Map(), reading: new Map(), stack: [], partial: new Map(), cut: Infinity,
     importers: null, siblings: new Map(), batsDirs: null, sourcedBy: null, starters: new Map(),
   }));
   return memo;
@@ -280,24 +293,50 @@ function stateBefore(file: string, pos: Pos, memo: BashMemo, context: Resolution
 }
 
 /**
- * What `file` defines by its end, memoized per pass. A file already being read
- * further up contributes only its own functions where it recurs, which keeps
- * the walk linear and the answer independent of where the walk began.
+ * What `file` defines by its end. A file already being read further up
+ * contributes only its own functions where it recurs (sourcing usually behind
+ * an include guard), which keeps the walk linear.
+ *
+ * Only a state the walk reached without looping back above `file` is what
+ * `file` defines when read fresh, and only that one is kept for the pass. One
+ * a cycle cut short depends on the file it looped back to, and is kept for
+ * the rest of that walk alone: kept for the pass, it answered for `file`'s
+ * own calls too, which then missed what a file sourced after the loop
+ * redefines.
  */
 function endState(file: string, memo: BashMemo, context: ResolutionContext): Map<string, Node> {
   const cached = memo.ends.get(file);
   if (cached) return cached;
-  // Met again inside a cycle (sourcing usually behind an include guard): only
-  // its own functions, the same whichever file the walk began from.
-  if (memo.reading.has(file)) return new Map(defsOf(file, memo, context).map((fn) => [fn.name, fn]));
-  memo.reading.add(file);
+  const depthAbove = memo.reading.get(file);
+  if (depthAbove !== undefined) {
+    memo.cut = Math.min(memo.cut, depthAbove);
+    return new Map(defsOf(file, memo, context).map((fn) => [fn.name, fn]));
+  }
+  const partial = memo.partial.get(file);
+  const loopedToDepth = partial ? memo.reading.get(partial.loopedTo) : undefined;
+  if (partial && loopedToDepth !== undefined) {
+    memo.cut = Math.min(memo.cut, loopedToDepth);
+    return partial.state;
+  }
+  const depth = memo.stack.length;
+  const cutAbove = memo.cut;
+  memo.reading.set(file, depth);
+  memo.stack.push(file);
+  memo.cut = Infinity;
+  let state: Map<string, Node>;
+  let cut: number;
   try {
-    const state = stateBefore(file, [Number.MAX_SAFE_INTEGER, 0], memo, context);
-    memo.ends.set(file, state);
-    return state;
+    state = stateBefore(file, [Number.MAX_SAFE_INTEGER, 0], memo, context);
   } finally {
+    cut = memo.cut;
+    memo.cut = cut < depth ? Math.min(cutAbove, cut) : cutAbove;
+    memo.stack.pop();
     memo.reading.delete(file);
   }
+  if (cut < depth) memo.partial.set(file, { state, loopedTo: memo.stack[cut]! });
+  else memo.ends.set(file, state);
+  if (depth === 0) memo.partial.clear();
+  return state;
 }
 
 /**

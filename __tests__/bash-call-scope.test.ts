@@ -246,6 +246,27 @@ describe('Bash call scope', () => {
     }
   });
 
+  // The library sources the main script back (stopped by its guard) and then
+  // c.sh, whose g replaces main's: the shell runs c.sh's g from `run`.
+  // Resolving the library first used to keep main.sh's state as the cycle
+  // cut it short, so `run` linked main.sh's own g.
+  it('a file a sourcing cycle reaches part-way is read in full when its own calls resolve', async () => {
+    for (const [lib, main] of [['a_lib', 'm_main'], ['z_lib', 'b_main']]) {
+      const graph = await index({
+        [`${main}.sh`]: `g() { echo main; }\nsource ./${lib}.sh\nrun() { g; }\n`,
+        [`${lib}.sh`]: `[ -n "$LIB" ] && return\nLIB=1\nsource ./${main}.sh\nsource ./c.sh\nhelper() { g; }\n`,
+        'c.sh': 'g() { echo c; }\n',
+      });
+      const calls = edges(graph, 'calls');
+      expect(calls).toContain(`${main}.sh:run -> c.sh:g (function)`);
+      expect(calls).toContain(`${lib}.sh:helper -> c.sh:g (function)`);
+      cg?.destroy();
+      cg = undefined;
+      fs.rmSync(dir!, { recursive: true, force: true });
+      dir = undefined;
+    }
+  });
+
   it('sync drops a call when the middle file of a chain is removed, and links it when one is added', async () => {
     const graph = await index({
       'main.sh': 'source ./mid.sh\nleafFn\n',
