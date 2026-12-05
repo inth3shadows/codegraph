@@ -124,10 +124,19 @@ function matchScriptDirectory(compact: string): ScriptDirectory | null {
  * `use` sits at the top level of the script (bare, or under
  * export/readonly/declare). One inside a function, a branch or a loop, or an
  * appending `+=`, makes the value depend on what ran — nothing is assumed.
+ *
+ * A function body runs when it is called, after whatever the rest of the file
+ * has assigned by then, so a use inside one has a value only when the file
+ * assigns the name nowhere else.
  */
 function topLevelValueAt(name: string, use: SyntaxNode, ctx: ExtractorContext): string | null {
   let root = use;
-  while (root.parent) root = root.parent;
+  let inFunction = false;
+  while (root.parent) {
+    if (root.type === 'function_definition') inFunction = true;
+    root = root.parent;
+  }
+  if (inFunction && (assignmentCounts(root, ctx).get(name) ?? 0) > 1) return null;
   let last: SyntaxNode | null = null;
   for (const assignment of root.descendantsOfType('variable_assignment', root.startPosition, use.startPosition)) {
     if (!assignment || assignment.startIndex >= use.startIndex) continue;
@@ -139,6 +148,22 @@ function topLevelValueAt(name: string, use: SyntaxNode, ctx: ExtractorContext): 
   const value = assignmentValue(last);
   if (!value || ctx.source.slice(last.startIndex, value.startIndex).includes('+=')) return null;
   return getNodeText(value, ctx.source);
+}
+
+// Keyed by the tree: web-tree-sitter hands out a new object for each walk to a node.
+const ASSIGNMENT_COUNTS = new WeakMap<object, Map<string, number>>();
+
+/** How many times the file assigns each name, anywhere in it; read once per file. */
+function assignmentCounts(root: SyntaxNode, ctx: ExtractorContext): Map<string, number> {
+  let counts = ASSIGNMENT_COUNTS.get(root.tree);
+  if (counts) return counts;
+  counts = new Map();
+  for (const assignment of root.descendantsOfType('variable_assignment')) {
+    const name = assignment && assignmentName(assignment, ctx.source);
+    if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  ASSIGNMENT_COUNTS.set(root.tree, counts);
+  return counts;
 }
 
 /** A script-directory expression, read directly or through a variable. */

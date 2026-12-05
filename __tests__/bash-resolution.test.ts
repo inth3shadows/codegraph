@@ -154,6 +154,23 @@ describe('paths anchored to the script directory', () => {
     expect(refs).toEqual([]);
   });
 
+  // A function body runs when it is called, after whatever the rest of the
+  // file assigns: `DIR="$DIR/sub"` below runs before `load_util`, so the
+  // shell sources sub/util.sh, not the util.sh the first assignment names.
+  it('reads a variable in a function body only when the file never assigns it again', () => {
+    const refs = importRefs('main.sh', [
+      'DIR="$(dirname "$0")"',
+      'load_util() { source "$DIR/util.sh"; }',
+      'DIR="$DIR/sub"',
+      'load_util',
+      'HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+      'load_lib() { source "$HERE/lib.sh"; }',
+      'load_lib',
+      '',
+    ].join('\n'));
+    expect(refs).toEqual(['lib.sh']);
+  });
+
   it('leaves a `$0` path that climbs out of the project unresolved', async () => {
     const graph = await index({
       'scripts/run.sh': 'source "$(dirname "$0")/../../outside.sh"\n',
