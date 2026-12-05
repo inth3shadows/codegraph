@@ -40,6 +40,8 @@
 >   square of the class count; the graph is unchanged (fork fix for upstream #3631, PR #3633).
 > - **Python `self.m()` across many classes indexes in linear time.** The same fix for Python's `self`
 >   and `cls` calls, and for its `@overload` check (fork fix for upstream #3638, PR #3640).
+> - **A Python call through a parameter or local is not the imported function of that name.** `def run(helper): helper()`
+>   no longer links to the file's imported `helper`; `helper=helper` defaults still do (fork fix for upstream #3649; upstream PR #3652).
 > - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
 >   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
 >   to an unrelated project `useForm` the file never imports. A name that could be a project alias
