@@ -1108,9 +1108,11 @@ function pythonFunctionIndex(filePath: string, context: ResolutionContext): { fu
 function pythonScopeBinding(scope: Node, name: string, context: ResolutionContext): PythonReceiverBinding | null {
   const { params, selfDefaulted, statements, nested } = pythonScopeText(scope, context);
   // Only a statement that has the name as a word can bind it or declare it
-  // `global`: read those alone, in order, so a function calling a thousand
-  // imported names is read once and not once for each name.
-  const named = (pythonScopeWords(scope, statements, context).get(name) ?? []).map((i) => statements[i]!);
+  // `global`: in a long function read those alone, in order, so one calling a
+  // thousand imported names is read once and not once for each name. A short
+  // one is read whole, which costs less than keeping an index of its words.
+  const named = statements.length <= PYTHON_SCOPE_WORDS_FROM ? statements
+    : (pythonScopeWords(scope, statements, context).get(name) ?? []).map((i) => statements[i]!);
   if (named.some((st) => pythonDeclaresGlobal(st, name))) return 'module';
   // `def f(helper=helper)` holds what `helper` is where the def is written
   // (#3649): a local of its own only once the body assigns it again.
@@ -1129,6 +1131,9 @@ function pythonScopeBinding(scope: Node, name: string, context: ResolutionContex
   }
   return imported;
 }
+
+/** How many statements a function has before its words are indexed (pythonScopeWords). */
+const PYTHON_SCOPE_WORDS_FROM = 64;
 
 /** Each word of a function's own statements, to the indexes of the statements that hold it, ascending. */
 function pythonScopeWords(scope: Node, statements: string[], context: ResolutionContext): Map<string, number[]> {
