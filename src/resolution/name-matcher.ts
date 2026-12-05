@@ -16187,7 +16187,8 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
 
 /**
  * Whether an import-resolved `result` is the file's import of a Python name
- * read as a value while the code around the reference binds that name itself
+ * read as a value or called while the code around the reference binds that
+ * name itself
  * (pythonReceiverBinding): a parameter or a local of the function it is
  * written in or of one enclosing it, a loop / `with` / `except` target, a
  * nested `def`, or a lambda parameter or comprehension variable on its own
@@ -16198,10 +16199,13 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
  * named like a class the file imports is that class as a rule: pydantic's
  * `BaseModel = import_cached_base_model()` under an `if TYPE_CHECKING:` import
  * of `BaseModel`, read by `issubclass(b, BaseModel)`. And a pytest fixture is
- * what a test's parameter of its name receives, so it stays linked.
+ * what a test's parameter of its name receives, so it stays linked. A call
+ * is the same question: `def run(helper): return helper()` calls its
+ * parameter, not the `helper` its file imports (#3649).
  */
 export function isImportShadowedByPythonBinding(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  if (ref.language !== 'python' || ref.referenceKind !== 'function_ref' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return false;
+  if (ref.language !== 'python' || (ref.referenceKind !== 'function_ref' && ref.referenceKind !== 'calls') ||
+      !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return false;
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target || target.kind !== 'function' || isPytestFixture(target, context)) return false;
   return pythonReceiverBinding(ref.referenceName, ref, context) === 'local';
