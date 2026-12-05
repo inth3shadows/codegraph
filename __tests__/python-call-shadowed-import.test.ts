@@ -131,6 +131,24 @@ def outer_param(helper):
     def inner(helper=helper):
         return helper()
     return inner
+
+
+def lambda_default():
+    f = lambda helper=helper: helper()
+    return f
+
+
+def lambda_param():
+    f = lambda helper: helper()
+    return f
+
+
+class OwnHelper:
+    def helper(self):
+        return 1
+
+    def method_default(self, helper=helper):
+        return helper()
 `,
   'tests/__init__.py': '',
   'tests/fixtures.py': `import pytest
@@ -213,6 +231,15 @@ describe('a parameter whose default is the name itself holds what the name is wh
   it('a local again when the body assigns it, and the enclosing parameter inside another function', () => {
     expect(linksFrom('pkg/more.py', 'default_import_rebound')).toEqual([]);
     expect(linksFrom('pkg/more.py', 'outer_param::inner')).toEqual([]);
+  });
+
+  it('a lambda\'s parameter defaulted to the name is the import; one without a default is the lambda\'s own', () => {
+    expect(linksFrom('pkg/more.py', 'lambda_default')).toEqual([HELPER]);
+    expect(linksFrom('pkg/more.py', 'lambda_param')).toEqual([]);
+  });
+
+  it('a method\'s default is read in its class body, which may bind the name: not linked to the import', () => {
+    expect(linksFrom('pkg/more.py', 'OwnHelper::method_default')).toEqual([]);
   });
 });
 

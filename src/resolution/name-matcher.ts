@@ -1111,8 +1111,10 @@ function pythonScopeBinding(scope: Node, name: string, context: ResolutionContex
     : (pythonScopeWords(scope, statements, context).get(name) ?? []).map((i) => statements[i]!);
   if (named.some((st) => pythonDeclaresGlobal(st, name))) return 'module';
   // `def f(helper=helper)` holds what `helper` is where the def is written
-  // (#3649): a local of its own only once the body assigns it again.
-  if ((params.includes(name) && !selfDefaulted.includes(name)) || nested.includes(name)) return 'local';
+  // (#3649): a local of its own only once the body assigns it again. Not for
+  // a method: its default is read in the class body, which may bind the name
+  // itself (`def helper(self)` above it), and that is not followed here.
+  if ((params.includes(name) && (scope.kind === 'method' || !selfDefaulted.includes(name))) || nested.includes(name)) return 'local';
   let imported: Exclude<PythonReceiverBinding, string> | null = null;
   for (const st of named) {
     const binding = pythonImportBinds(st, name);
@@ -1205,12 +1207,16 @@ function pythonScopeText(scope: Node, context: ResolutionContext): { params: str
     const open = /\bdef\s+\w+\s*(?:\[[^\]]*\]\s*)?\(/.exec(head);
     const list = open ? head.slice(open.index + open[0].length, pythonClosingParen(head, open.index + open[0].length - 1)) : '';
     const params = open ? pythonParamNames(list) : [];
-    const selfDefaulted = pythonTopLevelParts(list)
-      .map((p) => /^\s*([A-Za-z_]\w*)\s*(?::[^=]*)?=\s*([A-Za-z_]\w*)\s*$/.exec(p))
-      .filter((m): m is RegExpExecArray => !!m && m[1] === m[2])
-      .map((m) => m[1]!);
-    return { params, selfDefaulted, statements, nested };
+    return { params, selfDefaulted: pythonSelfDefaulted(list), statements, nested };
   });
+}
+
+/** The parameters of a `def` or `lambda` parameter list whose default is the name itself: `helper=helper`. */
+function pythonSelfDefaulted(list: string): string[] {
+  return pythonTopLevelParts(list)
+    .map((p) => /^\s*([A-Za-z_]\w*)\s*(?::[^=]*)?=\s*([A-Za-z_]\w*)\s*$/.exec(p))
+    .filter((m): m is RegExpExecArray => !!m && m[1] === m[2])
+    .map((m) => m[1]!);
 }
 
 /** The index of the bracket closing the one at `open`, or the text's end. */
@@ -1414,7 +1420,9 @@ function pythonStatementBinders(lines: string[], first: number, last: number): P
       else if (c === ')' || c === ']' || c === '}') { if (depth === 0) { stop = i; break; } depth--; }
       else if (c === ',' && depth === 0) { stop = i; break; }
     }
-    lambdas.push({ params: pythonParamNames(text.slice(from, colon)), from: colon, to: stop, reach: stop });
+    // `lambda helper=helper: helper()` holds what `helper` is around the lambda.
+    const own = pythonSelfDefaulted(text.slice(from, colon));
+    lambdas.push({ params: pythonParamNames(text.slice(from, colon)).filter((p) => !own.includes(p)), from: colon, to: stop, reach: stop });
   }
   // A comprehension's `for` sits inside the brackets it binds in: the nearest
   // still open where it stands.
