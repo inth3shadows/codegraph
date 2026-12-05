@@ -128,6 +128,21 @@ describe('a large file indexes in the time its size asks for', () => {
     expect(cg!.getCallers(named('pkg/tool.py', 'in_loop').id)).toHaveLength(0);
   });
 
+  it('a Python function calling a thousand imported names: each call is the import unless the function binds the name', async () => {
+    const names = 1_000;
+    const { text } = fill(0.5 * MB, (i) => `    r${i} = fn${i % names}(${i})\n`,
+      `from pkg.tools import ${Array.from({ length: names }, (_, k) => `fn${k}`).join(', ')}\n\ndef giant(fn7):\n`,
+      // A late assignment makes `fn3` the function's own throughout (#3649).
+      '    fn3 = None\n    return r0\n');
+    const tools = Array.from({ length: names }, (_, k) => `def fn${k}(x):\n    return x\n`).join('\n');
+    expect(await index({ 'src/big.py': text, 'pkg/__init__.py': '', 'pkg/tools.py': tools })).toBeLessThan(ALLOWED_MS);
+    const calledBy = (name: string) => cg!.getCallers(named('pkg/tools.py', name).id).map((c) => c.node.name).filter((n) => n !== 'big.py');
+    expect(calledBy('fn0')).toEqual(['giant']);
+    expect(calledBy('fn999')).toEqual(['giant']);
+    expect(calledBy('fn3')).toEqual([]);
+    expect(calledBy('fn7')).toEqual([]);
+  });
+
   it('a Ruby class of methods: each as visible as the last visibility call above it says', async () => {
     const methods = (from: number, bytes: number) => fill(bytes, (i) => `  def thing${from + i}(name)\n    name.to_s + "${i}"\n  end\n\n`);
     const open = methods(0, 0.4 * MB);

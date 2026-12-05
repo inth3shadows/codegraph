@@ -2267,8 +2267,9 @@ export class ReferenceResolver {
     // A name the calling code binds in scope at the reference — a parameter, a
     // local, a nested function, in the calling function or one around it — is
     // that binding, which the name match below finds (#2949), and so is the
-    // receiver of `stream.onAbort()` (#2953).
-    if (importResult && isImportShadowedByJsBinding(importResult, ref, this.context)) importResult = null;
+    // receiver of `stream.onAbort()` (#2953). The same holds for a Python call (#3649).
+    if (importResult && (isImportShadowedByJsBinding(importResult, ref, this.context) ||
+        isImportShadowedByPythonBinding(importResult, ref, this.context))) importResult = null;
     if (this.profileStages) this.stageAdd('viaImport', ref, !!importResult, tImp);
     if (importResult) {
       if (importResult.confidence >= 0.9) return importResult;

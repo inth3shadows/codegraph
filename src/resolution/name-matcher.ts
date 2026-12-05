@@ -1106,11 +1106,21 @@ function pythonFunctionIndex(filePath: string, context: ResolutionContext): { fu
 
 /** How the function `scope` itself binds `name`; null when it doesn't, and an enclosing scope decides. */
 function pythonScopeBinding(scope: Node, name: string, context: ResolutionContext): PythonReceiverBinding | null {
-  const { params, statements, nested } = pythonScopeText(scope, context);
-  if (statements.some((st) => pythonDeclaresGlobal(st, name))) return 'module';
-  if (params.includes(name) || nested.includes(name)) return 'local';
+  const { params, selfDefaulted, statements, nested } = pythonScopeText(scope, context);
+  // Only a statement that has the name as a word can bind it or declare it
+  // `global`: in a long function read those alone, in order, so one calling a
+  // thousand imported names is read once and not once for each name. A short
+  // one is read whole, which costs less than keeping an index of its words.
+  const named = statements.length <= PYTHON_SCOPE_WORDS_FROM ? statements
+    : (pythonScopeWords(scope, statements, context).get(name) ?? []).map((i) => statements[i]!);
+  if (named.some((st) => pythonDeclaresGlobal(st, name))) return 'module';
+  // `def f(helper=helper)` holds what `helper` is where the def is written
+  // (#3649): a local of its own only once the body assigns it again. Not for
+  // a method: its default is read in the class body, which may bind the name
+  // itself (`def helper(self)` above it), and that is not followed here.
+  if ((params.includes(name) && (scope.kind === 'method' || !selfDefaulted.includes(name))) || nested.includes(name)) return 'local';
   let imported: Exclude<PythonReceiverBinding, string> | null = null;
-  for (const st of statements) {
+  for (const st of named) {
     const binding = pythonImportBinds(st, name);
     if (binding === undefined) {
       if (pythonStatementBinds(st, name)) return 'local';
@@ -1124,12 +1134,31 @@ function pythonScopeBinding(scope: Node, name: string, context: ResolutionContex
   return imported;
 }
 
+/** How many statements a function has before its words are indexed (pythonScopeWords). */
+const PYTHON_SCOPE_WORDS_FROM = 64;
+
+/** Each word of a function's own statements, to the indexes of the statements that hold it, ascending. */
+function pythonScopeWords(scope: Node, statements: string[], context: ResolutionContext): Map<string, number[]> {
+  return pythonNameScan(context, `scopewords\0${scope.id}`, () => {
+    const words = new Map<string, number[]>();
+    statements.forEach((st, i) => {
+      for (const [word] of st.matchAll(/\w+/g)) {
+        const at = words.get(word);
+        if (!at) words.set(word, [i]);
+        else if (at[at.length - 1] !== i) at.push(i);
+      }
+    });
+    return words;
+  });
+}
+
 /**
- * The parameter names of the function `scope`, the statements of its own
- * body (continuation lines joined, strings blanked, split on `;`), and the
- * names its nested `def`s and `class`es bind, whose bodies are not its own.
+ * The parameter names of the function `scope` (and those whose default is the
+ * name itself, `helper=helper`), the statements of its own body (continuation
+ * lines joined, strings blanked, split on `;`), and the names its nested
+ * `def`s and `class`es bind, whose bodies are not its own.
  */
-function pythonScopeText(scope: Node, context: ResolutionContext): { params: string[]; statements: string[]; nested: string[] } {
+function pythonScopeText(scope: Node, context: ResolutionContext): { params: string[]; selfDefaulted: string[]; statements: string[]; nested: string[] } {
   return pythonNameScan(context, `scope\0${scope.id}`, () => {
     const lines = pythonMemberLines(scope.filePath, context);
     const last = Math.min(scope.endLine, lines.length);
@@ -1180,9 +1209,18 @@ function pythonScopeText(scope: Node, context: ResolutionContext): { params: str
     // `def name[T](a, *b, c: int = 1, **d)`: the names between the brackets.
     const head = header ?? '';
     const open = /\bdef\s+\w+\s*(?:\[[^\]]*\]\s*)?\(/.exec(head);
-    const params = open ? pythonParamNames(head.slice(open.index + open[0].length, pythonClosingParen(head, open.index + open[0].length - 1))) : [];
-    return { params, statements, nested };
+    const list = open ? head.slice(open.index + open[0].length, pythonClosingParen(head, open.index + open[0].length - 1)) : '';
+    const params = open ? pythonParamNames(list) : [];
+    return { params, selfDefaulted: pythonSelfDefaulted(list), statements, nested };
   });
+}
+
+/** The parameters of a `def` or `lambda` parameter list whose default is the name itself: `helper=helper`. */
+function pythonSelfDefaulted(list: string): string[] {
+  return pythonTopLevelParts(list)
+    .map((p) => /^\s*([A-Za-z_]\w*)\s*(?::[^=]*)?=\s*([A-Za-z_]\w*)\s*$/.exec(p))
+    .filter((m): m is RegExpExecArray => !!m && m[1] === m[2])
+    .map((m) => m[1]!);
 }
 
 /** The index of the bracket closing the one at `open`, or the text's end. */
@@ -1386,7 +1424,9 @@ function pythonStatementBinders(lines: string[], first: number, last: number): P
       else if (c === ')' || c === ']' || c === '}') { if (depth === 0) { stop = i; break; } depth--; }
       else if (c === ',' && depth === 0) { stop = i; break; }
     }
-    lambdas.push({ params: pythonParamNames(text.slice(from, colon)), from: colon, to: stop, reach: stop });
+    // `lambda helper=helper: helper()` holds what `helper` is around the lambda.
+    const own = pythonSelfDefaulted(text.slice(from, colon));
+    lambdas.push({ params: pythonParamNames(text.slice(from, colon)).filter((p) => !own.includes(p)), from: colon, to: stop, reach: stop });
   }
   // A comprehension's `for` sits inside the brackets it binds in: the nearest
   // still open where it stands.
@@ -16187,7 +16227,8 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
 
 /**
  * Whether an import-resolved `result` is the file's import of a Python name
- * read as a value while the code around the reference binds that name itself
+ * read as a value or called while the code around the reference binds that
+ * name itself
  * (pythonReceiverBinding): a parameter or a local of the function it is
  * written in or of one enclosing it, a loop / `with` / `except` target, a
  * nested `def`, or a lambda parameter or comprehension variable on its own
@@ -16198,10 +16239,13 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
  * named like a class the file imports is that class as a rule: pydantic's
  * `BaseModel = import_cached_base_model()` under an `if TYPE_CHECKING:` import
  * of `BaseModel`, read by `issubclass(b, BaseModel)`. And a pytest fixture is
- * what a test's parameter of its name receives, so it stays linked.
+ * what a test's parameter of its name receives, so it stays linked. A call
+ * is the same question: `def run(helper): return helper()` calls its
+ * parameter, not the `helper` its file imports (#3649).
  */
 export function isImportShadowedByPythonBinding(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  if (ref.language !== 'python' || ref.referenceKind !== 'function_ref' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return false;
+  if (ref.language !== 'python' || (ref.referenceKind !== 'function_ref' && ref.referenceKind !== 'calls') ||
+      !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return false;
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target || target.kind !== 'function' || isPytestFixture(target, context)) return false;
   return pythonReceiverBinding(ref.referenceName, ref, context) === 'local';
