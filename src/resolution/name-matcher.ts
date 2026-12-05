@@ -1106,9 +1106,11 @@ function pythonFunctionIndex(filePath: string, context: ResolutionContext): { fu
 
 /** How the function `scope` itself binds `name`; null when it doesn't, and an enclosing scope decides. */
 function pythonScopeBinding(scope: Node, name: string, context: ResolutionContext): PythonReceiverBinding | null {
-  const { params, statements, nested } = pythonScopeText(scope, context);
+  const { params, selfDefaulted, statements, nested } = pythonScopeText(scope, context);
   if (statements.some((st) => pythonDeclaresGlobal(st, name))) return 'module';
-  if (params.includes(name) || nested.includes(name)) return 'local';
+  // `def f(helper=helper)` holds what `helper` is where the def is written
+  // (#3649): a local of its own only once the body assigns it again.
+  if ((params.includes(name) && !selfDefaulted.includes(name)) || nested.includes(name)) return 'local';
   let imported: Exclude<PythonReceiverBinding, string> | null = null;
   for (const st of statements) {
     const binding = pythonImportBinds(st, name);
@@ -1125,11 +1127,12 @@ function pythonScopeBinding(scope: Node, name: string, context: ResolutionContex
 }
 
 /**
- * The parameter names of the function `scope`, the statements of its own
- * body (continuation lines joined, strings blanked, split on `;`), and the
- * names its nested `def`s and `class`es bind, whose bodies are not its own.
+ * The parameter names of the function `scope` (and those whose default is the
+ * name itself, `helper=helper`), the statements of its own body (continuation
+ * lines joined, strings blanked, split on `;`), and the names its nested
+ * `def`s and `class`es bind, whose bodies are not its own.
  */
-function pythonScopeText(scope: Node, context: ResolutionContext): { params: string[]; statements: string[]; nested: string[] } {
+function pythonScopeText(scope: Node, context: ResolutionContext): { params: string[]; selfDefaulted: string[]; statements: string[]; nested: string[] } {
   return pythonNameScan(context, `scope\0${scope.id}`, () => {
     const lines = pythonMemberLines(scope.filePath, context);
     const last = Math.min(scope.endLine, lines.length);
@@ -1180,8 +1183,13 @@ function pythonScopeText(scope: Node, context: ResolutionContext): { params: str
     // `def name[T](a, *b, c: int = 1, **d)`: the names between the brackets.
     const head = header ?? '';
     const open = /\bdef\s+\w+\s*(?:\[[^\]]*\]\s*)?\(/.exec(head);
-    const params = open ? pythonParamNames(head.slice(open.index + open[0].length, pythonClosingParen(head, open.index + open[0].length - 1))) : [];
-    return { params, statements, nested };
+    const list = open ? head.slice(open.index + open[0].length, pythonClosingParen(head, open.index + open[0].length - 1)) : '';
+    const params = open ? pythonParamNames(list) : [];
+    const selfDefaulted = pythonTopLevelParts(list)
+      .map((p) => /^\s*([A-Za-z_]\w*)\s*(?::[^=]*)?=\s*([A-Za-z_]\w*)\s*$/.exec(p))
+      .filter((m): m is RegExpExecArray => !!m && m[1] === m[2])
+      .map((m) => m[1]!);
+    return { params, selfDefaulted, statements, nested };
   });
 }
 

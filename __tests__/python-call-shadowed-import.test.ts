@@ -104,6 +104,33 @@ def class_local(make):
 
 def class_param(Style):
     return Style()
+
+
+def register(value):
+    return value
+
+
+def default_import(x, helper=helper):
+    return helper()
+
+
+def default_import_typed(x, helper: object = helper):
+    return helper()
+
+
+def default_import_value(helper=helper):
+    return register(helper)
+
+
+def default_import_rebound(fn, helper=helper):
+    helper = fn
+    return helper()
+
+
+def outer_param(helper):
+    def inner(helper=helper):
+        return helper()
+    return inner
 `,
   'tests/__init__.py': '',
   'tests/fixtures.py': `import pytest
@@ -173,6 +200,19 @@ describe('a Python call through a name the calling code binds (#3649)', () => {
 
   it('a def nested where the call can see it is that def', () => {
     expect(linksFrom('pkg/more.py', 'nested')).toEqual(['calls nested::helper@pkg/more.py']);
+  });
+});
+
+describe('a parameter whose default is the name itself holds what the name is where the def is written', () => {
+  it('the import, called or read as a value, with or without an annotation', () => {
+    expect(linksFrom('pkg/more.py', 'default_import')).toEqual([HELPER]);
+    expect(linksFrom('pkg/more.py', 'default_import_typed')).toEqual([HELPER]);
+    expect(linksFrom('pkg/more.py', 'default_import_value')).toEqual(['calls register@pkg/more.py', 'references helper@pkg/util.py']);
+  });
+
+  it('a local again when the body assigns it, and the enclosing parameter inside another function', () => {
+    expect(linksFrom('pkg/more.py', 'default_import_rebound')).toEqual([]);
+    expect(linksFrom('pkg/more.py', 'outer_param::inner')).toEqual([]);
   });
 });
 
