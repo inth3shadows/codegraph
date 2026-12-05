@@ -1107,12 +1107,16 @@ function pythonFunctionIndex(filePath: string, context: ResolutionContext): { fu
 /** How the function `scope` itself binds `name`; null when it doesn't, and an enclosing scope decides. */
 function pythonScopeBinding(scope: Node, name: string, context: ResolutionContext): PythonReceiverBinding | null {
   const { params, selfDefaulted, statements, nested } = pythonScopeText(scope, context);
-  if (statements.some((st) => pythonDeclaresGlobal(st, name))) return 'module';
+  // Only a statement that has the name as a word can bind it or declare it
+  // `global`: read those alone, in order, so a function calling a thousand
+  // imported names is read once and not once for each name.
+  const named = (pythonScopeWords(scope, statements, context).get(name) ?? []).map((i) => statements[i]!);
+  if (named.some((st) => pythonDeclaresGlobal(st, name))) return 'module';
   // `def f(helper=helper)` holds what `helper` is where the def is written
   // (#3649): a local of its own only once the body assigns it again.
   if ((params.includes(name) && !selfDefaulted.includes(name)) || nested.includes(name)) return 'local';
   let imported: Exclude<PythonReceiverBinding, string> | null = null;
-  for (const st of statements) {
+  for (const st of named) {
     const binding = pythonImportBinds(st, name);
     if (binding === undefined) {
       if (pythonStatementBinds(st, name)) return 'local';
@@ -1124,6 +1128,21 @@ function pythonScopeBinding(scope: Node, name: string, context: ResolutionContex
     }
   }
   return imported;
+}
+
+/** Each word of a function's own statements, to the indexes of the statements that hold it, ascending. */
+function pythonScopeWords(scope: Node, statements: string[], context: ResolutionContext): Map<string, number[]> {
+  return pythonNameScan(context, `scopewords\0${scope.id}`, () => {
+    const words = new Map<string, number[]>();
+    statements.forEach((st, i) => {
+      for (const [word] of st.matchAll(/\w+/g)) {
+        const at = words.get(word);
+        if (!at) words.set(word, [i]);
+        else if (at[at.length - 1] !== i) at.push(i);
+      }
+    });
+    return words;
+  });
 }
 
 /**
