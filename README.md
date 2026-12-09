@@ -48,6 +48,9 @@
 > - **A variable named `parent`, `self` or `cls` is a call's receiver.** In Java and PHP, `parent.tag()`
 >   and `$parent->tag()` now link the method of the variable's class instead of whatever `tag` the
 >   caller sees first; an untyped one links nothing (fork fix for upstream #3719, PR #3745).
+> - **A static factory's result is the type its class nests.** In Java, `Option.builder("a").get()` now links
+>   `Option.Builder.get`, the type `Option` nests under the name its factory returns, instead of another class's
+>   nested `Builder` (fork fix for upstream #3729, PR #3746).
 > - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
 >   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
 >   to an unrelated project `useForm` the file never imports. A name that could be a project alias
