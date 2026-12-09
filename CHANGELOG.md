@@ -51,6 +51,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Java: a call whose number of arguments none of a class's own overloads takes, such as `doc.text()` on a class that declares only `text(String)` and inherits `text()`, now links the superclass method it inherits instead of the class's own (#3721).
 - Indexing a JavaScript or TypeScript project where many classes declare a method of the same name, and their methods call it through `this`, no longer slows down with the square of the number of those classes (#3631).
 - Indexing a Python project where many classes declare a method of the same name, and their methods call it through `self` or `cls`, no longer slows down with the square of the number of those classes (#3638).
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
