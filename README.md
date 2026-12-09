@@ -42,6 +42,9 @@
 >   and `cls` calls, and for its `@overload` check (fork fix for upstream #3638, PR #3640).
 > - **A Python call through a parameter or local is not the imported function of that name.** `def run(helper): helper()`
 >   no longer links to the file's imported `helper`; `helper=helper` defaults still do (fork fix for upstream #3649; upstream PR #3652).
+> - **A Java call only a superclass's overload fits links that method.** `doc.text()` on a class
+>   that declares only `text(String)` and inherits `text()` now links the inherited `text()`, not the
+>   class's own; any doubt leaves the call where it was (fork fix for upstream #3721, PR #3743).
 > - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
 >   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
 >   to an unrelated project `useForm` the file never imports. A name that could be a project alias
