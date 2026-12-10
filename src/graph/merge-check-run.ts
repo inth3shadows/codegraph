@@ -17,12 +17,13 @@ import { CodeGraph } from '../index';
 import { getDatabasePath } from '../db';
 import { createDatabase } from '../db/sqlite-adapter';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
-import { blobsOf, exportTree, isAncestor, mergeBase, mergeTrees, readBlob, resolveCommit, treeOf } from '../sync/merge-tree';
+import { blobsOf, exportTree, isAncestor, isShallow, mergeBases, mergeTrees, readBlob, renamesBetween, resolveCommit, treeOf } from '../sync/merge-tree';
 import {
   findLostLinks,
   findMergeBreaks,
   linkKey,
   refKey,
+  renameSummary,
   sourceKey,
   type MergeBreak,
   type MergeLink,
@@ -31,7 +32,7 @@ import {
 } from './merge-check';
 
 /** Part of every summary's cache name: a change to what a summary holds must not read older ones. */
-const SUMMARY_VERSION = 2;
+const SUMMARY_VERSION = 3;
 
 export interface MergeCheckOptions {
   /** The project inside the repository, when it is not the repository root. */
@@ -54,6 +55,8 @@ export interface MergeCheckResult {
   ours: { ref: string; commit: string };
   theirs: { ref: string; commit: string };
   base: string | null;
+  /** Every merge base; with two, the base compared is the tree merging them, as git's own merge uses. */
+  bases: string[];
   /** Tree ids of the four trees compared (`checked` only). */
   trees: MergeTrees<string> | null;
   /** Files git could not merge by itself, relative to the project. Nothing inside them is reported. */
@@ -61,6 +64,8 @@ export interface MergeCheckResult {
   breaks: MergeBreak[];
   /** Links each side resolved that the merged tree no longer reaches (a route renamed under a client's request, say). */
   lostLinks: MergeLink[];
+  /** Trees whose index came up short (files that failed to index): results may be off, and nothing was cached for them. */
+  warnings: string[];
 }
 
 export async function runMergeCheck(
@@ -76,28 +81,42 @@ export async function runMergeCheck(
     ours: { ref: oursRef, commit: ours },
     theirs: { ref: theirsRef, commit: theirs },
     base,
+    bases: base ? [base] : [],
     trees: null,
     textualConflicts: [],
     breaks: [],
     lostLinks: [],
+    warnings: [],
   });
   if (isAncestor(repoRoot, theirs, ours)) return result('up-to-date', theirs);
   if (isAncestor(repoRoot, ours, theirs)) return result('fast-forward', ours);
-  const base = mergeBase(repoRoot, ours, theirs);
-  if (!base) return result('no-common-history', null);
+  const bases = mergeBases(repoRoot, ours, theirs);
+  if (bases.length === 0) {
+    if (isShallow(repoRoot)) {
+      throw new Error(
+        `this clone is shallow, so git cannot see whether ${oursRef} and ${theirsRef} share history: fetch it first (git fetch --unshallow, or fetch-depth: 0 in actions/checkout)`,
+      );
+    }
+    return result('no-common-history', null);
+  }
+  if (bases.length > 2) throw new Error(`${oursRef} and ${theirsRef} have ${bases.length} merge bases; merge-check handles one or two`);
 
   const merged = mergeTrees(repoRoot, ours, theirs);
   const prefix = projectPrefix(repoRoot, options.projectPath);
   const trees: MergeTrees<string> = {
-    base: treeOf(repoRoot, base),
+    // Two bases (criss-cross merges): git merges them into the base it merges from, so compare against that.
+    base: bases.length === 2 ? mergeTrees(repoRoot, bases[0]!, bases[1]!).tree : treeOf(repoRoot, bases[0]!),
     ours: treeOf(repoRoot, ours),
     theirs: treeOf(repoRoot, theirs),
     merged: merged.tree,
   };
   const cacheDir = options.cacheDir ?? defaultCacheDir();
   const summaries = {} as MergeTrees<TreeSummary>;
+  const warnings: string[] = [];
   for (const which of ['base', 'ours', 'theirs', 'merged'] as const) {
-    summaries[which] = await summarizeTree(repoRoot, trees[which], prefix, cacheDir, options.onProgress);
+    const s = await summarizeTree(repoRoot, trees[which], prefix, cacheDir, options.onProgress);
+    summaries[which] = s.summary;
+    if (s.warning) warnings.push(`${which}: ${s.warning}`);
   }
   const textualConflicts = merged.conflicted
     .filter((p) => !prefix || p.startsWith(`${prefix}/`))
@@ -110,6 +129,20 @@ export async function runMergeCheck(
     theirs: blobsOf(repoRoot, trees.theirs, prefix),
     merged: blobsOf(repoRoot, trees.merged, prefix),
   };
+  // A file one side renames is counted under the path the merged tree gives it, in every tree: the base and the
+  // other side still hold it under the old one.
+  const renamed = (side: 'ours' | 'theirs') =>
+    new Map([...renamesBetween(repoRoot, trees.base, trees[side], prefix)].filter(([, to]) => blobs.merged.has(to)));
+  const renames = { ours: renamed('ours'), theirs: renamed('theirs') };
+  const both = new Map([...renames.ours, ...renames.theirs]);
+  summaries.base = renameSummary(summaries.base, both);
+  summaries.ours = renameSummary(summaries.ours, renames.theirs);
+  summaries.theirs = renameSummary(summaries.theirs, renames.ours);
+  const moveBlobs = (m: Map<string, string>, map: ReadonlyMap<string, string>) =>
+    map.size === 0 ? m : new Map([...m].map(([f, id]) => [map.get(f) ?? f, id] as [string, string]));
+  blobs.base = moveBlobs(blobs.base, both);
+  blobs.ours = moveBlobs(blobs.ours, renames.theirs);
+  blobs.theirs = moveBlobs(blobs.theirs, renames.ours);
   const sameChange = new Set<string>();
   const bothChanged = new Set<string>();
   for (const f of new Set([...blobs.ours.keys(), ...blobs.theirs.keys()])) {
@@ -128,20 +161,83 @@ export async function runMergeCheck(
   };
   const ctx = { conflicted: textualConflicts, sameChange, textOf };
   return {
-    ...result('checked', base),
+    ...result('checked', bases[0]!),
+    bases,
     trees,
     textualConflicts,
     breaks: findMergeBreaks(summaries, ctx),
     lostLinks: findLostLinks(summaries, ctx),
+    warnings,
   };
+}
+
+/** `dir` relative to the repository, both resolved through symlinks; null when it lies outside. */
+function relativeInRepo(repoRoot: string, dir: string): string | null {
+  let rel: string;
+  try {
+    rel = path.relative(fs.realpathSync(repoRoot), fs.realpathSync(dir));
+  } catch {
+    return null;
+  }
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  return rel.split(path.sep).join('/');
+}
+
+/** Whether `dir` is inside the repository, however either path is spelled (a symlink, another drive). */
+export function projectInRepo(repoRoot: string, dir: string): boolean {
+  return relativeInRepo(repoRoot, dir) !== null;
 }
 
 /** The project's path inside the repository, with forward slashes; '' for the root. */
 function projectPrefix(repoRoot: string, projectPath: string | undefined): string {
   if (!projectPath) return '';
-  const rel = path.relative(fs.realpathSync(repoRoot), fs.realpathSync(projectPath)).split(path.sep).join('/');
-  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`${projectPath} is not inside ${repoRoot}`);
+  const rel = relativeInRepo(repoRoot, projectPath);
+  if (rel === null) throw new Error(`${projectPath} is not inside ${repoRoot}`);
   return rel;
+}
+
+/**
+ * Temp directories of the run in progress. An interrupt (Ctrl-C, a CI job
+ * cancelled) would skip the `finally` that deletes them, so while any exists a
+ * signal deletes them first.
+ */
+const liveDirs = new Set<string>();
+function onSignal(signal: NodeJS.Signals): void {
+  for (const dir of liveDirs) fs.rmSync(dir, { recursive: true, force: true });
+  liveDirs.clear();
+  process.off('SIGINT', onSignal);
+  process.off('SIGTERM', onSignal);
+  process.exit(signal === 'SIGTERM' ? 143 : 130);
+}
+function trackDir(dir: string): void {
+  if (liveDirs.size === 0) {
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+  }
+  liveDirs.add(dir);
+}
+function untrackDir(dir: string): void {
+  liveDirs.delete(dir);
+  if (liveDirs.size === 0) {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+  }
+}
+
+/** A cached summary as this build writes it; anything else is rebuilt. */
+function isSummary(x: unknown): x is TreeSummary {
+  const record = (v: unknown, optional = false) =>
+    (optional && v === undefined) || (typeof v === 'object' && v !== null && !Array.isArray(v));
+  if (!record(x)) return false;
+  const s = x as Record<string, unknown>;
+  return (
+    record(s.unresolved) &&
+    record(s.defined) &&
+    record(s.lines, true) &&
+    record(s.sources, true) &&
+    record(s.links, true) &&
+    record(s.linkSites, true)
+  );
 }
 
 export function defaultCacheDir(): string {
@@ -192,44 +288,66 @@ async function summarizeTree(
   prefix: string,
   cacheDir: string,
   onProgress?: (message: string) => void,
-): Promise<TreeSummary> {
+): Promise<{ summary: TreeSummary; warning?: string }> {
+  const short = tree.slice(0, 8);
   const scope = prefix ? `-${crypto.createHash('sha256').update(prefix).digest('hex').slice(0, 8)}` : '';
   const cacheFile = path.join(cacheDir, `${tree}${scope}-${engineFingerprint()}-v${SUMMARY_VERSION}.json.gz`);
   try {
-    const cached = JSON.parse(zlib.gunzipSync(fs.readFileSync(cacheFile)).toString('utf8')) as TreeSummary;
-    onProgress?.(`using the cached summary of ${tree.slice(0, 8)}`);
-    return cached;
+    const cached: unknown = JSON.parse(zlib.gunzipSync(fs.readFileSync(cacheFile)).toString('utf8'));
+    if (isSummary(cached)) {
+      onProgress?.(`using the cached summary of ${short}`);
+      return { summary: cached };
+    }
   } catch {
     // not cached yet, or unreadable: build it
   }
 
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-merge-check-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-merge-check-'));
+  trackDir(root);
   try {
-    onProgress?.(`exporting ${tree.slice(0, 8)}`);
-    exportTree(repoRoot, tree, work);
+    const work = path.join(root, 'tree');
+    fs.mkdirSync(work);
+    onProgress?.(`exporting ${short}`);
+    exportTree(repoRoot, tree, work, path.join(root, 'index'));
     const projectDir = path.join(work, prefix);
     let summary: TreeSummary = { unresolved: {}, defined: {}, lines: {}, sources: {}, links: {}, linkSites: {} };
+    let warning: string | undefined;
     if (fs.existsSync(projectDir)) {
-      // An index committed to the repository is not this engine's: start fresh.
-      for (const f of ['codegraph.db', 'codegraph.db-wal', 'codegraph.db-shm']) {
-        fs.rmSync(path.join(projectDir, '.codegraph', f), { force: true });
+      // The export holds no symlink, but the index must land inside it whatever the tree holds.
+      const realWork = fs.realpathSync(work);
+      const realProject = fs.realpathSync(projectDir);
+      if (realProject !== realWork && !realProject.startsWith(realWork + path.sep)) {
+        throw new Error(`tree ${short}: ${prefix} leads outside the exported tree`);
       }
-      onProgress?.(`indexing ${tree.slice(0, 8)}`);
+      // An index committed to the repository is not this engine's: start fresh. A `.codegraph` that is not a
+      // directory (a symlink written out as a file) goes whole.
+      const dotDir = path.join(projectDir, '.codegraph');
+      const st = fs.lstatSync(dotDir, { throwIfNoEntry: false });
+      if (st && !st.isDirectory()) fs.rmSync(dotDir, { force: true });
+      else for (const f of ['codegraph.db', 'codegraph.db-wal', 'codegraph.db-shm']) fs.rmSync(path.join(dotDir, f), { force: true });
+      onProgress?.(`indexing ${short}`);
       const cg = CodeGraph.initSync(projectDir);
       try {
         const r = await cg.indexAll();
         if (!r.success && r.filesIndexed === 0) {
-          throw new Error(`indexing tree ${tree.slice(0, 8)} failed: ${r.errors?.[0]?.message ?? 'no files indexed'}`);
+          throw new Error(`indexing tree ${short} failed: ${r.errors?.[0]?.message ?? 'no files indexed'}`);
+        }
+        const accounted = r.filesIndexed + r.filesSkipped + r.filesErrored;
+        if (r.filesErrored > 0 || (r.filesDiscovered !== undefined && accounted < r.filesDiscovered)) {
+          const lost = r.filesErrored + Math.max(0, (r.filesDiscovered ?? accounted) - accounted);
+          warning = `${lost} file(s) of tree ${short} did not index`;
         }
       } finally {
         cg.close();
       }
       summary = readSummary(getDatabasePath(projectDir));
     }
-    writeCache(cacheDir, cacheFile, summary);
-    return summary;
+    // A short index is used once and never kept: a later run indexes the tree again.
+    if (!warning) writeCache(cacheDir, cacheFile, summary);
+    return { summary, warning };
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+    untrackDir(root);
   }
 }
 

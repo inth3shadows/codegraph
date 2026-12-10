@@ -8,8 +8,6 @@
  */
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
-import * as os from 'os';
-import * as path from 'path';
 
 const GIT_TIMEOUT_MS = 60_000;
 const EXPORT_TIMEOUT_MS = 300_000;
@@ -37,13 +35,21 @@ export function resolveCommit(cwd: string, ref: string): string {
   throw new Error(`"${ref}" is not a branch, tag or commit in this repository`);
 }
 
-/** Best common ancestor of two commits, or null when their histories are unrelated. */
-export function mergeBase(cwd: string, a: string, b: string): string | null {
+/** Every best common ancestor of two commits (more than one after criss-cross merges); none when unrelated. */
+export function mergeBases(cwd: string, a: string, b: string): string[] {
   try {
-    const out = git(cwd, ['merge-base', a, b]).toString('utf8').trim();
-    return out || null;
+    return git(cwd, ['merge-base', '--all', a, b]).toString('utf8').split('\n').map((l) => l.trim()).filter(Boolean);
   } catch {
-    return null;
+    return [];
+  }
+}
+
+/** Is this a shallow clone, whose missing history can hide a merge base? */
+export function isShallow(cwd: string): boolean {
+  try {
+    return git(cwd, ['rev-parse', '--is-shallow-repository']).toString('utf8').trim() === 'true';
+  } catch {
+    return false;
   }
 }
 
@@ -98,19 +104,53 @@ export function mergeTrees(cwd: string, ours: string, theirs: string): MergedTre
 
 /**
  * Write the files of `tree` into `destDir` (which must exist), with plain git:
- * a throwaway index holds the tree and `checkout-index` writes it out. Neither
- * the working tree nor the repository's own index is touched.
+ * a throwaway index at `indexFile` holds the tree and `checkout-index` writes
+ * it out. Neither the working tree nor the repository's own index is touched.
+ *
+ * A symlink is written as a plain file holding its target (`core.symlinks`
+ * off): the tree comes from a branch under review, and a link it commits must
+ * not lead the export, or the index built in it, anywhere outside `destDir`.
  */
-export function exportTree(cwd: string, tree: string, destDir: string): void {
-  const indexDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-merge-index-'));
-  const env = { ...process.env, GIT_INDEX_FILE: path.join(indexDir, 'index') };
+export function exportTree(cwd: string, tree: string, destDir: string, indexFile: string): void {
+  const env = { ...process.env, GIT_INDEX_FILE: indexFile };
   try {
     git(cwd, ['read-tree', tree], EXPORT_TIMEOUT_MS, env);
     const prefix = destDir.replace(/\\/g, '/').replace(/\/?$/, '/');
-    git(cwd, ['checkout-index', '--all', '--force', `--prefix=${prefix}`], EXPORT_TIMEOUT_MS, env);
+    git(cwd, ['-c', 'core.symlinks=false', 'checkout-index', '--all', '--force', `--prefix=${prefix}`], EXPORT_TIMEOUT_MS, env);
+  } catch (err) {
+    const why = (err as { stderr?: Buffer }).stderr?.toString('utf8').trim() || (err instanceof Error ? err.message : String(err));
+    throw new Error(`git could not write out tree ${tree.slice(0, 8)}: ${why}`);
   } finally {
-    fs.rmSync(indexDir, { recursive: true, force: true });
+    fs.rmSync(indexFile, { force: true });
   }
+}
+
+/**
+ * Files renamed between two trees (git's own rename detection), old path to
+ * new, both relative to `prefix` ('' for the whole tree).
+ */
+export function renamesBetween(cwd: string, from: string, to: string, prefix: string): Map<string, string> {
+  const args = ['diff-tree', '-r', '-M', '--name-status', '-z', '--end-of-options', from, to];
+  if (prefix) args.push('--', prefix);
+  const strip = (p: string) => (prefix ? (p.startsWith(`${prefix}/`) ? p.slice(prefix.length + 1) : null) : p);
+  const parts = git(cwd, args).toString('utf8').split('\0');
+  const out = new Map<string, string>();
+  for (let i = 0; i < parts.length; ) {
+    const status = parts[i] ?? '';
+    if (!status) {
+      i++;
+      continue;
+    }
+    if (status.startsWith('R') || status.startsWith('C')) {
+      const from = strip(parts[i + 1] ?? '');
+      const to = strip(parts[i + 2] ?? '');
+      if (status.startsWith('R') && from && to) out.set(from, to);
+      i += 3;
+    } else {
+      i += 2;
+    }
+  }
+  return out;
 }
 
 /**

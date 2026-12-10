@@ -16,11 +16,15 @@
  * of it is one that no longer reaches its target, which also catches what no
  * reference records, like a client's request to a route the other side renamed.
  *
- * Two corrections keep a clean merge clean. A file both sides changed the same
+ * Corrections keep a clean merge clean. A file both sides changed the same
  * way (a cherry-pick on each) holds that change once, so it counts
- * max(ours, theirs). And in a file both changed differently, git keeps a hunk
+ * max(ours, theirs). In a file both changed differently, git keeps a hunk
  * they share once: a count the merged text's own word count explains is no
- * finding.
+ * finding. A file one side renames is counted under its new path in every
+ * tree (`renameSummary`). A link that reaches a target of the same name and
+ * kind in another file than the sides expected is a move, not a lost link.
+ * And nothing is reported in or into a file git could not merge: its conflict
+ * markers hide what it defines.
  *
  * Pure over plain summaries, so it needs neither git nor SQLite to test.
  */
@@ -136,6 +140,60 @@ export function textDelta(text: MergeTrees<string | null>, name: string): number
   return n(text.merged) - Math.max(0, n(text.ours) + n(text.theirs) - n(text.base));
 }
 
+/** A summary with renamed files under their new paths (old → new), so the four trees count each file under one key. */
+export function renameSummary(s: TreeSummary, renames: ReadonlyMap<string, string>): TreeSummary {
+  if (renames.size === 0) return s;
+  const file = (f: string) => renames.get(f) ?? f;
+  // A route's or a file's qualified name starts with its file.
+  const qualified = (q: string) => {
+    const i = q.indexOf('::');
+    const head = i > 0 ? q.slice(0, i) : q;
+    const to = renames.get(head);
+    return to ? to + q.slice(head.length) : q;
+  };
+  const ref = (k: string) => {
+    const i = k.indexOf(SEP);
+    return file(k.slice(0, i)) + k.slice(i);
+  };
+  const link = (k: string) => {
+    const [sf = '', kind = '', tf = '', tk = '', tq = ''] = k.split(SEP);
+    return linkKey(file(sf), kind, file(tf), tk, qualified(tq));
+  };
+  const counts = (r: Record<string, number> | undefined, key: (k: string) => string) => {
+    if (!r) return r;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(r)) out[key(k)] = (out[key(k)] ?? 0) + v;
+    return out;
+  };
+  const first = <V>(r: Record<string, V> | undefined, key: (k: string) => string) => {
+    if (!r) return r;
+    const out: Record<string, V> = {};
+    for (const [k, v] of Object.entries(r)) if (!Object.hasOwn(out, key(k))) out[key(k)] = v;
+    return out;
+  };
+  return {
+    unresolved: counts(s.unresolved, ref)!,
+    defined: s.defined,
+    lines: first(s.lines, ref),
+    sources: first(s.sources, ref),
+    links: counts(s.links, link),
+    linkSites: first(s.linkSites, link),
+  };
+}
+
+/** Names the sides link to in a file git could not merge: what its conflict markers may hide in the merged index. */
+function namesInConflicted(trees: MergeTrees<TreeSummary>, conflicted: ReadonlySet<string>): Set<string> {
+  const out = new Set<string>();
+  if (conflicted.size === 0) return out;
+  for (const s of [trees.base, trees.ours, trees.theirs]) {
+    for (const k of Object.keys(s.links ?? {})) {
+      const [, , tf = '', tk = '', tq = ''] = k.split(SEP);
+      if (conflicted.has(tf)) out.add(linkTargetName(tk, tq));
+    }
+  }
+  return out;
+}
+
 interface Delta {
   key: string;
   file: string;
@@ -177,12 +235,13 @@ function sourceOf(source: string | undefined, file: string): [string, string] {
 /** References the merged tree leaves unresolved beyond what the two sides add up to. */
 export function findMergeBreaks(trees: MergeTrees<TreeSummary>, ctx: MergeContext): MergeBreak[] {
   const unresolved = { base: trees.base.unresolved, ours: trees.ours.unresolved, theirs: trees.theirs.unresolved, merged: trees.merged.unresolved };
+  const hidden = namesInConflicted(trees, new Set(ctx.conflicted));
   const out: MergeBreak[] = [];
   for (const d of threeWay(unresolved, ctx)) {
     if (d.delta <= 0) continue;
     const [file = '', referenceKind = '', referenceName = ''] = d.key.split(SEP);
     const name = targetName(referenceName);
-    if (explainedByText(d, name, ctx)) continue;
+    if (hidden.has(name) || explainedByText(d, name, ctx)) continue;
     const [sourceKind, sourceQualifiedName] = sourceOf(trees.merged.sources?.[d.key], file);
     const defined = (s: TreeSummary) => (s.defined[name] ?? 0) > 0;
     out.push({
@@ -206,11 +265,27 @@ export function findMergeBreaks(trees: MergeTrees<TreeSummary>, ctx: MergeContex
 /** Resolved links the merged tree holds fewer of than the two sides add up to. */
 export function findLostLinks(trees: MergeTrees<TreeSummary>, ctx: MergeContext): MergeLink[] {
   const links = { base: trees.base.links ?? {}, ours: trees.ours.links ?? {}, theirs: trees.theirs.links ?? {}, merged: trees.merged.links ?? {} };
+  const conflicted = new Set(ctx.conflicted);
+  const deltas = threeWay(links, ctx);
+  // Links the merged tree holds beyond what the sides add up to, by source file, link kind and the target's
+  // kind and name: where a target one side moved to another file is now reached from.
+  const moveKey = (k: string) => {
+    const [sf = '', kind = '', , tk = '', tq = ''] = k.split(SEP);
+    return [sf, kind, tk, linkTargetName(tk, tq)].join(SEP);
+  };
+  const surplus = new Map<string, number>();
+  for (const d of deltas) if (d.delta > 0) surplus.set(moveKey(d.key), (surplus.get(moveKey(d.key)) ?? 0) + d.delta);
   const out: MergeLink[] = [];
-  for (const d of threeWay(links, ctx)) {
+  for (const d of deltas) {
     if (d.delta >= 0) continue;
     const [file = '', linkKind = '', targetFile = '', targetKind = '', targetQualifiedName = ''] = d.key.split(SEP);
+    if (conflicted.has(targetFile)) continue;
     if (explainedByText(d, linkTargetName(targetKind, targetQualifiedName), ctx)) continue;
+    const pool = surplus.get(moveKey(d.key)) ?? 0;
+    const moved = Math.min(pool, -d.delta);
+    if (moved > 0) surplus.set(moveKey(d.key), pool - moved);
+    const missing = -d.delta - moved;
+    if (missing <= 0) continue;
     const byOurs = d.counts.ours > d.counts.base;
     const byTheirs = d.counts.theirs > d.counts.base;
     const addedBy = byOurs && byTheirs ? 'both' : byTheirs ? 'theirs' : byOurs ? 'ours' : null;
@@ -227,7 +302,7 @@ export function findLostLinks(trees: MergeTrees<TreeSummary>, ctx: MergeContext)
       targetKind,
       targetQualifiedName,
       counts: d.counts,
-      missing: -d.delta,
+      missing,
     });
   }
   out.sort(

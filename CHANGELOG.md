@@ -14,7 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
-- New `codegraph merge-check <ours> <theirs>` lists what merging two branches would break even when git merges them cleanly, such as one branch calling a function the other renames, or a client requesting a route the other renames, including calls in tests and in Python and other languages without a compiler check; it exits 1 when it finds any.
+- New `codegraph merge-check <ours> <theirs>` lists what merging two branches would break even when git merges them cleanly, such as one branch calling a function the other renames, or a client requesting a route the other renames, including calls in tests and in Python and other languages without a compiler check; it exits 1 when it finds any, or when git can't merge a file by itself.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.

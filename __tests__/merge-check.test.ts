@@ -7,13 +7,16 @@
  * tree git's merge produces). The rest drives real git and real indexes on a
  * small repository with one branch pair per case.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { execFileSync } from 'child_process';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
+import * as zlib from 'zlib';
+import { CodeGraph } from '../src/index';
 import { findLostLinks, findMergeBreaks, linkKey, refKey, sourceKey, targetName, textDelta, type TreeSummary } from '../src/graph/merge-check';
-import { runMergeCheck, type MergeCheckResult } from '../src/graph/merge-check-run';
+import { projectInRepo, runMergeCheck, type MergeCheckResult } from '../src/graph/merge-check-run';
 
 function summary(unresolved: Record<string, number>, defined: Record<string, number> = {}, extra: Partial<TreeSummary> = {}): TreeSummary {
   return { unresolved, defined, ...extra };
@@ -424,5 +427,223 @@ def twice():
     const progress: string[] = [];
     await runMergeCheck(repo, 'ours-rename', 'theirs-caller', { cacheDir, onProgress: (m) => progress.push(m) });
     expect(progress.filter((m) => m.startsWith('indexing'))).toEqual([]);
+  }, 120_000);
+});
+
+describe('the count rules around moves and conflicts', () => {
+  const calls = (from: string, to: string, name: string) => linkKey(from, 'calls', to, 'function', name);
+
+  it('takes a call that reaches a same-named target in another file for a move, not a lost link', () => {
+    const base = summary({}, {}, { links: { [calls('b.go', 'a.go', 'Foo')]: 1 } });
+    const ours = summary({}, {}, { links: { [calls('b.go', 'a.go', 'Foo')]: 1, [calls('c.go', 'a.go', 'Foo')]: 1 } });
+    const theirs = summary({}, {}, { links: { [calls('b.go', 'd.go', 'Foo')]: 1 } });
+    const merged = summary({}, {}, { links: { [calls('b.go', 'd.go', 'Foo')]: 1, [calls('c.go', 'd.go', 'Foo')]: 1 } });
+    expect(findLostLinks({ base, ours, theirs, merged }, clean)).toEqual([]);
+    // A target with another name is no move.
+    const elsewhere = summary({}, {}, { links: { [calls('b.go', 'd.go', 'Foo')]: 1, [calls('c.go', 'd.go', 'Bar')]: 1 } });
+    expect(findLostLinks({ base, ours, theirs, merged: elsewhere }, clean).map((l) => [l.file, l.targetQualifiedName])).toEqual([['c.go', 'Foo']]);
+  });
+
+  it('reports nothing that reaches into a file git could not merge, whose definitions its markers hide', () => {
+    const parse = linkKey('main.ts', 'calls', 'lib.ts', 'method', 'Parser.parse');
+    const side = summary({}, {}, { links: { [parse]: 1 } });
+    const merged = summary({ [refKey('main.ts', 'calls', 'parser.parse')]: 1 }, {}, { links: {} });
+    const ctx = { conflicted: ['lib.ts'] };
+    expect(findMergeBreaks({ base: side, ours: side, theirs: side, merged }, ctx)).toEqual([]);
+    expect(findLostLinks({ base: side, ours: side, theirs: side, merged }, ctx)).toEqual([]);
+  });
+});
+
+describe('runMergeCheck on renames, history shapes and untrusted trees', () => {
+  const made: string[] = [];
+  const tmp = (prefix: string): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    made.push(dir);
+    return dir;
+  };
+  afterAll(() => {
+    for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function repoWith(files: Record<string, string>): string {
+    const repo = tmp('cg-merge-check2-');
+    git(repo, 'init', '-q', '-b', 'base');
+    git(repo, 'config', 'user.email', 'test@example.com');
+    git(repo, 'config', 'user.name', 'Test');
+    git(repo, 'config', 'commit.gpgsign', 'false');
+    for (const [rel, text] of Object.entries(files)) write(repo, rel, text);
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'base');
+    return repo;
+  }
+
+  const UTIL = `export function helper(x: number): number {\n  return x + 1;\n}\n`;
+  const SVC = `import * as fs from 'fs';\nimport { helper } from './util';\n\nexport function load(p: string): string {\n  return fs.readFileSync(p, 'utf8') + helper(1);\n}\n`;
+
+  it('follows a file one side renames while the other edits it', async () => {
+    // Long enough that git still sees a rename when one side also edits two of its lines.
+    const FILLER = Array.from({ length: 8 }, (_, i) => `\nexport function f${i}(): number {\n  return ${i};\n}\n`).join('');
+    const repo = repoWith({ 'src/util.ts': UTIL, 'src/svc.ts': SVC + FILLER });
+    branch(repo, 'ours-move', () => git(repo, 'mv', 'src/svc.ts', 'src/service.ts'));
+    branch(repo, 'theirs-drop', () => {
+      edit(repo, 'src/svc.ts', "import { helper } from './util';\n", '');
+      edit(repo, 'src/svc.ts', ' + helper(1)', '');
+    });
+    branch(repo, 'theirs-more', () => edit(repo, 'src/svc.ts', "  return fs.readFileSync(p, 'utf8')", "  fs.readFileSync(p);\n  return fs.readFileSync(p, 'utf8')"));
+    branch(repo, 'ours-move-rename', () => {
+      git(repo, 'mv', 'src/svc.ts', 'src/service.ts');
+      edit(repo, 'src/util.ts', 'helper', 'helperOne');
+      edit(repo, 'src/service.ts', 'helper', 'helperOne');
+    });
+    branch(repo, 'theirs-call', () => write(repo, 'src/svc.ts', `${SVC}${FILLER}\nexport function twice(): number {\n  return helper(2);\n}\n`));
+    git(repo, 'checkout', '-q', 'base');
+    const cacheDir = tmp('cg-merge-check2-cache-');
+    const dropped = await runMergeCheck(repo, 'ours-move', 'theirs-drop', { cacheDir });
+    expect([dropped.breaks, dropped.lostLinks]).toEqual([[], []]);
+    const more = await runMergeCheck(repo, 'ours-move', 'theirs-more', { cacheDir });
+    expect([more.breaks, more.lostLinks]).toEqual([[], []]);
+    // A rename does not hide a real break inside the renamed file.
+    const real = await runMergeCheck(repo, 'ours-move-rename', 'theirs-call', { cacheDir });
+    expect(real.breaks.map((b) => [b.file, targetName(b.referenceName)])).toEqual([['src/service.ts', 'helper']]);
+  }, 180_000);
+
+  it('compares against the base git itself merges from when two branches have two merge bases', async () => {
+    const repo = repoWith({ 'src/util.ts': UTIL, 'src/a.ts': 'export const a = 1;\n', 'src/b.ts': 'export const b = 1;\n' });
+    branch(repo, 'A', () => write(repo, 'src/a.ts', "import { helper } from './util';\n\nexport const a = helper(1);\n"));
+    branch(repo, 'B', () => write(repo, 'src/b.ts', "import { helper } from './util';\n\nexport const b = helper(2);\n"));
+    git(repo, 'checkout', '-q', '-b', 'A1', 'A');
+    git(repo, 'merge', '-q', '--no-ff', '-m', 'A1', 'B');
+    git(repo, 'checkout', '-q', '-b', 'B1', 'B');
+    git(repo, 'merge', '-q', '--no-ff', '-m', 'B1', 'A');
+    git(repo, 'checkout', '-q', 'base');
+    const r = await runMergeCheck(repo, 'A1', 'B1', { cacheDir: tmp('cg-merge-check2-cache-') });
+    expect(r.bases).toHaveLength(2);
+    expect(r.trees?.base).toBe(git(repo, 'merge-tree', '--write-tree', 'A', 'B').split('\n')[0]);
+    expect([r.breaks, r.lostLinks]).toEqual([[], []]);
+  }, 180_000);
+
+  it.runIf(process.platform !== 'win32')('never writes or reads through a symlink a branch commits', async () => {
+    const victim = tmp('cg-merge-check2-victim-');
+    write(victim, '.codegraph/codegraph.db', 'PRECIOUS');
+    const outside = tmp('cg-merge-check2-outside-');
+    write(outside, 'outside.ts', 'export function f(): number {\n  return undefinedSecretCall(1);\n}\n');
+    const repo = repoWith({ 'src/a.ts': 'export const a = 1;\n' });
+    branch(repo, 'ours-edit', () => edit(repo, 'src/a.ts', '= 1', '= 2'));
+    git(repo, 'checkout', '-q', '-b', 'theirs-links', 'base');
+    const blob = (text: string) => execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: repo, input: text }).toString('utf8').trim();
+    git(repo, 'update-index', '--add', '--cacheinfo', `120000,${blob(path.join(victim, '.codegraph'))},.codegraph`);
+    git(repo, 'update-index', '--add', '--cacheinfo', `120000,${blob(path.join(outside, 'outside.ts'))},src/link.ts`);
+    git(repo, 'commit', '-q', '-m', 'links');
+    git(repo, 'checkout', '-q', '-f', 'base');
+    const cacheDir = tmp('cg-merge-check2-cache-');
+    await runMergeCheck(repo, 'ours-edit', 'theirs-links', { cacheDir });
+    expect(fs.readdirSync(path.join(victim, '.codegraph'))).toEqual(['codegraph.db']);
+    expect(fs.readFileSync(path.join(victim, '.codegraph', 'codegraph.db'), 'utf8')).toBe('PRECIOUS');
+    for (const f of fs.readdirSync(cacheDir)) {
+      expect(zlib.gunzipSync(fs.readFileSync(path.join(cacheDir, f))).toString('utf8')).not.toContain('undefinedSecretCall');
+    }
+  }, 180_000);
+
+  it('says the clone is shallow instead of calling the histories unrelated', async () => {
+    const src = repoWith({ 'src/a.ts': 'export const a = 1;\n' });
+    branch(src, 'one', () => edit(src, 'src/a.ts', '= 1', '= 2'));
+    branch(src, 'two', () => write(src, 'src/b.ts', 'export const b = 1;\n'));
+    const clone = tmp('cg-merge-check2-shallow-');
+    execFileSync('git', ['clone', '-q', '--depth', '1', '--no-single-branch', pathToFileURL(src).href, clone], { stdio: 'ignore' });
+    await expect(runMergeCheck(clone, 'origin/one', 'origin/two', { cacheDir: tmp('cg-merge-check2-cache-') })).rejects.toThrow(/shallow/);
+  }, 60_000);
+
+  it('names the tree when git cannot write it out', async () => {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 1;\n' });
+    branch(repo, 'ours-edit', () => edit(repo, 'src/a.ts', '= 1', '= 2'));
+    const mktree = (lines: string) => execFileSync('git', ['mktree'], { cwd: repo, input: lines }).toString('utf8').trim();
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: repo, input: 'x' }).toString('utf8').trim();
+    const dotGit = mktree(`100644 blob ${blob}\tconfig\n`);
+    const tree = mktree(`${git(repo, 'ls-tree', 'base')}\n040000 tree ${dotGit}\t.git\n`);
+    git(repo, 'update-ref', 'refs/heads/theirs-dotgit', git(repo, 'commit-tree', tree, '-p', 'base', '-m', 'dot git'));
+    await expect(runMergeCheck(repo, 'ours-edit', 'theirs-dotgit', { cacheDir: tmp('cg-merge-check2-cache-') })).rejects.toThrow(
+      /could not write out tree [0-9a-f]{8}/,
+    );
+  }, 60_000);
+
+  it('rebuilds a cached summary of the wrong shape, and caches none from an index that came up short', async () => {
+    const repo = repoWith({ 'src/util.ts': UTIL, 'src/svc.ts': SVC });
+    branch(repo, 'ours-x', () => edit(repo, 'src/util.ts', 'x + 1', 'x + 2'));
+    branch(repo, 'theirs-y', () => write(repo, 'src/more.ts', "import { helper } from './util';\n\nexport const m = helper(3);\n"));
+    const cacheDir = tmp('cg-merge-check2-cache-');
+    const first = await runMergeCheck(repo, 'ours-x', 'theirs-y', { cacheDir });
+    for (const f of fs.readdirSync(cacheDir)) fs.writeFileSync(path.join(cacheDir, f), zlib.gzipSync('{"unresolved":null}'));
+    const again = await runMergeCheck(repo, 'ours-x', 'theirs-y', { cacheDir });
+    expect([again.breaks, again.lostLinks]).toEqual([first.breaks, first.lostLinks]);
+
+    const empty = tmp('cg-merge-check2-cache-');
+    const real = CodeGraph.prototype.indexAll;
+    const spy = vi.spyOn(CodeGraph.prototype, 'indexAll').mockImplementation(async function (this: CodeGraph, ...args) {
+      const r = await real.apply(this, args);
+      return { ...r, filesErrored: r.filesErrored + 1 };
+    });
+    try {
+      const partial = await runMergeCheck(repo, 'ours-x', 'theirs-y', { cacheDir: empty });
+      expect(partial.warnings.length).toBeGreaterThan(0);
+      expect(fs.readdirSync(empty)).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 180_000);
+
+  it('removes its temp directories when interrupted', async () => {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 1;\n' });
+    branch(repo, 'ours-edit', () => edit(repo, 'src/a.ts', '= 1', '= 2'));
+    branch(repo, 'theirs-add', () => write(repo, 'src/b.ts', 'export const b = 1;\n'));
+    const ours = (f: string) => f.startsWith('codegraph-merge-check-') || f.startsWith('codegraph-merge-index-');
+    const before = new Set(fs.readdirSync(os.tmpdir()).filter(ours));
+    const listeners = new Set(process.listeners('SIGINT'));
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    let handled = 0;
+    try {
+      await expect(
+        runMergeCheck(repo, 'ours-edit', 'theirs-add', {
+          cacheDir: tmp('cg-merge-check2-cache-'),
+          onProgress: (m) => {
+            if (handled > 0 || !m.startsWith('exporting')) return;
+            const added = process.listeners('SIGINT').filter((l) => !listeners.has(l));
+            handled = added.length;
+            for (const l of added) (l as (signal: string) => void)('SIGINT');
+          },
+        }),
+      ).rejects.toThrow();
+      expect(handled).toBe(1);
+      expect(exit).toHaveBeenCalledWith(130);
+    } finally {
+      exit.mockRestore();
+    }
+    expect(fs.readdirSync(os.tmpdir()).filter((f) => ours(f) && !before.has(f))).toEqual([]);
+    expect(process.listeners('SIGINT').filter((l) => !listeners.has(l))).toEqual([]);
+  }, 60_000);
+
+  it.runIf(process.platform !== 'win32')('takes a project reached through a symlink for the one inside the repository', () => {
+    const real = tmp('cg-merge-check2-real-');
+    fs.mkdirSync(path.join(real, 'packages', 'api'), { recursive: true });
+    const link = path.join(tmp('cg-merge-check2-link-'), 'repo');
+    fs.symlinkSync(real, link);
+    expect(projectInRepo(fs.realpathSync(real), path.join(link, 'packages', 'api'))).toBe(true);
+    expect(projectInRepo(fs.realpathSync(real), tmp('cg-merge-check2-other-'))).toBe(false);
+  });
+
+  it('from the CLI: a textual conflict is no success and exits 1, and --json reports an error as JSON', () => {
+    const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
+    const repo = repoWith({ 'src/a.ts': 'export const a = 1;\n' });
+    branch(repo, 'ours-one', () => edit(repo, 'src/a.ts', '= 1', '= 2'));
+    branch(repo, 'theirs-two', () => edit(repo, 'src/a.ts', '= 1', '= 3'));
+    git(repo, 'checkout', '-q', 'base');
+    const env = { ...process.env, CODEGRAPH_MERGE_CHECK_CACHE: tmp('cg-merge-check2-cache-'), NO_COLOR: '1' };
+    const run = (...args: string[]) => spawnSync(process.execPath, [BIN, 'merge-check', ...args], { cwd: repo, env, encoding: 'utf8' });
+    const conflict = run('ours-one', 'theirs-two');
+    expect(conflict.stdout).toContain('src/a.ts');
+    expect(conflict.stdout).not.toContain('Nothing the merge leaves');
+    expect(conflict.status).toBe(1);
+    const bad = run('no-such-branch', 'base', '--json');
+    expect(bad.status).toBe(2);
+    expect(JSON.parse(bad.stdout)).toMatchObject({ status: 'error' });
   }, 120_000);
 });
