@@ -3270,6 +3270,95 @@ program
     }
   });
 
+/**
+ * codegraph merge-check <ours> <theirs>
+ *
+ * Has git build the tree merging <theirs> into <ours> would make (nothing is
+ * checked out or written to a ref), indexes it beside the two sides and their
+ * merge base, and lists what the merge breaks that neither side did: a
+ * reference left unresolved (one side's new use of a symbol the other removes
+ * or renames) and a link that no longer reaches its target (a client's request
+ * to a route the other side renamed). Exits 1 when there are any, 2 when it
+ * cannot check, so it works as a CI step:
+ *
+ *   codegraph merge-check main my-branch || exit 1
+ */
+program
+  .command('merge-check <ours> <theirs>')
+  .description('Find what merging <theirs> into <ours> would break: a use one side adds of a symbol, or a route, the other removes or renames (exits 1 when there are any)')
+  .option('-p, --path <path>', 'Project inside the repository (default: the indexed project here, else the repository root)')
+  .option('-j, --json', 'Output as JSON')
+  .action(async (oursRef: string, theirsRef: string, options: { path?: string; json?: boolean }) => {
+    try {
+      const start = path.resolve(options.path || process.cwd());
+      const { gitWorktreeRoot } = await import('../sync/worktree');
+      const repoRoot = gitWorktreeRoot(start);
+      if (!repoRoot) {
+        error(`${start} is not inside a git repository`);
+        process.exit(2);
+      }
+      // Scope: --path as given, else the indexed project around here when it
+      // sits inside this repository, else the whole repository.
+      const found = resolveProjectPath(options.path);
+      const inRepo = !path.relative(repoRoot, found).startsWith('..');
+      const projectPath = options.path ? start : isInitialized(found) && inRepo ? found : repoRoot;
+
+      const { runMergeCheck } = await import('../graph/merge-check-run');
+      const { explainBreak, explainLink } = await import('../graph/merge-check');
+      const r = await runMergeCheck(repoRoot, oursRef, theirsRef, {
+        projectPath,
+        onProgress: options.json ? undefined : (m) => console.error(chalk.dim(`  ${m}`)),
+      });
+
+      if (options.json) {
+        console.log(JSON.stringify(r, null, 2));
+      } else if (r.status === 'no-common-history') {
+        error(`${oursRef} and ${theirsRef} share no history, so there is no merge to check`);
+      } else if (r.status === 'up-to-date') {
+        success(`${theirsRef} is already part of ${oursRef}: merging it changes nothing`);
+      } else if (r.status === 'fast-forward') {
+        success(`${oursRef} is part of ${theirsRef}: the merge is ${theirsRef} as it stands, with nothing of ${oursRef}'s to collide with`);
+      } else {
+        const short = (sha: string | null) => (sha ? sha.slice(0, 8) : '?');
+        console.log(chalk.bold(`\nMerging ${theirsRef} (${short(r.theirs.commit)}) into ${oursRef} (${short(r.ours.commit)}), base ${short(r.base)}\n`));
+        if (r.textualConflicts.length > 0) {
+          console.log(chalk.yellow(`Textual conflicts git leaves to you: ${r.textualConflicts.length} file(s), not checked here`));
+          for (const f of r.textualConflicts) console.log(chalk.dim(`  ${f}`));
+          console.log();
+        }
+        if (r.breaks.length === 0 && r.lostLinks.length === 0) {
+          success('Nothing the merge leaves unresolved or unlinked that either side resolved');
+        }
+        if (r.breaks.length > 0) {
+          console.log(chalk.bold(`References the merge breaks: ${r.breaks.length}\n`));
+          for (const b of r.breaks) {
+            const where = `${b.file}${b.line ? `:${b.line}` : ''}`;
+            const from = b.sourceKind === 'file' ? '(top level)' : b.sourceQualifiedName;
+            console.log(`${chalk.yellow(where)}  ${from}`);
+            console.log(`    ${b.referenceKind} ${b.referenceName}${b.unexpected > 1 ? ` (${b.unexpected}x)` : ''}`);
+            console.log(chalk.dim(`    ${explainBreak(b, oursRef, theirsRef)}`));
+          }
+        }
+        if (r.lostLinks.length > 0) {
+          if (r.breaks.length > 0) console.log();
+          console.log(chalk.bold(`Links the merge breaks: ${r.lostLinks.length}\n`));
+          for (const l of r.lostLinks) {
+            const where = `${l.file}${l.line ? `:${l.line}` : ''}`;
+            const from = l.sourceKind === 'file' ? '(top level)' : l.sourceQualifiedName;
+            console.log(`${chalk.yellow(where)}  ${from}`);
+            console.log(`    ${l.linkKind} ${l.targetQualifiedName}${l.missing > 1 ? ` (${l.missing}x)` : ''}`);
+            console.log(chalk.dim(`    ${explainLink(l, oursRef, theirsRef)}`));
+          }
+        }
+      }
+      if (r.status === 'no-common-history') process.exitCode = 2;
+      else if (r.breaks.length > 0 || r.lostLinks.length > 0) process.exitCode = 1;
+    } catch (err) {
+      error(`merge-check failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(2);
+    }
+  });
+
 /** Files `codegraph cycles` prints per group; `--json` lists them all. */
 const CLI_CYCLE_FILES_SHOWN = 12;
 
