@@ -23,8 +23,9 @@
  * finding. A file one side renames is counted under its new path in every
  * tree (`renameSummary`). A link that reaches a target of the same name and
  * kind in another file than the sides expected is a move, not a lost link.
- * And nothing is reported in or into a file git could not merge: its conflict
- * markers hide what it defines.
+ * Nothing is reported inside a file git could not merge, and a finding that
+ * resolved into one is labelled with it (`nearConflict`), never dropped: its
+ * conflict markers can hide what it defines.
  *
  * Pure over plain summaries, so it needs neither git nor SQLite to test.
  */
@@ -76,6 +77,8 @@ export interface MergeBreak {
   unexpected: number;
   /** Whether each tree defines a symbol with the name the reference reaches for. */
   definedIn: MergeTrees<boolean>;
+  /** A file git could not merge that this reference resolved into on a side: its markers may be the cause. */
+  nearConflict?: string;
 }
 
 export interface MergeLink {
@@ -95,6 +98,8 @@ export interface MergeLink {
   counts: MergeTrees<number>;
   /** How many fewer the merged tree holds than the two sides add up to. */
   missing: number;
+  /** The conflicted file the link reaches into, when it does: its markers may be the cause. */
+  nearConflict?: string;
 }
 
 const SEP = '\u0000';
@@ -212,14 +217,19 @@ export function renameSummary(s: TreeSummary, renames: ReadonlyMap<string, strin
   };
 }
 
-/** Names the sides link to in a file git could not merge: what its conflict markers may hide in the merged index. */
-function namesInConflicted(trees: MergeTrees<TreeSummary>, conflicted: ReadonlySet<string>): Set<string> {
-  const out = new Set<string>();
+/**
+ * Where a finding may come from a file git could not merge: for each source
+ * file and target name a side links into a conflicted file, that file. Its
+ * markers can hide a definition, or break the code around one, so a reference
+ * that resolved into it may not resolve in the merged index.
+ */
+function conflictLinks(trees: MergeTrees<TreeSummary>, conflicted: ReadonlySet<string>): Map<string, string> {
+  const out = new Map<string, string>();
   if (conflicted.size === 0) return out;
   for (const s of [trees.base, trees.ours, trees.theirs]) {
     for (const k of Object.keys(s.links ?? {})) {
-      const [, , tf = '', tk = '', tq = ''] = k.split(SEP);
-      if (conflicted.has(tf)) out.add(moveName(tk, tq));
+      const [sf = '', , tf = '', tk = '', tq = ''] = k.split(SEP);
+      if (conflicted.has(tf)) out.set([sf, moveName(tk, tq)].join(SEP), tf);
     }
   }
   return out;
@@ -266,19 +276,14 @@ function sourceOf(source: string | undefined, file: string): [string, string] {
 /** References the merged tree leaves unresolved beyond what the two sides add up to. */
 export function findMergeBreaks(trees: MergeTrees<TreeSummary>, ctx: MergeContext): MergeBreak[] {
   const unresolved = { base: trees.base.unresolved, ours: trees.ours.unresolved, theirs: trees.theirs.unresolved, merged: trees.merged.unresolved };
-  // A name the sides link into a conflicted file is passed over only where the merged index also lost
-  // definitions of it: the markers hid them. Elsewhere the name is no excuse.
-  const hidden = namesInConflicted(trees, new Set(ctx.conflicted));
-  const count = (s: TreeSummary, name: string) => s.defined[name] ?? 0;
-  const lostToMarkers = (name: string) =>
-    hidden.has(name) &&
-    count(trees.merged, name) < Math.max(0, count(trees.ours, name) + count(trees.theirs, name) - count(trees.base, name));
+  // Nothing is passed over for a conflict: a finding a conflicted file may cause is labelled with it.
+  const near = conflictLinks(trees, new Set(ctx.conflicted));
   const out: MergeBreak[] = [];
   for (const d of threeWay(unresolved, ctx)) {
     if (d.delta <= 0) continue;
     const [file = '', referenceKind = '', referenceName = ''] = d.key.split(SEP);
     const name = targetName(referenceName);
-    if (lostToMarkers(name) || explainedByText(d, name, ctx)) continue;
+    if (explainedByText(d, name, ctx)) continue;
     const [sourceKind, sourceQualifiedName] = sourceOf(trees.merged.sources?.[d.key], file);
     const defined = (s: TreeSummary) => (s.defined[name] ?? 0) > 0;
     out.push({
@@ -291,6 +296,7 @@ export function findMergeBreaks(trees: MergeTrees<TreeSummary>, ctx: MergeContex
       counts: d.counts,
       unexpected: d.delta,
       definedIn: { base: defined(trees.base), ours: defined(trees.ours), theirs: defined(trees.theirs), merged: defined(trees.merged) },
+      ...(near.has([file, name].join(SEP)) ? { nearConflict: near.get([file, name].join(SEP)) } : {}),
     });
   }
   out.sort(
@@ -316,7 +322,6 @@ export function findLostLinks(trees: MergeTrees<TreeSummary>, ctx: MergeContext)
   for (const d of deltas) {
     if (d.delta >= 0) continue;
     const [file = '', linkKind = '', targetFile = '', targetKind = '', targetQualifiedName = ''] = d.key.split(SEP);
-    if (conflicted.has(targetFile)) continue;
     if (explainedByText(d, linkTargetName(targetKind, targetQualifiedName), ctx)) continue;
     const pool = surplus.get(moveKey(d.key)) ?? 0;
     const moved = Math.min(pool, -d.delta);
@@ -340,6 +345,7 @@ export function findLostLinks(trees: MergeTrees<TreeSummary>, ctx: MergeContext)
       targetQualifiedName,
       counts: d.counts,
       missing,
+      ...(conflicted.has(targetFile) ? { nearConflict: targetFile } : {}),
     });
   }
   out.sort(

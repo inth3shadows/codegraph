@@ -33,7 +33,7 @@ import {
 } from './merge-check';
 
 /** Part of every summary's cache name: a change to what a summary holds must not read older ones. */
-const SUMMARY_VERSION = 3;
+const SUMMARY_VERSION = 4;
 
 export interface MergeCheckOptions {
   /** The project inside the repository, when it is not the repository root. */
@@ -104,9 +104,14 @@ export async function runMergeCheck(
 
   const merged = mergeTrees(repoRoot, ours, theirs);
   const prefix = projectPrefix(repoRoot, options.projectPath);
-  // Two bases (criss-cross merges): git merges them into the base it merges from, so compare against that. A
-  // file those two conflict on holds markers in it, and is left out like a conflict of the merge itself.
+  // Two bases (criss-cross merges): git merges them into the base it merges from, so compare against that.
+  // Where those two conflict, git's base holds markers, and no count taken from it can be trusted.
   const baseMerge = bases.length === 2 ? mergeTrees(repoRoot, bases[0]!, bases[1]!) : null;
+  if (baseMerge && baseMerge.conflicted.length > 0) {
+    throw new Error(
+      `${oursRef} and ${theirsRef} have two merge bases that conflict with each other in ${baseMerge.conflicted.length} file(s), so there is no base to compare against`,
+    );
+  }
   const trees: MergeTrees<string> = {
     base: baseMerge ? baseMerge.tree : treeOf(repoRoot, bases[0]!),
     ours: treeOf(repoRoot, ours),
@@ -123,8 +128,12 @@ export async function runMergeCheck(
   }
   const inProject = (p: string) => !prefix || p.startsWith(`${prefix}/`);
   const relative = (p: string) => (prefix ? p.slice(prefix.length + 1) : p);
-  const textualConflicts = merged.conflicted.filter(inProject).map(relative);
-  const conflicted = [...new Set([...textualConflicts, ...(baseMerge?.conflicted ?? []).filter(inProject).map(relative)])];
+  // A conflict at a folder that holds the project (a file there on one side, `packages~ours`) is the project's too.
+  const holdsProject = (p: string) => {
+    const bare = p.replace(/~[^/]*$/, '');
+    return !!prefix && (prefix === bare || prefix.startsWith(`${bare}/`));
+  };
+  const textualConflicts = [...merged.conflicted.filter(inProject).map(relative), ...merged.conflicted.filter(holdsProject)];
   // Which files each side changed, by blob: the same change on both sides counts once, and in a file both
   // changed differently the merged text says what git kept once.
   const blobs = {
@@ -174,7 +183,7 @@ export async function runMergeCheck(
     }
     return texts.get(f)!;
   };
-  const ctx = { conflicted, sameChange, textOf };
+  const ctx = { conflicted: textualConflicts, sameChange, textOf };
   return {
     ...result('checked', bases[0]!),
     bases,
@@ -190,8 +199,16 @@ export async function runMergeCheck(
 function relativeInRepo(repoRoot: string, dir: string): string | null {
   let rel: string;
   try {
-    // The native call gives the case the file system stores, where the JS one keeps the case it was given.
-    rel = path.relative(fs.realpathSync.native(repoRoot), fs.realpathSync.native(dir));
+    // The native call gives the case the file system stores, where the JS one keeps the case it was given; it
+    // fails on some drives (a RAM disk on Windows), where the JS one still answers.
+    const real = (p: string) => {
+      try {
+        return fs.realpathSync.native(p);
+      } catch {
+        return fs.realpathSync(p);
+      }
+    };
+    rel = path.relative(real(repoRoot), real(dir));
   } catch {
     return null;
   }
@@ -360,11 +377,15 @@ async function summarizeTree(
           throw new Error(`indexing tree ${short} failed: ${r.errors?.[0]?.message ?? 'no files indexed'}`);
         }
         // A file that fails to parse fails the same way every run, so its tree is as good as it gets and is
-        // cached. Files the run lost track of (a worker that died) may index next time: warn, and keep nothing.
+        // cached. One a worker lost (it died, ran out of memory or timed out: the failures the engine itself
+        // retries), one that could not be read, or one the run lost track of may index next time: warn, and
+        // keep nothing.
         const accounted = r.filesIndexed + r.filesSkipped + r.filesErrored;
-        if (r.filesDiscovered !== undefined && accounted < r.filesDiscovered) {
-          warning = `${r.filesDiscovered - accounted} file(s) of tree ${short} did not index`;
-        }
+        const transient = (r.errors ?? []).filter(
+          (e) => e.code === 'read_error' || (e.code === 'parse_error' && /Worker exited|memory access out of bounds|timed out/.test(e.message)),
+        ).length;
+        const lost = Math.max(0, (r.filesDiscovered ?? accounted) - accounted);
+        if (transient + lost > 0) warning = `${transient + lost} file(s) of tree ${short} did not index`;
       } finally {
         cg.close();
       }
@@ -405,12 +426,14 @@ function readSummary(dbPath: string): TreeSummary {
     const linkSites: Record<string, { line: number; source: string }> = {};
     const edges = db.prepare(
       `SELECT s.file_path AS sf, s.kind AS sk, s.qualified_name AS sq, e.kind AS ek, e.line AS line,
-              t.file_path AS tf, t.kind AS tk, t.qualified_name AS tq
+              t.file_path AS tf, t.kind AS tk, t.qualified_name AS tq, t.name AS tn
          FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
         WHERE e.kind != 'contains'`,
     );
     for (const row of edges.iterate()) {
-      const k = linkKey(row.sf, row.ek, row.tf, row.tk, row.tq);
+      // A route by its own name, method and the path it is mounted at (`GET /api/users/:id`): its qualified
+      // name keeps only the path written in its file, which two mounted routers share.
+      const k = linkKey(row.sf, row.ek, row.tf, row.tk, row.tk === 'route' ? row.tn : row.tq);
       links[k] = (links[k] ?? 0) + 1;
       const line = Number(row.line);
       const site = linkSites[k];

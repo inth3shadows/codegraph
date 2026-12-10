@@ -445,14 +445,25 @@ describe('the count rules around moves and conflicts', () => {
     expect(findLostLinks({ base, ours, theirs, merged: elsewhere }, clean).map((l) => [l.file, l.targetQualifiedName])).toEqual([['c.go', 'Foo']]);
   });
 
-  it('reports nothing that reaches into a file git could not merge, whose definitions its markers hide', () => {
+  it('labels, never drops, a finding that reaches into a file git could not merge', () => {
     const parse = linkKey('main.ts', 'calls', 'lib.ts', 'method', 'Parser.parse');
     // Both sides define parse in lib.ts; the merged index, reading lib.ts's markers, lost it.
     const side = summary({}, { parse: 1 }, { links: { [parse]: 1 } });
     const merged = summary({ [refKey('main.ts', 'calls', 'parser.parse')]: 1 }, {}, { links: {} });
     const ctx = { conflicted: ['lib.ts'] };
-    expect(findMergeBreaks({ base: side, ours: side, theirs: side, merged }, ctx)).toEqual([]);
-    expect(findLostLinks({ base: side, ours: side, theirs: side, merged }, ctx)).toEqual([]);
+    const trees = { base: side, ours: side, theirs: side, merged };
+    expect(findMergeBreaks(trees, ctx).map((b) => [b.file, b.referenceName, b.nearConflict])).toEqual([['main.ts', 'parser.parse', 'lib.ts']]);
+    expect(findLostLinks(trees, ctx).map((l) => [l.file, l.targetQualifiedName, l.nearConflict])).toEqual([['main.ts', 'Parser.parse', 'lib.ts']]);
+  });
+
+  it('does not let a namesake in a conflicted file hide or label a break elsewhere', () => {
+    const cacheGet = linkKey('cache-user.ts', 'calls', 'store.ts', 'method', 'Cache.get');
+    const base = summary({}, { get: 2 }, { links: { [cacheGet]: 1 } });
+    const ours = summary({}, { get: 1 }, { links: { [cacheGet]: 1 } });
+    const theirs = summary({}, { get: 2 }, { links: { [cacheGet]: 1, [linkKey('e.ts', 'calls', 'api.ts', 'method', 'Api.get')]: 1 } });
+    const merged = summary({ [refKey('e.ts', 'calls', 'api.get')]: 1 }, {}, { links: {} });
+    const breaks = findMergeBreaks({ base, ours, theirs, merged }, { conflicted: ['store.ts'] });
+    expect(breaks.map((b) => [b.file, b.referenceName, b.nearConflict])).toEqual([['e.ts', 'api.get', undefined]]);
   });
 });
 
@@ -592,6 +603,19 @@ describe('runMergeCheck on renames, history shapes and untrusted trees', () => {
     } finally {
       spy.mockRestore();
     }
+    const timedOut = tmp('cg-merge-check2-cache-');
+    const slow = vi.spyOn(CodeGraph.prototype, 'indexAll').mockImplementation(async function (this: CodeGraph, ...args) {
+      const r = await real.apply(this, args);
+      const error = { code: 'parse_error', filePath: 'src/a.ts', message: 'Parse timed out after 30000ms', severity: 'error' };
+      return { ...r, filesErrored: r.filesErrored + 1, errors: [...(r.errors ?? []), error] } as typeof r;
+    });
+    try {
+      const partial = await runMergeCheck(repo, 'ours-x', 'theirs-y', { cacheDir: timedOut });
+      expect(partial.warnings.length).toBeGreaterThan(0);
+      expect(fs.readdirSync(timedOut)).toEqual([]);
+    } finally {
+      slow.mockRestore();
+    }
     const none = tmp('cg-merge-check2-cache-');
     const dropped = vi.spyOn(CodeGraph.prototype, 'indexAll').mockImplementation(async function (this: CodeGraph, ...args) {
       const r = await real.apply(this, args);
@@ -676,15 +700,15 @@ describe('the count rules: what a conflict or a move may and may not hide', () =
 
   it('tells routes apart by method and path, not by their last segment', () => {
     const route = (tf: string, tq: string) => linkKey('client.ts', 'calls', tf, 'route', tq);
-    const users = route('routes.ts', 'routes.ts::GET:/api/users/:id');
+    const users = route('routes.ts', 'GET /api/users/:id');
     const base = summary({}, {}, { links: {} });
     const theirs = summary({}, {}, { links: { [users]: 1 } });
-    const orders = summary({}, {}, { links: { [route('routes.ts', 'routes.ts::GET:/api/orders/:id')]: 1 } });
+    const orders = summary({}, {}, { links: { [route('routes.ts', 'GET /api/orders/:id')]: 1 } });
     expect(findLostLinks({ base, ours: base, theirs, merged: orders }, clean).map((l) => l.targetQualifiedName)).toEqual([
-      'routes.ts::GET:/api/users/:id',
+      'GET /api/users/:id',
     ]);
     // The same route moved to another file is a move.
-    const moved = summary({}, {}, { links: { [route('users.ts', 'users.ts::GET:/api/users/:id')]: 1 } });
+    const moved = summary({}, {}, { links: { [route('users.ts', 'GET /api/users/:id')]: 1 } });
     expect(findLostLinks({ base, ours: base, theirs, merged: moved }, clean)).toEqual([]);
   });
 });
@@ -757,4 +781,89 @@ describe('runMergeCheck on rename limits, committed indexes and project scope', 
     const linked = await runMergeCheck(repo, 'ours-bring', 'theirs-link', { cacheDir, projectPath });
     expect(linked.status).toBe('checked');
   }, 180_000);
+});
+
+describe('runMergeCheck on bases that conflict, mounted routes and conflicts around the project', () => {
+  const made: string[] = [];
+  const tmp = (prefix: string): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    made.push(dir);
+    return dir;
+  };
+  afterAll(() => {
+    for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  function repoWith(files: Record<string, string>): string {
+    const repo = tmp('cg-merge-check4-');
+    git(repo, 'init', '-q', '-b', 'base');
+    git(repo, 'config', 'user.email', 'test@example.com');
+    git(repo, 'config', 'user.name', 'Test');
+    git(repo, 'config', 'commit.gpgsign', 'false');
+    for (const [rel, text] of Object.entries(files)) write(repo, rel, text);
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'base');
+    return repo;
+  }
+  /** Merge `other` into the branch checked out, resolving any conflict with `files`. */
+  function mergeResolving(repo: string, other: string, files: Record<string, string>): void {
+    try {
+      git(repo, 'merge', '-q', '--no-ff', '-m', `merge ${other}`, other);
+    } catch {
+      for (const [rel, text] of Object.entries(files)) write(repo, rel, text);
+      git(repo, 'add', '-A');
+      git(repo, 'commit', '-q', '--no-edit');
+    }
+  }
+
+  it('refuses two merge bases that conflict with each other, instead of comparing against their markers', async () => {
+    const repo = repoWith({ 'src/x.ts': 'export const v = 0;\n' });
+    branch(repo, 'A', () => write(repo, 'src/x.ts', 'export const v = 1;\n'));
+    branch(repo, 'B', () => write(repo, 'src/x.ts', 'export const v = 2;\n'));
+    git(repo, 'checkout', '-q', '-b', 'A1', 'A');
+    mergeResolving(repo, 'B', { 'src/x.ts': 'export const v = 3;\n' });
+    git(repo, 'checkout', '-q', '-b', 'B1', 'B');
+    mergeResolving(repo, 'A', { 'src/x.ts': 'export const v = 3;\n' });
+    git(repo, 'checkout', '-q', 'base');
+    await expect(runMergeCheck(repo, 'A1', 'B1', { cacheDir: tmp('cg-merge-check4-cache-') })).rejects.toThrow(/merge bases .*conflict/);
+  }, 60_000);
+
+  it('tells apart two mounted routes written the same in their own files', async () => {
+    const router = (handler: string) =>
+      `import { Router } from 'express';\n\nconst router = Router();\n\nrouter.get('/:id', ${handler});\n\nfunction ${handler}(req: unknown, res: { json(v: unknown): void }): void {\n  res.json({});\n}\n\nexport default router;\n`;
+    const app = (posts: string) =>
+      `import express from 'express';\nimport users from './users';\nimport posts from './${posts}';\n\nconst app = express();\napp.use('/api/users', users);\napp.use('/api/posts', posts);\n\nexport default app;\n`;
+    const repo = repoWith({
+      'package.json': '{ "name": "merge-check-routes", "private": true, "dependencies": { "express": "4.18.2" } }\n',
+      'server/app.ts': app('posts'),
+      'server/users.ts': router('getUser'),
+      'server/posts.ts': router('getPost'),
+      'client/api.ts': 'export const ready = true;\n',
+    });
+    branch(repo, 'ours-reshape', () => {
+      write(repo, 'server/users.ts', `import { Router } from 'express';\n\nconst router = Router();\n\nexport default router;\n`);
+      git(repo, 'mv', 'server/posts.ts', 'server/post-detail.ts');
+      write(repo, 'server/app.ts', app('post-detail'));
+    });
+    branch(repo, 'theirs-fetch', () =>
+      write(repo, 'client/api.ts', `export const ready = true;\n\nexport async function load(): Promise<unknown[]> {\n  const user = await fetch('/api/users/1');\n  const post = await fetch('/api/posts/1');\n  return [await user.json(), await post.json()];\n}\n`),
+    );
+    git(repo, 'checkout', '-q', 'base');
+    const r = await runMergeCheck(repo, 'ours-reshape', 'theirs-fetch', { cacheDir: tmp('cg-merge-check4-cache-') });
+    expect(r.lostLinks.map((l) => [l.file, l.targetFile, l.targetQualifiedName])).toEqual([['client/api.ts', 'server/users.ts', 'GET /api/users/:id']]);
+  }, 180_000);
+
+  it('reports a conflict at a folder that holds the project', async () => {
+    const repo = repoWith({ 'packages/a/x.ts': 'export const x = 1;\n' });
+    branch(repo, 'ours-file', () => {
+      git(repo, 'rm', '-q', '-r', 'packages');
+      write(repo, 'packages', 'not a folder any more\n');
+    });
+    branch(repo, 'theirs-add', () => write(repo, 'packages/a/w.ts', 'export const w = 1;\n'));
+    git(repo, 'checkout', '-q', '-f', 'base');
+    const r = await runMergeCheck(repo, 'ours-file', 'theirs-add', {
+      cacheDir: tmp('cg-merge-check4-cache-'),
+      projectPath: path.join(repo, 'packages', 'a'),
+    });
+    expect(r.textualConflicts.length).toBeGreaterThan(0);
+  }, 120_000);
 });

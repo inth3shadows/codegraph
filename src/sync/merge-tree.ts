@@ -144,7 +144,8 @@ function configInt(cwd: string, key: string): number | null {
 export function renamesBetween(cwd: string, from: string, to: string): Map<string, string> {
   const limit = configInt(cwd, 'merge.renameLimit') ?? configInt(cwd, 'diff.renameLimit') ?? 7000;
   const args = ['diff-tree', '-r', '-M', `-l${limit}`, '--name-status', '-z', '--end-of-options', from, to];
-  const parts = git(cwd, args).toString('utf8').split('\0');
+  // Pairing thousands of files is slow (tens of seconds): the export's time limit, not a quick command's.
+  const parts = git(cwd, args, EXPORT_TIMEOUT_MS).toString('utf8').split('\0');
   const out = new Map<string, string>();
   for (let i = 0; i < parts.length; ) {
     const status = parts[i] ?? '';
