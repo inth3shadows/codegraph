@@ -25,6 +25,7 @@ import {
   refKey,
   renameSummary,
   sourceKey,
+  withoutFiles,
   type MergeBreak,
   type MergeLink,
   type MergeTrees,
@@ -103,9 +104,11 @@ export async function runMergeCheck(
 
   const merged = mergeTrees(repoRoot, ours, theirs);
   const prefix = projectPrefix(repoRoot, options.projectPath);
+  // Two bases (criss-cross merges): git merges them into the base it merges from, so compare against that. A
+  // file those two conflict on holds markers in it, and is left out like a conflict of the merge itself.
+  const baseMerge = bases.length === 2 ? mergeTrees(repoRoot, bases[0]!, bases[1]!) : null;
   const trees: MergeTrees<string> = {
-    // Two bases (criss-cross merges): git merges them into the base it merges from, so compare against that.
-    base: bases.length === 2 ? mergeTrees(repoRoot, bases[0]!, bases[1]!).tree : treeOf(repoRoot, bases[0]!),
+    base: baseMerge ? baseMerge.tree : treeOf(repoRoot, bases[0]!),
     ours: treeOf(repoRoot, ours),
     theirs: treeOf(repoRoot, theirs),
     merged: merged.tree,
@@ -118,9 +121,10 @@ export async function runMergeCheck(
     summaries[which] = s.summary;
     if (s.warning) warnings.push(`${which}: ${s.warning}`);
   }
-  const textualConflicts = merged.conflicted
-    .filter((p) => !prefix || p.startsWith(`${prefix}/`))
-    .map((p) => (prefix ? p.slice(prefix.length + 1) : p));
+  const inProject = (p: string) => !prefix || p.startsWith(`${prefix}/`);
+  const relative = (p: string) => (prefix ? p.slice(prefix.length + 1) : p);
+  const textualConflicts = merged.conflicted.filter(inProject).map(relative);
+  const conflicted = [...new Set([...textualConflicts, ...(baseMerge?.conflicted ?? []).filter(inProject).map(relative)])];
   // Which files each side changed, by blob: the same change on both sides counts once, and in a file both
   // changed differently the merged text says what git kept once.
   const blobs = {
@@ -130,10 +134,21 @@ export async function runMergeCheck(
     merged: blobsOf(repoRoot, trees.merged, prefix),
   };
   // A file one side renames is counted under the path the merged tree gives it, in every tree: the base and the
-  // other side still hold it under the old one.
-  const renamed = (side: 'ours' | 'theirs') =>
-    new Map([...renamesBetween(repoRoot, trees.base, trees[side], prefix)].filter(([, to]) => blobs.merged.has(to)));
+  // other side still hold it under the old one. A file renamed into or out of the project is not checked: the
+  // other side's version of it lies outside what was indexed.
+  const crossing = new Set<string>();
+  const renamed = (side: 'ours' | 'theirs') => {
+    const out = new Map<string, string>();
+    for (const [from, to] of renamesBetween(repoRoot, trees.base, trees[side])) {
+      if (inProject(from) && inProject(to)) {
+        if (blobs.merged.has(relative(to))) out.set(relative(from), relative(to));
+      } else if (inProject(from)) crossing.add(relative(from));
+      else if (inProject(to)) crossing.add(relative(to));
+    }
+    return out;
+  };
   const renames = { ours: renamed('ours'), theirs: renamed('theirs') };
+  for (const which of ['base', 'ours', 'theirs', 'merged'] as const) summaries[which] = withoutFiles(summaries[which], crossing);
   const both = new Map([...renames.ours, ...renames.theirs]);
   summaries.base = renameSummary(summaries.base, both);
   summaries.ours = renameSummary(summaries.ours, renames.theirs);
@@ -159,7 +174,7 @@ export async function runMergeCheck(
     }
     return texts.get(f)!;
   };
-  const ctx = { conflicted: textualConflicts, sameChange, textOf };
+  const ctx = { conflicted, sameChange, textOf };
   return {
     ...result('checked', bases[0]!),
     bases,
@@ -175,7 +190,8 @@ export async function runMergeCheck(
 function relativeInRepo(repoRoot: string, dir: string): string | null {
   let rel: string;
   try {
-    rel = path.relative(fs.realpathSync(repoRoot), fs.realpathSync(dir));
+    // The native call gives the case the file system stores, where the JS one keeps the case it was given.
+    rel = path.relative(fs.realpathSync.native(repoRoot), fs.realpathSync.native(dir));
   } catch {
     return null;
   }
@@ -203,7 +219,13 @@ function projectPrefix(repoRoot: string, projectPath: string | undefined): strin
  */
 const liveDirs = new Set<string>();
 function onSignal(signal: NodeJS.Signals): void {
-  for (const dir of liveDirs) fs.rmSync(dir, { recursive: true, force: true });
+  for (const dir of liveDirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // a file still held open (Windows): leave it, and still exit as interrupted
+    }
+  }
   liveDirs.clear();
   process.off('SIGINT', onSignal);
   process.off('SIGTERM', onSignal);
@@ -312,19 +334,24 @@ async function summarizeTree(
     const projectDir = path.join(work, prefix);
     let summary: TreeSummary = { unresolved: {}, defined: {}, lines: {}, sources: {}, links: {}, linkSites: {} };
     let warning: string | undefined;
-    if (fs.existsSync(projectDir)) {
+    // The project path may not be a directory in every tree: a symlink, written out as a file, or a file there.
+    const isDirectory = (() => {
+      try {
+        return fs.lstatSync(projectDir).isDirectory();
+      } catch {
+        return false;
+      }
+    })();
+    if (isDirectory) {
       // The export holds no symlink, but the index must land inside it whatever the tree holds.
       const realWork = fs.realpathSync(work);
       const realProject = fs.realpathSync(projectDir);
       if (realProject !== realWork && !realProject.startsWith(realWork + path.sep)) {
         throw new Error(`tree ${short}: ${prefix} leads outside the exported tree`);
       }
-      // An index committed to the repository is not this engine's: start fresh. A `.codegraph` that is not a
-      // directory (a symlink written out as a file) goes whole.
-      const dotDir = path.join(projectDir, '.codegraph');
-      const st = fs.lstatSync(dotDir, { throwIfNoEntry: false });
-      if (st && !st.isDirectory()) fs.rmSync(dotDir, { force: true });
-      else for (const f of ['codegraph.db', 'codegraph.db-wal', 'codegraph.db-shm']) fs.rmSync(path.join(dotDir, f), { force: true });
+      // A `.codegraph` committed to the repository is not this engine's (and a branch's lock file or a directory
+      // named like the database would stop the index): it goes whole.
+      fs.rmSync(path.join(projectDir, '.codegraph'), { recursive: true, force: true });
       onProgress?.(`indexing ${short}`);
       const cg = CodeGraph.initSync(projectDir);
       try {
@@ -332,10 +359,11 @@ async function summarizeTree(
         if (!r.success && r.filesIndexed === 0) {
           throw new Error(`indexing tree ${short} failed: ${r.errors?.[0]?.message ?? 'no files indexed'}`);
         }
+        // A file that fails to parse fails the same way every run, so its tree is as good as it gets and is
+        // cached. Files the run lost track of (a worker that died) may index next time: warn, and keep nothing.
         const accounted = r.filesIndexed + r.filesSkipped + r.filesErrored;
-        if (r.filesErrored > 0 || (r.filesDiscovered !== undefined && accounted < r.filesDiscovered)) {
-          const lost = r.filesErrored + Math.max(0, (r.filesDiscovered ?? accounted) - accounted);
-          warning = `${lost} file(s) of tree ${short} did not index`;
+        if (r.filesDiscovered !== undefined && accounted < r.filesDiscovered) {
+          warning = `${r.filesDiscovered - accounted} file(s) of tree ${short} did not index`;
         }
       } finally {
         cg.close();

@@ -17,6 +17,7 @@ import * as zlib from 'zlib';
 import { CodeGraph } from '../src/index';
 import { findLostLinks, findMergeBreaks, linkKey, refKey, sourceKey, targetName, textDelta, type TreeSummary } from '../src/graph/merge-check';
 import { projectInRepo, runMergeCheck, type MergeCheckResult } from '../src/graph/merge-check-run';
+import { renamesBetween } from '../src/sync/merge-tree';
 
 function summary(unresolved: Record<string, number>, defined: Record<string, number> = {}, extra: Partial<TreeSummary> = {}): TreeSummary {
   return { unresolved, defined, ...extra };
@@ -446,7 +447,8 @@ describe('the count rules around moves and conflicts', () => {
 
   it('reports nothing that reaches into a file git could not merge, whose definitions its markers hide', () => {
     const parse = linkKey('main.ts', 'calls', 'lib.ts', 'method', 'Parser.parse');
-    const side = summary({}, {}, { links: { [parse]: 1 } });
+    // Both sides define parse in lib.ts; the merged index, reading lib.ts's markers, lost it.
+    const side = summary({}, { parse: 1 }, { links: { [parse]: 1 } });
     const merged = summary({ [refKey('main.ts', 'calls', 'parser.parse')]: 1 }, {}, { links: {} });
     const ctx = { conflicted: ['lib.ts'] };
     expect(findMergeBreaks({ base: side, ours: side, theirs: side, merged }, ctx)).toEqual([]);
@@ -583,11 +585,24 @@ describe('runMergeCheck on renames, history shapes and untrusted trees', () => {
       return { ...r, filesErrored: r.filesErrored + 1 };
     });
     try {
-      const partial = await runMergeCheck(repo, 'ours-x', 'theirs-y', { cacheDir: empty });
-      expect(partial.warnings.length).toBeGreaterThan(0);
-      expect(fs.readdirSync(empty)).toEqual([]);
+      const errored = await runMergeCheck(repo, 'ours-x', 'theirs-y', { cacheDir: empty });
+      // A file that fails the same way every time is no reason to re-index or warn.
+      expect(errored.warnings).toEqual([]);
+      expect(fs.readdirSync(empty).length).toBe(4);
     } finally {
       spy.mockRestore();
+    }
+    const none = tmp('cg-merge-check2-cache-');
+    const dropped = vi.spyOn(CodeGraph.prototype, 'indexAll').mockImplementation(async function (this: CodeGraph, ...args) {
+      const r = await real.apply(this, args);
+      return { ...r, filesDiscovered: r.filesIndexed + r.filesSkipped + r.filesErrored + 1 };
+    });
+    try {
+      const partial = await runMergeCheck(repo, 'ours-x', 'theirs-y', { cacheDir: none });
+      expect(partial.warnings.length).toBeGreaterThan(0);
+      expect(fs.readdirSync(none)).toEqual([]);
+    } finally {
+      dropped.mockRestore();
     }
   }, 180_000);
 
@@ -646,4 +661,100 @@ describe('runMergeCheck on renames, history shapes and untrusted trees', () => {
     expect(bad.status).toBe(2);
     expect(JSON.parse(bad.stdout)).toMatchObject({ status: 'error' });
   }, 120_000);
+});
+
+describe('the count rules: what a conflict or a move may and may not hide', () => {
+  it('still reports a break whose name is defined in a conflicted file that the merge did not lose', () => {
+    const into = (from: string) => linkKey(from, 'calls', 'c.ts', 'function', 'foo');
+    const base = summary({}, { foo: 1 }, { links: { [into('d.ts')]: 1 } });
+    const ours = summary({}, {}, { links: {} });
+    const theirs = summary({}, { foo: 1 }, { links: { [into('d.ts')]: 1, [into('e.ts')]: 1 } });
+    const merged = summary({ [refKey('e.ts', 'calls', 'foo')]: 1 }, {}, { links: {} });
+    const breaks = findMergeBreaks({ base, ours, theirs, merged }, { conflicted: ['c.ts'] });
+    expect(breaks.map((b) => [b.file, b.referenceName])).toEqual([['e.ts', 'foo']]);
+  });
+
+  it('tells routes apart by method and path, not by their last segment', () => {
+    const route = (tf: string, tq: string) => linkKey('client.ts', 'calls', tf, 'route', tq);
+    const users = route('routes.ts', 'routes.ts::GET:/api/users/:id');
+    const base = summary({}, {}, { links: {} });
+    const theirs = summary({}, {}, { links: { [users]: 1 } });
+    const orders = summary({}, {}, { links: { [route('routes.ts', 'routes.ts::GET:/api/orders/:id')]: 1 } });
+    expect(findLostLinks({ base, ours: base, theirs, merged: orders }, clean).map((l) => l.targetQualifiedName)).toEqual([
+      'routes.ts::GET:/api/users/:id',
+    ]);
+    // The same route moved to another file is a move.
+    const moved = summary({}, {}, { links: { [route('users.ts', 'users.ts::GET:/api/users/:id')]: 1 } });
+    expect(findLostLinks({ base, ours: base, theirs, merged: moved }, clean)).toEqual([]);
+  });
+});
+
+describe('runMergeCheck on rename limits, committed indexes and project scope', () => {
+  const made: string[] = [];
+  const tmp = (prefix: string): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    made.push(dir);
+    return dir;
+  };
+  afterAll(() => {
+    for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  function repoWith(files: Record<string, string>): string {
+    const repo = tmp('cg-merge-check3-');
+    git(repo, 'init', '-q', '-b', 'base');
+    git(repo, 'config', 'user.email', 'test@example.com');
+    git(repo, 'config', 'user.name', 'Test');
+    git(repo, 'config', 'commit.gpgsign', 'false');
+    for (const [rel, text] of Object.entries(files)) write(repo, rel, text);
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'base');
+    return repo;
+  }
+  const body = (n: number) => Array.from({ length: 12 }, (_, i) => `export const v${n}_${i} = ${i};\n`).join('');
+
+  it('pairs renames past diff-tree\'s default limit of 1000, as the merge (7000) does', () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 1001; i++) files[`lib/f${i}.ts`] = body(i);
+    const repo = repoWith(files);
+    // New base names too, so git's pairing by base name does not find them before the limit applies.
+    branch(repo, 'moved', () => {
+      fs.rmSync(path.join(repo, 'lib'), { recursive: true });
+      for (let i = 0; i < 1001; i++) write(repo, `core/g${i}.ts`, `${body(i)}// moved\n`);
+    });
+    const renames = renamesBetween(repo, git(repo, 'rev-parse', 'base^{tree}'), git(repo, 'rev-parse', 'moved^{tree}'));
+    expect(renames.size).toBe(1001);
+    expect(renames.get('lib/f7.ts')).toBe('core/g7.ts');
+  }, 120_000);
+
+  it('checks a branch that commits a .codegraph directory of its own', async () => {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 1;\n' });
+    branch(repo, 'ours-edit', () => edit(repo, 'src/a.ts', '= 1', '= 2'));
+    branch(repo, 'theirs-index', () => {
+      write(repo, '.codegraph/codegraph.lock', '1');
+      write(repo, '.codegraph/codegraph.db/x', 'not a database');
+    });
+    git(repo, 'checkout', '-q', 'base');
+    const r = await runMergeCheck(repo, 'ours-edit', 'theirs-index', { cacheDir: tmp('cg-merge-check3-cache-') });
+    expect(r.status).toBe('checked');
+  }, 120_000);
+
+  it.runIf(process.platform !== 'win32')('leaves out a file renamed into the project from outside it, and a project one side turns into a symlink', async () => {
+    const repo = repoWith({
+      'proj/a.ts': 'export const a = 1;\n',
+      'other/util.ts': `import * as fs from 'fs';\n\n${body(4)}export function read(): string {\n  return fs.readFileSync('x', 'utf8');\n}\n`,
+    });
+    branch(repo, 'ours-bring', () => git(repo, 'mv', 'other/util.ts', 'proj/util.ts'));
+    branch(repo, 'theirs-touch', () => edit(repo, 'other/util.ts', "  return fs.readFileSync('x', 'utf8');", "  fs.readFileSync('y');\n  return fs.readFileSync('x', 'utf8');"));
+    branch(repo, 'theirs-link', () => {
+      git(repo, 'rm', '-q', '-r', 'proj');
+      fs.symlinkSync('other', path.join(repo, 'proj'));
+    });
+    git(repo, 'checkout', '-q', '-f', 'base');
+    const cacheDir = tmp('cg-merge-check3-cache-');
+    const projectPath = path.join(repo, 'proj');
+    const brought = await runMergeCheck(repo, 'ours-bring', 'theirs-touch', { cacheDir, projectPath });
+    expect([brought.breaks, brought.lostLinks]).toEqual([[], []]);
+    const linked = await runMergeCheck(repo, 'ours-bring', 'theirs-link', { cacheDir, projectPath });
+    expect(linked.status).toBe('checked');
+  }, 180_000);
 });
