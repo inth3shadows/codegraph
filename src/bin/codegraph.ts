@@ -3330,7 +3330,9 @@ program
         for (const w of r.warnings) console.log(chalk.yellow(`Warning: ${w}; results may be off`));
         if (r.warnings.length > 0) console.log();
         if (r.breaks.length === 0 && r.lostLinks.length === 0) {
-          if (r.warnings.length > 0) console.log('Nothing found, but the check was incomplete');
+          if (r.warnings.length > 0) {
+            console.log(`${r.textualConflicts.length > 0 ? 'Outside those files, nothing' : 'Nothing'} found, but the check was incomplete`);
+          }
           else if (r.textualConflicts.length === 0) success('Nothing the merge leaves unresolved or unlinked that either side resolved');
           else console.log('Outside those files, nothing the merge leaves unresolved or unlinked that either side resolved');
         }
@@ -3342,6 +3344,7 @@ program
             console.log(`${chalk.yellow(where)}  ${from}`);
             console.log(`    ${b.referenceKind} ${b.referenceName}${b.unexpected > 1 ? ` (${b.unexpected}x)` : ''}`);
             console.log(chalk.dim(`    ${explainBreak(b, oursRef, theirsRef)}`));
+            if (b.nearConflict) console.log(chalk.dim(`    It resolved into ${b.nearConflict}, which git could not merge: the conflict may be the cause.`));
           }
         }
         if (r.lostLinks.length > 0) {
@@ -3353,6 +3356,7 @@ program
             console.log(`${chalk.yellow(where)}  ${from}`);
             console.log(`    ${l.linkKind} ${l.targetQualifiedName}${l.missing > 1 ? ` (${l.missing}x)` : ''}`);
             console.log(chalk.dim(`    ${explainLink(l, oursRef, theirsRef)}`));
+            if (l.nearConflict) console.log(chalk.dim(`    ${l.nearConflict} is a file git could not merge: the conflict may be the cause.`));
           }
         }
       }
