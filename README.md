@@ -68,6 +68,10 @@
 >   type `import("m").T` links that module's `T`, not a namesake. Re-index TypeScript projects after
 >   updating (upstream's grammar reads variance only, as #3520; see
 >   `docs/grammars/tree-sitter-typescript.md`).
+> - **`codegraph merge-check <ours> <theirs>` lists what a clean merge breaks.** It indexes the tree
+>   git's merge would produce and reports a call, import or request that either branch linked and the
+>   merge leaves unresolved or unlinked, such as a call to a function the other branch renamed or a
+>   request to a route it renamed; it exits 1 when it finds any (fork feature).
 >
 > Earlier fork fixes are now in upstream: TypeScript canvas contexts and `.tsx` lone guesses
 > (#3499, #3500, as upstream #3524, which links fewer project-augmented DOM calls than ours did),
