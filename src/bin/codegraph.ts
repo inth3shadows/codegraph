@@ -3328,6 +3328,11 @@ program
           console.log();
         }
         for (const w of r.warnings) console.log(chalk.yellow(`Warning: ${w}; results may be off`));
+        if (r.unparsed.length > 0) {
+          const shown = r.unparsed.slice(0, 5).join(', ') + (r.unparsed.length > 5 ? ', …' : '');
+          console.log(chalk.yellow(`Left out, not parsed this run (tried again next run): ${r.unparsed.length} file(s): ${shown}`));
+          if (r.warnings.length === 0) console.log();
+        }
         if (r.warnings.length > 0) console.log();
         if (r.breaks.length === 0 && r.lostLinks.length === 0) {
           if (r.warnings.length > 0) {
@@ -3344,7 +3349,9 @@ program
             console.log(`${chalk.yellow(where)}  ${from}`);
             console.log(`    ${b.referenceKind} ${b.referenceName}${b.unexpected > 1 ? ` (${b.unexpected}x)` : ''}`);
             console.log(chalk.dim(`    ${explainBreak(b, oursRef, theirsRef)}`));
-            if (b.nearConflict) console.log(chalk.dim(`    It resolved into ${b.nearConflict}, which git could not merge: the conflict may be the cause.`));
+            if (b.nearConflict) {
+              console.log(chalk.dim(`    ${b.file} links to a symbol of this name in ${b.nearConflict}, which git could not merge: the conflict may be the cause.`));
+            }
           }
         }
         if (r.lostLinks.length > 0) {

@@ -17,7 +17,7 @@ import { CodeGraph } from '../index';
 import { getDatabasePath } from '../db';
 import { createDatabase } from '../db/sqlite-adapter';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
-import { blobsOf, exportTree, isAncestor, isShallow, mergeBases, mergeTrees, readBlob, renamesBetween, resolveCommit, treeOf } from '../sync/merge-tree';
+import { blobsOf, exportTree, hasFileAt, isAncestor, isShallow, mergeBases, mergeTrees, readBlob, renamesBetween, resolveCommit, treeOf } from '../sync/merge-tree';
 import {
   findLostLinks,
   findMergeBreaks,
@@ -60,13 +60,22 @@ export interface MergeCheckResult {
   bases: string[];
   /** Tree ids of the four trees compared (`checked` only). */
   trees: MergeTrees<string> | null;
-  /** Files git could not merge by itself, relative to the project. Nothing inside them is reported. */
+  /**
+   * Files git could not merge by itself, relative to the project; a conflict at a folder that holds the project
+   * is given by its repository path, with a leading '/'. Nothing inside them is reported.
+   */
   textualConflicts: string[];
   breaks: MergeBreak[];
   /** Links each side resolved that the merged tree no longer reaches (a route renamed under a client's request, say). */
   lostLinks: MergeLink[];
-  /** Trees whose index came up short (files that failed to index): results may be off, and nothing was cached for them. */
+  /** Trees whose index lost track of files: results may be off, and nothing was cached for them. */
   warnings: string[];
+  /**
+   * Files a tree could not parse this run in a way the next run may not repeat (a worker that died or ran out
+   * of time, a file not read, a grammar not loaded): left out, and their trees not cached. A file that always
+   * fails this way is listed every run; it does not change the exit code.
+   */
+  unparsed: string[];
 }
 
 export async function runMergeCheck(
@@ -88,6 +97,7 @@ export async function runMergeCheck(
     breaks: [],
     lostLinks: [],
     warnings: [],
+    unparsed: [],
   });
   if (isAncestor(repoRoot, theirs, ours)) return result('up-to-date', theirs);
   if (isAncestor(repoRoot, ours, theirs)) return result('fast-forward', ours);
@@ -104,12 +114,22 @@ export async function runMergeCheck(
 
   const merged = mergeTrees(repoRoot, ours, theirs);
   const prefix = projectPrefix(repoRoot, options.projectPath);
+  const inProject = (p: string) => !prefix || p.startsWith(`${prefix}/`);
+  const relative = (p: string) => (prefix ? p.slice(prefix.length + 1) : p);
+  // A conflict at a folder that holds the project is the project's too: one side has a file at that folder's
+  // path, which git writes out as `packages~<side>`. A file merely named with a tilde is not one.
+  const holdsProject = (p: string, commits: string[]) => {
+    const bare = p.replace(/~[^/]*$/, '');
+    return !!prefix && (prefix === bare || prefix.startsWith(`${bare}/`)) && commits.some((c) => hasFileAt(repoRoot, c, bare));
+  };
   // Two bases (criss-cross merges): git merges them into the base it merges from, so compare against that.
-  // Where those two conflict, git's base holds markers, and no count taken from it can be trusted.
+  // Where those two conflict inside the project, git's base holds markers there, and no count taken from it
+  // can be trusted.
   const baseMerge = bases.length === 2 ? mergeTrees(repoRoot, bases[0]!, bases[1]!) : null;
-  if (baseMerge && baseMerge.conflicted.length > 0) {
+  const baseConflicts = (baseMerge?.conflicted ?? []).filter((p) => inProject(p) || holdsProject(p, bases));
+  if (baseConflicts.length > 0) {
     throw new Error(
-      `${oursRef} and ${theirsRef} have two merge bases that conflict with each other in ${baseMerge.conflicted.length} file(s), so there is no base to compare against`,
+      `${oursRef} and ${theirsRef} have two merge bases that conflict with each other in ${baseConflicts.length} file(s), so there is no base to compare against`,
     );
   }
   const trees: MergeTrees<string> = {
@@ -121,19 +141,17 @@ export async function runMergeCheck(
   const cacheDir = options.cacheDir ?? defaultCacheDir();
   const summaries = {} as MergeTrees<TreeSummary>;
   const warnings: string[] = [];
+  const unparsed = new Set<string>();
   for (const which of ['base', 'ours', 'theirs', 'merged'] as const) {
     const s = await summarizeTree(repoRoot, trees[which], prefix, cacheDir, options.onProgress);
     summaries[which] = s.summary;
     if (s.warning) warnings.push(`${which}: ${s.warning}`);
+    for (const f of s.unparsed ?? []) unparsed.add(f);
   }
-  const inProject = (p: string) => !prefix || p.startsWith(`${prefix}/`);
-  const relative = (p: string) => (prefix ? p.slice(prefix.length + 1) : p);
-  // A conflict at a folder that holds the project (a file there on one side, `packages~ours`) is the project's too.
-  const holdsProject = (p: string) => {
-    const bare = p.replace(/~[^/]*$/, '');
-    return !!prefix && (prefix === bare || prefix.startsWith(`${bare}/`));
-  };
-  const textualConflicts = [...merged.conflicted.filter(inProject).map(relative), ...merged.conflicted.filter(holdsProject)];
+  const textualConflicts = [
+    ...merged.conflicted.filter(inProject).map(relative),
+    ...merged.conflicted.filter((p) => !inProject(p) && holdsProject(p, [ours, theirs])).map((p) => `/${p}`),
+  ];
   // Which files each side changed, by blob: the same change on both sides counts once, and in a file both
   // changed differently the merged text says what git kept once.
   const blobs = {
@@ -192,6 +210,7 @@ export async function runMergeCheck(
     breaks: findMergeBreaks(summaries, ctx),
     lostLinks: findLostLinks(summaries, ctx),
     warnings,
+    unparsed: [...unparsed].sort(),
   };
 }
 
@@ -327,7 +346,7 @@ async function summarizeTree(
   prefix: string,
   cacheDir: string,
   onProgress?: (message: string) => void,
-): Promise<{ summary: TreeSummary; warning?: string }> {
+): Promise<{ summary: TreeSummary; warning?: string; unparsed?: string[] }> {
   const short = tree.slice(0, 8);
   const scope = prefix ? `-${crypto.createHash('sha256').update(prefix).digest('hex').slice(0, 8)}` : '';
   const cacheFile = path.join(cacheDir, `${tree}${scope}-${engineFingerprint()}-v${SUMMARY_VERSION}.json.gz`);
@@ -351,6 +370,7 @@ async function summarizeTree(
     const projectDir = path.join(work, prefix);
     let summary: TreeSummary = { unresolved: {}, defined: {}, lines: {}, sources: {}, links: {}, linkSites: {} };
     let warning: string | undefined;
+    let unparsed: string[] = [];
     // The project path may not be a directory in every tree: a symlink, written out as a file, or a file there.
     const isDirectory = (() => {
       try {
@@ -376,24 +396,30 @@ async function summarizeTree(
         if (!r.success && r.filesIndexed === 0) {
           throw new Error(`indexing tree ${short} failed: ${r.errors?.[0]?.message ?? 'no files indexed'}`);
         }
-        // A file that fails to parse fails the same way every run, so its tree is as good as it gets and is
-        // cached. One a worker lost (it died, ran out of memory or timed out: the failures the engine itself
-        // retries), one that could not be read, or one the run lost track of may index next time: warn, and
-        // keep nothing.
+        // A file with a syntax error fails the same way every run: its tree is as good as it gets, and is
+        // cached. One a worker lost (it died, ran out of memory or time: the failures the engine itself
+        // retries), one not read, or one whose grammar did not load may index next time, or may fail the same
+        // way every time: it is listed and the tree not kept, and the exit code still comes from what was
+        // found. Files the run lost track of are a warning: the check is incomplete.
         const accounted = r.filesIndexed + r.filesSkipped + r.filesErrored;
-        const transient = (r.errors ?? []).filter(
-          (e) => e.code === 'read_error' || (e.code === 'parse_error' && /Worker exited|memory access out of bounds|timed out/.test(e.message)),
-        ).length;
+        unparsed = (r.errors ?? [])
+          .filter(
+            (e) =>
+              e.code === 'read_error' ||
+              e.code === 'parser_error' ||
+              (e.code === 'parse_error' && /Worker exited|memory access out of bounds|timed out/.test(e.message)),
+          )
+          .map((e) => e.filePath ?? '(unknown file)');
         const lost = Math.max(0, (r.filesDiscovered ?? accounted) - accounted);
-        if (transient + lost > 0) warning = `${transient + lost} file(s) of tree ${short} did not index`;
+        if (lost > 0) warning = `${lost} file(s) of tree ${short} did not index`;
       } finally {
         cg.close();
       }
       summary = readSummary(getDatabasePath(projectDir));
     }
     // A short index is used once and never kept: a later run indexes the tree again.
-    if (!warning) writeCache(cacheDir, cacheFile, summary);
-    return { summary, warning };
+    if (!warning && unparsed.length === 0) writeCache(cacheDir, cacheFile, summary);
+    return { summary, warning, unparsed };
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
     untrackDir(root);

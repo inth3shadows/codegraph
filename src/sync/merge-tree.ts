@@ -165,6 +165,15 @@ export function renamesBetween(cwd: string, from: string, to: string): Map<strin
   return out;
 }
 
+/** Whether a commit or tree holds a file (not a folder) at exactly `file`. */
+export function hasFileAt(cwd: string, treeish: string, file: string): boolean {
+  for (const entry of git(cwd, ['ls-tree', '-z', '--end-of-options', treeish, '--', file]).toString('utf8').split('\0')) {
+    const tab = entry.indexOf('\t');
+    if (tab > 0 && entry.slice(tab + 1) === file && entry.slice(0, tab).split(' ')[1] === 'blob') return true;
+  }
+  return false;
+}
+
 /**
  * Blob id of every file in a tree under `prefix` ('' for the whole tree),
  * keyed by its path relative to `prefix`: what tells which files a side changed.
