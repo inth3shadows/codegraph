@@ -606,12 +606,18 @@ describe('runMergeCheck on renames, history shapes and untrusted trees', () => {
     const timedOut = tmp('cg-merge-check2-cache-');
     const slow = vi.spyOn(CodeGraph.prototype, 'indexAll').mockImplementation(async function (this: CodeGraph, ...args) {
       const r = await real.apply(this, args);
-      const error = { code: 'parse_error', filePath: 'src/a.ts', message: 'Parse timed out after 30000ms', severity: 'error' };
-      return { ...r, filesErrored: r.filesErrored + 1, errors: [...(r.errors ?? []), error] } as typeof r;
+      const errors = [
+        { code: 'parse_error', filePath: 'src/a.ts', message: 'Parse timed out after 30000ms', severity: 'error' },
+        { code: 'parser_error', filePath: 'src/b.ts', message: 'Failed to load the grammar', severity: 'error' },
+      ];
+      return { ...r, filesErrored: r.filesErrored + 2, errors: [...(r.errors ?? []), ...errors] } as typeof r;
     });
     try {
+      // A file that times out may do so every run: it is listed, its tree is not kept, and the exit code
+      // still comes from what was found.
       const partial = await runMergeCheck(repo, 'ours-x', 'theirs-y', { cacheDir: timedOut });
-      expect(partial.warnings.length).toBeGreaterThan(0);
+      expect(partial.warnings).toEqual([]);
+      expect(partial.unparsed).toEqual(['src/a.ts', 'src/b.ts']);
       expect(fs.readdirSync(timedOut)).toEqual([]);
     } finally {
       slow.mockRestore();
@@ -864,6 +870,34 @@ describe('runMergeCheck on bases that conflict, mounted routes and conflicts aro
       cacheDir: tmp('cg-merge-check4-cache-'),
       projectPath: path.join(repo, 'packages', 'a'),
     });
-    expect(r.textualConflicts.length).toBeGreaterThan(0);
+    expect(r.textualConflicts.some((c) => c.startsWith('/packages'))).toBe(true);
+  }, 120_000);
+
+  it('takes a file named like a folder and a tilde for no conflict around the project', async () => {
+    const repo = repoWith({ 'packages/a/x.ts': 'export const x = 1;\n', 'packages~notes': 'one\n' });
+    branch(repo, 'ours-notes', () => write(repo, 'packages~notes', 'two\n'));
+    branch(repo, 'theirs-notes', () => write(repo, 'packages~notes', 'three\n'));
+    git(repo, 'checkout', '-q', 'base');
+    const r = await runMergeCheck(repo, 'ours-notes', 'theirs-notes', {
+      cacheDir: tmp('cg-merge-check4-cache-'),
+      projectPath: path.join(repo, 'packages', 'a'),
+    });
+    expect(r.textualConflicts).toEqual([]);
+  }, 120_000);
+
+  it('checks a project when the two merge bases conflict only outside it', async () => {
+    const repo = repoWith({ 'packages/a/x.ts': 'export const x = 1;\n', 'packages/b/y.ts': 'export const y = 0;\n' });
+    branch(repo, 'A', () => write(repo, 'packages/b/y.ts', 'export const y = 1;\n'));
+    branch(repo, 'B', () => write(repo, 'packages/b/y.ts', 'export const y = 2;\n'));
+    git(repo, 'checkout', '-q', '-b', 'A1', 'A');
+    mergeResolving(repo, 'B', { 'packages/b/y.ts': 'export const y = 3;\n' });
+    git(repo, 'checkout', '-q', '-b', 'B1', 'B');
+    mergeResolving(repo, 'A', { 'packages/b/y.ts': 'export const y = 3;\n' });
+    git(repo, 'checkout', '-q', 'base');
+    const r = await runMergeCheck(repo, 'A1', 'B1', {
+      cacheDir: tmp('cg-merge-check4-cache-'),
+      projectPath: path.join(repo, 'packages', 'a'),
+    });
+    expect(r.status).toBe('checked');
   }, 120_000);
 });
