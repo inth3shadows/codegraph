@@ -130,6 +130,37 @@ function linkTargetName(kind: string, qualifiedName: string): string {
 }
 
 /**
+ * What a link's target is matched by when deciding whether it moved or what a
+ * conflict may hide: a route by its method and whole path (two routes ending
+ * in `:id` are not one), anything else by `linkTargetName`.
+ */
+function moveName(kind: string, qualifiedName: string): string {
+  if (kind === 'route') {
+    const i = qualifiedName.indexOf('::');
+    return i >= 0 ? qualifiedName.slice(i + 2) : qualifiedName;
+  }
+  return linkTargetName(kind, qualifiedName);
+}
+
+/** A summary without the keys of `files`, as source or as target: files the check leaves out. */
+export function withoutFiles(s: TreeSummary, files: ReadonlySet<string>): TreeSummary {
+  if (files.size === 0) return s;
+  const keep = (k: string) => {
+    const [sf = '', , tf = ''] = k.split(SEP);
+    return !files.has(sf) && !files.has(tf);
+  };
+  const filter = <V>(r: Record<string, V> | undefined) => r && Object.fromEntries(Object.entries(r).filter(([k]) => keep(k)));
+  return {
+    unresolved: filter(s.unresolved)!,
+    defined: s.defined,
+    lines: filter(s.lines),
+    sources: filter(s.sources),
+    links: filter(s.links),
+    linkSites: filter(s.linkSites),
+  };
+}
+
+/**
  * The merged text's whole-word count of `name` less ours + theirs − base
  * (floored at 0): positive where git kept once a hunk both sides removed,
  * negative where it kept once a hunk both added.
@@ -188,7 +219,7 @@ function namesInConflicted(trees: MergeTrees<TreeSummary>, conflicted: ReadonlyS
   for (const s of [trees.base, trees.ours, trees.theirs]) {
     for (const k of Object.keys(s.links ?? {})) {
       const [, , tf = '', tk = '', tq = ''] = k.split(SEP);
-      if (conflicted.has(tf)) out.add(linkTargetName(tk, tq));
+      if (conflicted.has(tf)) out.add(moveName(tk, tq));
     }
   }
   return out;
@@ -235,13 +266,19 @@ function sourceOf(source: string | undefined, file: string): [string, string] {
 /** References the merged tree leaves unresolved beyond what the two sides add up to. */
 export function findMergeBreaks(trees: MergeTrees<TreeSummary>, ctx: MergeContext): MergeBreak[] {
   const unresolved = { base: trees.base.unresolved, ours: trees.ours.unresolved, theirs: trees.theirs.unresolved, merged: trees.merged.unresolved };
+  // A name the sides link into a conflicted file is passed over only where the merged index also lost
+  // definitions of it: the markers hid them. Elsewhere the name is no excuse.
   const hidden = namesInConflicted(trees, new Set(ctx.conflicted));
+  const count = (s: TreeSummary, name: string) => s.defined[name] ?? 0;
+  const lostToMarkers = (name: string) =>
+    hidden.has(name) &&
+    count(trees.merged, name) < Math.max(0, count(trees.ours, name) + count(trees.theirs, name) - count(trees.base, name));
   const out: MergeBreak[] = [];
   for (const d of threeWay(unresolved, ctx)) {
     if (d.delta <= 0) continue;
     const [file = '', referenceKind = '', referenceName = ''] = d.key.split(SEP);
     const name = targetName(referenceName);
-    if (hidden.has(name) || explainedByText(d, name, ctx)) continue;
+    if (lostToMarkers(name) || explainedByText(d, name, ctx)) continue;
     const [sourceKind, sourceQualifiedName] = sourceOf(trees.merged.sources?.[d.key], file);
     const defined = (s: TreeSummary) => (s.defined[name] ?? 0) > 0;
     out.push({
@@ -271,7 +308,7 @@ export function findLostLinks(trees: MergeTrees<TreeSummary>, ctx: MergeContext)
   // kind and name: where a target one side moved to another file is now reached from.
   const moveKey = (k: string) => {
     const [sf = '', kind = '', , tk = '', tq = ''] = k.split(SEP);
-    return [sf, kind, tk, linkTargetName(tk, tq)].join(SEP);
+    return [sf, kind, tk, moveName(tk, tq)].join(SEP);
   };
   const surplus = new Map<string, number>();
   for (const d of deltas) if (d.delta > 0) surplus.set(moveKey(d.key), (surplus.get(moveKey(d.key)) ?? 0) + d.delta);

@@ -3330,7 +3330,8 @@ program
         for (const w of r.warnings) console.log(chalk.yellow(`Warning: ${w}; results may be off`));
         if (r.warnings.length > 0) console.log();
         if (r.breaks.length === 0 && r.lostLinks.length === 0) {
-          if (r.textualConflicts.length === 0) success('Nothing the merge leaves unresolved or unlinked that either side resolved');
+          if (r.warnings.length > 0) console.log('Nothing found, but the check was incomplete');
+          else if (r.textualConflicts.length === 0) success('Nothing the merge leaves unresolved or unlinked that either side resolved');
           else console.log('Outside those files, nothing the merge leaves unresolved or unlinked that either side resolved');
         }
         if (r.breaks.length > 0) {
@@ -3357,6 +3358,7 @@ program
       }
       if (r.status === 'no-common-history') process.exitCode = 2;
       else if (r.breaks.length > 0 || r.lostLinks.length > 0 || r.textualConflicts.length > 0) process.exitCode = 1;
+      else if (r.warnings.length > 0) process.exitCode = 2;
     } catch (err) {
       fail(`merge-check failed: ${err instanceof Error ? err.message : String(err)}`);
     }

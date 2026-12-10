@@ -125,14 +125,25 @@ export function exportTree(cwd: string, tree: string, destDir: string, indexFile
   }
 }
 
+/** An integer git setting, or null when unset. */
+function configInt(cwd: string, key: string): number | null {
+  try {
+    const v = Number.parseInt(git(cwd, ['config', '--type=int', '--get', key]).toString('utf8').trim(), 10);
+    return Number.isFinite(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Files renamed between two trees (git's own rename detection), old path to
- * new, both relative to `prefix` ('' for the whole tree).
+ * Files renamed between two trees, old path to new, over the whole tree: git's
+ * own rename detection, under the limit its merge applies (merge.renameLimit,
+ * else diff.renameLimit, else 7000) rather than diff-tree's 1000, so a large
+ * move pairs the files the merge pairs.
  */
-export function renamesBetween(cwd: string, from: string, to: string, prefix: string): Map<string, string> {
-  const args = ['diff-tree', '-r', '-M', '--name-status', '-z', '--end-of-options', from, to];
-  if (prefix) args.push('--', prefix);
-  const strip = (p: string) => (prefix ? (p.startsWith(`${prefix}/`) ? p.slice(prefix.length + 1) : null) : p);
+export function renamesBetween(cwd: string, from: string, to: string): Map<string, string> {
+  const limit = configInt(cwd, 'merge.renameLimit') ?? configInt(cwd, 'diff.renameLimit') ?? 7000;
+  const args = ['diff-tree', '-r', '-M', `-l${limit}`, '--name-status', '-z', '--end-of-options', from, to];
   const parts = git(cwd, args).toString('utf8').split('\0');
   const out = new Map<string, string>();
   for (let i = 0; i < parts.length; ) {
@@ -142,8 +153,8 @@ export function renamesBetween(cwd: string, from: string, to: string, prefix: st
       continue;
     }
     if (status.startsWith('R') || status.startsWith('C')) {
-      const from = strip(parts[i + 1] ?? '');
-      const to = strip(parts[i + 2] ?? '');
+      const from = parts[i + 1] ?? '';
+      const to = parts[i + 2] ?? '';
       if (status.startsWith('R') && from && to) out.set(from, to);
       i += 3;
     } else {
