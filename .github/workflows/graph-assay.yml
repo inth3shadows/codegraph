@@ -18,7 +18,7 @@ jobs:
           git worktree add ../base "$(git merge-base "origin/$BASE_REF" HEAD)"
           (cd ../base && npm ci && npm run build)
           npm ci && npm run build
-      - uses: inth3shadows/graph-assay@3b5bdee708bee3f14bbd959403feb6fba1ef5497
+      - uses: inth3shadows/graph-assay@72b11544a9e1e71dd44f0df7820b217a973407ef
         with:
           subject: codegraph
           build: dist/bin/codegraph.js
