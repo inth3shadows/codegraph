@@ -1,0 +1,26 @@
+name: graph-assay
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60   # each index is capped at 10 minutes; a hanging build ends here, the summary shows how far it got
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0; the Node that builds both sides also runs graph-assay
+        with: { node-version: 22 }
+      - name: Build the merge base and the pull request
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git worktree add ../base "$(git merge-base "origin/$BASE_REF" HEAD)"
+          (cd ../base && npm ci && npm run build)
+          npm ci && npm run build
+      - uses: inth3shadows/graph-assay@3b5bdee708bee3f14bbd959403feb6fba1ef5497
+        with:
+          subject: codegraph
+          build: dist/bin/codegraph.js
+          base-build: ../base/dist/bin/codegraph.js
+          fail-on: regressions,decoys   # none (default) only reports; or just one of the two
