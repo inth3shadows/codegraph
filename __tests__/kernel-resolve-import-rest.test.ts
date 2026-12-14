@@ -1447,7 +1447,12 @@ run("the rest of the import resolver: the Python configuration, the Kotlin facad
     expect(resolveTsQualifiedTypeRefReference(first, ctx)).toBeUndefined();
     expect(resolveTsQualifiedTypeRefReference(second, ctx)).toBeUndefined();
     await checkedBound('resolveTsQualifiedTypeRef', () => resolveTsQualifiedTypeRef(first, ctx), () => resolveTsQualifiedTypeRefReference(first, ctx));
-    await checkedBound('resolveTsQualifiedTypeRef', () => resolveTsQualifiedTypeRef(second, ctx), () => resolveTsQualifiedTypeRefReference(second, ctx));
+    // Fork: a name written after a `)` may be an import type's, so the kernel leaves it to the reference.
+    await withEnv({ CODEGRAPH_KERNEL_RESOLVE: 'check' }, async () => {
+      resetKernelRouteCounts();
+      expect(resolveTsQualifiedTypeRef(second, ctx)).toBeUndefined();
+    });
+    expect(kernelRouteCounts().resolveTsQualifiedTypeRef).toMatchObject({ calls: 1, deferred: 1, answered: 0, differences: 0 });
   });
 
   it('a member of a global namespace is found in the namespace its whole qualifier names, and in no other', async () => {
