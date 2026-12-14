@@ -7,13 +7,14 @@
 import { importsBoundTo } from './import-lookup';
 import * as fs from 'fs';
 import * as path from 'path';
-import { readRegularFileSync } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync } from '../file-limits';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { readCommonJsExportMembers, readCommonJsForwarder } from './commonjs-export-members';
 import { isJsSuperCallSite } from './js-super-calls';
+import { routedGate } from './kernel-route';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
 import { SWIFT_TYPE_PATH_CALL, resolveSwiftTypePathCall } from './swift-type-visibility';
 import { dartImportPrefixes, dartLibrarySees, dartPrefixSees, dartPrivateVisible, inSameDartLibrary } from './dart-libraries';
@@ -32,7 +33,7 @@ import { isMinifiedContent } from '../extraction/generated-detection';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
-import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
+import { nodesAroundLine, nodesNamed, nodesNamedIn, nodesAroundLineIn } from './nodes-around';
 /**
  * Ceiling on how many same-named definitions a FUZZY name-match strategy will
  * score. A name defined more times than this is "ubiquitous" — a method/symbol
@@ -3862,7 +3863,7 @@ export function isGoUnknownQualified(ref: UnresolvedRef, context: ResolutionCont
  * that name when there is one: prometheus's `prompb` builds its own
  * `Histogram_CountInt`, not the `write/v2` one.
  */
-export function goTypePositionTarget(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function goTypePositionTargetReference(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target || target.language !== 'go') return result;
   const isType = GO_TYPE_KINDS.has(target.kind);
@@ -3889,6 +3890,19 @@ export function goTypePositionTarget(result: ResolvedRef, ref: UnresolvedRef, co
   if (types.length > 0) return { ...result, targetNodeId: preferCallSiteFile(types, ref.filePath)[0]!.id };
   return isType ? result : null;
 }
+
+/**
+ * `goTypePositionTargetReference`, answered by the native kernel's port where it has one
+ * (codegraph-kernel/src/resolve/go_type_positions.rs; the gate form of kernel-route.ts). The
+ * gate is open for every reference: the reference's own first refusal reads the target's language,
+ * which the gate form cannot see, and the seam calls it for Go references only.
+ */
+export const goTypePositionTarget: (result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null =
+  routedGate(
+    'goTypePositionTarget',
+    () => true,
+    goTypePositionTargetReference as (resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null,
+  );
 
 /**
  * Whether a Go reference is written through an imported package from outside
@@ -3989,6 +4003,31 @@ interface GoScopeIndex {
   scopes: Map<string, Array<[number, number, GoDecl]>>;
   /** Whether the file declares a generic function or method, read on demand. */
   generic?: boolean;
+  /**
+   * Each block's `case` / `default` clause lines, by the block's opening brace, read on demand:
+   * the offset of the line feed before each, in order.
+   */
+  clauses?: Map<number, number[]>;
+  /** Each name's scopes arranged for {@link goLocalDeclAt}, read on demand. */
+  finders?: Map<string, GoScopeFinder>;
+  /** Each name's parameters and locals with their scopes, by the block that declares them, read on demand. */
+  blockScopes?: Map<string, Map<number, Array<[number, number, GoDecl]>>>;
+}
+
+/**
+ * A name's scopes arranged so that the one around an offset is found without reading them all:
+ * a file whose every function declares `err` has as many scopes of it as functions.
+ */
+interface GoScopeFinder {
+  /** The scopes by start; of two that start together, the one {@link goScopesOf} lists first comes last. */
+  sorted: Array<[number, number, GoDecl]>;
+  /** The least power of two that holds them all. */
+  size: number;
+  /**
+   * A tree of the greatest end: `ends[size + k]` is `sorted[k]`'s, and `ends[i]` the greater of
+   * `ends[2 * i]` and `ends[2 * i + 1]`.
+   */
+  ends: number[];
 }
 
 interface GoDecl {
@@ -4039,11 +4078,44 @@ function goLocalDecl(name: string, ref: Pick<UnresolvedRef, 'filePath' | 'line' 
 
 /** {@link goLocalDecl}, at an offset of the file `index` reads. */
 function goLocalDeclAt(index: GoScopeIndex, name: string, at: number): GoDecl | undefined {
-  let found: [number, number, GoDecl] | undefined;
-  for (const scope of goScopesOf(index, name)) {
-    if (at > scope[0] && at < scope[1] && (!found || scope[0] > found[0])) found = scope;
+  // Of the scopes around `at`, the one that starts last; of several that start together, the
+  // first goScopesOf lists. Those that start before `at` are the first `count` of the sorted
+  // ones, and the last of them that ends after `at` is that scope.
+  const { sorted, size, ends } = goScopeFinder(index, name);
+  let count = 0;
+  for (let hi = sorted.length; count < hi;) {
+    const mid = (count + hi) >> 1;
+    if (sorted[mid]![0] < at) count = mid + 1;
+    else hi = mid;
   }
-  return found?.[2];
+  if (count === 0) return undefined;
+  let i = size + count - 1;
+  if (ends[i]! > at) return sorted[count - 1]![2];
+  for (; i > 1; i >>= 1) {
+    if ((i & 1) === 0 || !(ends[i - 1]! > at)) continue;
+    // The scopes under the node to the left all start earlier: down to the last that ends after `at`.
+    i -= 1;
+    while (i < size) i = ends[2 * i + 1]! > at ? 2 * i + 1 : 2 * i;
+    return sorted[i - size]![2];
+  }
+  return undefined;
+}
+
+/** {@link GoScopeFinder} of `name`, built once a file. */
+function goScopeFinder(index: GoScopeIndex, name: string): GoScopeFinder {
+  const hit = index.finders?.get(name);
+  if (hit) return hit;
+  const scopes = goScopesOf(index, name);
+  const order = scopes.map((_, k) => k).sort((a, b) => scopes[a]![0] - scopes[b]![0] || b - a);
+  const sorted = order.map((k) => scopes[k]!);
+  let size = 1;
+  while (size < sorted.length) size *= 2;
+  const ends = new Array<number>(2 * size).fill(-Infinity);
+  for (let k = 0; k < sorted.length; k++) ends[size + k] = sorted[k]![1];
+  for (let i = size - 1; i >= 1; i--) ends[i] = Math.max(ends[2 * i]!, ends[2 * i + 1]!);
+  const finder: GoScopeFinder = { sorted, size, ends };
+  (index.finders ??= new Map()).set(name, finder);
+  return finder;
 }
 
 /**
@@ -4059,12 +4131,32 @@ function goRedeclared(index: GoScopeIndex, name: string, local: GoDecl): GoDecl 
   const block = goBlockAt(index, local.at);
   if (!block) return undefined;
   let found: GoDecl | undefined;
-  for (const [from, to, d] of goScopesOf(index, name)) {
+  for (const [from, to, d] of goBlockScopes(index, name).get(block[0]) ?? []) {
     if (d === local || local.at <= from || local.at >= to) continue;
-    const same = d.kind === 'param' ? d.body === block[0] : d.kind === 'local' && goBlockAt(index, d.at)?.[0] === block[0];
-    if (same && (!found || d.at > found.at)) found = d;
+    if (!found || d.at > found.at) found = d;
   }
   return found;
+}
+
+/**
+ * `name`'s parameters and locals with their scopes, by the block that declares them (a
+ * parameter's is its function's body), each block's in the order {@link goScopesOf} lists them:
+ * a redeclaration is looked for among its own block's, not among every scope of the name.
+ */
+function goBlockScopes(index: GoScopeIndex, name: string): Map<number, Array<[number, number, GoDecl]>> {
+  const hit = index.blockScopes?.get(name);
+  if (hit) return hit;
+  const byBlock = new Map<number, Array<[number, number, GoDecl]>>();
+  for (const scope of goScopesOf(index, name)) {
+    const d = scope[2];
+    const block = d.kind === 'param' ? d.body : d.kind === 'local' ? goBlockAt(index, d.at)?.[0] : undefined;
+    if (block === undefined) continue;
+    const list = byBlock.get(block);
+    if (list) list.push(scope);
+    else byBlock.set(block, [scope]);
+  }
+  (index.blockScopes ??= new Map()).set(name, byBlock);
+  return byBlock;
 }
 
 /**
@@ -4413,18 +4505,41 @@ function goScopesOf(index: GoScopeIndex, name: string): Array<[number, number, G
     }
     const from = goStatementEnd(index.code, d.at);
     let to = block[1];
-    // A `case` clause's names, header or body, end at the next clause.
-    {
-      const clause = /\n[ \t]*(?:case\b|default[ \t]*:)/g;
-      clause.lastIndex = from;
-      for (let m = clause.exec(index.code); m && m.index < to; m = clause.exec(index.code)) {
-        if (goBlockAt(index, m.index + 1)?.[0] === block[0]) { to = m.index; break; }
+    // A `case` clause's names, header or body, end at the next clause of their block.
+    const lines = goClauseLines(index).get(block[0]);
+    if (lines) {
+      let k = 0;
+      for (let hi = lines.length; k < hi;) {
+        const mid = (k + hi) >> 1;
+        if (lines[mid]! < from) k = mid + 1;
+        else hi = mid;
       }
+      if (k < lines.length && lines[k]! < to) to = lines[k]!;
     }
     if (from < to) scopes.push([from, to, d]);
   }
   index.scopes.set(name, scopes);
   return scopes;
+}
+
+/**
+ * Each block's `case` / `default` clause lines, by the block's opening brace: the offset of the
+ * line feed before each, in order. Read once a file: a search from each declaration ran to the
+ * next clause line anywhere in the file, so a file with none was read once a declaration.
+ */
+function goClauseLines(index: GoScopeIndex): Map<number, number[]> {
+  if (index.clauses) return index.clauses;
+  const clauses = new Map<number, number[]>();
+  const clause = /\n[ \t]*(?:case\b|default[ \t]*:)/g;
+  for (let m = clause.exec(index.code); m; m = clause.exec(index.code)) {
+    const block = goBlockAt(index, m.index + 1)?.[0];
+    if (block === undefined) continue;
+    const list = clauses.get(block);
+    if (list) list.push(m.index);
+    else clauses.set(block, [m.index]);
+  }
+  index.clauses = clauses;
+  return clauses;
 }
 
 /**
@@ -17947,6 +18062,224 @@ function rangeWithin(inner: Node, outer: Node): boolean {
   return true;
 }
 
+/** Under this many nodes around a line, the object-literal lookups read them as they always did. */
+const FEW_AROUND = 64;
+
+/**
+ * A file's functions and methods by where they start, for asking which of them
+ * holds a range: on a line of thousands of nodes (a script minified to one
+ * line) every node of the file is "around" each candidate, and reading them
+ * all for each call through a holder is the square of the file.
+ *
+ * A place is (line, column) as one number, line * 2^23 + column, which orders
+ * as rangeWithin compares; `ends` is each callable's end (`endLine ??
+ * startLine`, `endColumn`). `tree` is a segment tree over the callables in
+ * start order: each of its nodes holds its callables' ends, sorted.
+ */
+interface CallableSpans {
+  nodes: Node[];
+  starts: number[];
+  ends: number[];
+  /** Each callable's index, by id. */
+  ids: Map<string, number>;
+  size: number;
+  tree: number[][];
+}
+
+/** By a file's nodes, as the context hands them out (dropped with them). */
+const CALLABLE_SPANS = new WeakMap<readonly Node[], CallableSpans | null>();
+
+const PLACE_LINE = 2 ** 23;
+/** A place as one number, or null for one that does not fit (not whole, negative, too large): the caller then reads the nodes. */
+function placeOf(line: number | null | undefined, column: number): number | null {
+  if (!Number.isInteger(line) || !Number.isInteger(column) || line! < 0 || column < 0 || column >= PLACE_LINE || line! >= 2 ** 29) return null;
+  return line! * PLACE_LINE + column;
+}
+
+/** CallableSpans of a file's nodes; null when an id is repeated or a callable's place does not fit (the caller then reads the nodes). */
+function callableSpansOf(nodes: readonly Node[]): CallableSpans | null {
+  let spans = CALLABLE_SPANS.get(nodes);
+  if (spans !== undefined) return spans;
+  spans = null;
+  const all = new Set<string>();
+  const callables: Array<{ node: Node; start: number; end: number }> = [];
+  let fits = true;
+  for (const n of nodes) {
+    if (all.has(n.id)) { fits = false; break; }
+    all.add(n.id);
+    if (n.kind !== 'function' && n.kind !== 'method') continue;
+    const start = placeOf(n.startLine, n.startColumn);
+    const end = placeOf(n.endLine ?? n.startLine, n.endColumn);
+    if (start === null || end === null) { fits = false; break; }
+    callables.push({ node: n, start, end });
+  }
+  if (fits) {
+    callables.sort((a, b) => a.start - b.start);
+    let size = 1;
+    while (size < callables.length) size *= 2;
+    const tree: number[][] = new Array(2 * size);
+    for (let i = 0; i < size; i++) tree[size + i] = i < callables.length ? [callables[i]!.end] : [];
+    for (let k = size - 1; k >= 1; k--) {
+      const a = tree[2 * k]!;
+      const b = tree[2 * k + 1]!;
+      const merged: number[] = new Array(a.length + b.length);
+      let i = 0, j = 0, o = 0;
+      while (i < a.length && j < b.length) merged[o++] = a[i]! <= b[j]! ? a[i++]! : b[j++]!;
+      while (i < a.length) merged[o++] = a[i++]!;
+      while (j < b.length) merged[o++] = b[j++]!;
+      tree[k] = merged;
+    }
+    spans = {
+      nodes: callables.map((c) => c.node),
+      starts: callables.map((c) => c.start),
+      ends: callables.map((c) => c.end),
+      ids: new Map(callables.map((c, i) => [c.node.id, i])),
+      size,
+      tree,
+    };
+  }
+  CALLABLE_SPANS.set(nodes, spans);
+  return spans;
+}
+
+/** The first index whose start is at least `place` (or past it, with `after`). */
+function startIndex(spans: CallableSpans, place: number, after = false): number {
+  let low = 0;
+  let high = spans.starts.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (after ? spans.starts[mid]! <= place : spans.starts[mid]! < place) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/** Whether a callable of index [from, to) ends within [low, high]. */
+function someEndBetween(spans: CallableSpans, from: number, to: number, low: number, high: number): boolean {
+  if (from >= to || low > high) return false;
+  const holds = (k: number): boolean => {
+    const ends = spans.tree[k]!;
+    let a = 0;
+    let b = ends.length;
+    while (a < b) {
+      const mid = (a + b) >> 1;
+      if (ends[mid]! < low) a = mid + 1;
+      else b = mid;
+    }
+    return a < ends.length && ends[a]! <= high;
+  };
+  for (let l = from + spans.size, r = to + spans.size; l < r; l >>= 1, r >>= 1) {
+    if (l & 1 && holds(l++)) return true;
+    if (r & 1 && holds(--r)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a callable inside `container` (and not it) holds `c` with another
+ * range than c's own: what `nodesAroundLine(…).some((b) => inside(b) &&
+ * callable(b) && b.id !== c.id && !sameRange(b, c) && rangeWithin(c, b))`
+ * answers, asked of the file's callables by range. Undefined when it can't be
+ * asked that way (see callableSpansOf; a place that does not fit; an id of the
+ * container's or of c's among the callables with another range): the caller
+ * reads the nodes.
+ */
+function callableHolds(nodes: readonly Node[], container: Node, c: Node): boolean | undefined {
+  const spans = callableSpansOf(nodes);
+  if (!spans || spans.ids.has(container.id)) return undefined;
+  const outerStart = placeOf(container.startLine, container.startColumn);
+  const outerEnd = placeOf(container.endLine ?? container.startLine, container.endColumn);
+  const start = placeOf(c.startLine, c.startColumn);
+  const end = placeOf(c.endLine ?? c.startLine, c.endColumn);
+  if (outerStart === null || outerEnd === null || start === null || end === null || start < outerStart) return undefined;
+  const own = spans.ids.get(c.id);
+  if (own !== undefined && (spans.starts[own] !== start || spans.ends[own] !== end)) return undefined;
+  // A holder starts at or after the container's start and at or before c's, and ends at or
+  // after c's end and at or before the container's. One with c's very range is no body: those
+  // start where c starts, so a holder starting there must end past c's end.
+  const first = startIndex(spans, outerStart);
+  const atStart = startIndex(spans, start);
+  const pastStart = startIndex(spans, start, true);
+  return someEndBetween(spans, first, atStart, end, outerEnd) || someEndBetween(spans, atStart, pastStart, end + 1, outerEnd);
+}
+
+/**
+ * The callables that may hold `container` (each starts at or before it and
+ * ends at or after it): a superset of those the caller's test keeps, which it
+ * applies to these as it did to the nodes around the container's line.
+ * Undefined when they can't be asked that way: the caller reads the nodes.
+ */
+function callablesHolding(nodes: readonly Node[], container: Node): Node[] | undefined {
+  const spans = callableSpansOf(nodes);
+  if (!spans) return undefined;
+  const start = placeOf(container.startLine, container.startColumn);
+  const end = placeOf(container.endLine ?? container.startLine, container.endColumn);
+  if (start === null || end === null) return undefined;
+  const found: Node[] = [];
+  const to = startIndex(spans, start, true);
+  const walk = (k: number, from: number, upTo: number): void => {
+    // Tree node k covers [from, upTo); its largest end is its last.
+    const ends = spans.tree[k]!;
+    if (from >= to || ends.length === 0 || ends[ends.length - 1]! < end) return;
+    if (k >= spans.size) { found.push(spans.nodes[k - spans.size]!); return; }
+    const mid = (from + upTo) >> 1;
+    walk(2 * k, from, mid);
+    walk(2 * k + 1, mid, upTo);
+  };
+  walk(1, 0, spans.size);
+  return found;
+}
+
+/** By a file's nodes, as the context hands them out: for a name held many times, its nodes' first places in order (see namesakesWithin). */
+const NAMESAKE_PLACES = new WeakMap<readonly Node[], Map<string, { places: number[]; order: number[] } | null>>();
+
+/**
+ * The nodes of `container`'s file named `member` that start within its range,
+ * in the order nodesNamed gives them: every one of them that can lie inside
+ * it (each starts no later than it ends), for a caller that filters them as it
+ * filtered all the nodes of the name. Undefined for a name held a few dozen
+ * times or fewer, or when a place does not fit or a node ends before it
+ * starts: the caller then reads them all, as before.
+ */
+function namesakesWithin(context: ResolutionContext, container: Node, member: string): readonly Node[] | undefined {
+  const nodes = context.getNodesInFile(container.filePath);
+  const named = nodesNamedIn(nodes, member);
+  if (named.length <= FEW_AROUND || named === nodes) return undefined;
+  let byName = NAMESAKE_PLACES.get(nodes);
+  if (!byName) NAMESAKE_PLACES.set(nodes, (byName = new Map()));
+  let entry = byName.get(member);
+  if (entry === undefined) {
+    entry = null;
+    const starts: number[] = [];
+    let fits = true;
+    for (const n of named) {
+      const start = placeOf(n.startLine, n.startColumn);
+      const end = placeOf(n.endLine ?? n.startLine, n.endColumn);
+      if (start === null || end === null || end < start) { fits = false; break; }
+      starts.push(start);
+    }
+    if (fits) {
+      const order = starts.map((_, i) => i).sort((a, b) => starts[a]! - starts[b]! || a - b);
+      entry = { places: order.map((i) => starts[i]!), order };
+    }
+    byName.set(member, entry);
+  }
+  if (!entry) return undefined;
+  const low = placeOf(container.startLine, container.startColumn);
+  const high = placeOf(container.endLine ?? container.startLine, container.endColumn);
+  if (low === null || high === null) return undefined;
+  let from = 0;
+  let to = entry.places.length;
+  while (from < to) {
+    const mid = (from + to) >> 1;
+    if (entry.places[mid]! < low) from = mid + 1;
+    else to = mid;
+  }
+  const picked: number[] = [];
+  for (let i = from; i < entry.places.length && entry.places[i]! <= high; i++) picked.push(entry.order[i]!);
+  return picked.sort((a, b) => a - b).map((i) => named[i]!);
+}
+
 function sameRange(a: Node, b: Node): boolean {
   return (
     a.startLine === b.startLine &&
@@ -17993,7 +18326,9 @@ export function resolveObjectLiteralMember(
   const inside = (n: Node): boolean => n.id !== container.id && rangeWithin(n, container);
   const property = objectLiteralProperty(container, member, context);
   if (property === null || property?.binding) return null;
-  let candidates = nodesNamed(context, container.filePath, member)
+  // A name a file holds thousands of times (`a` in each of thousands of small holders) is
+  // asked by range: only those starting within the holder can be inside it.
+  let candidates = (namesakesWithin(context, container, member) ?? nodesNamed(context, container.filePath, member))
     .filter((n) => inside(n) && n.name === member && accepts(n) && (!property || property.contains(n)));
   if (candidates.length === 0) return null;
 
@@ -18002,10 +18337,14 @@ export function resolveObjectLiteralMember(
   // member). Strict containment: an identically-ranged sibling node for the
   // same member (a property node over an arrow function) is not a body.
   // A body a candidate is nested in holds the candidate's first line.
-  candidates = candidates.filter(
-    (c) => !nodesAroundLine(context, container.filePath, c.startLine)
-      .some((b) => inside(b) && callable(b) && b.id !== c.id && !sameRange(b, c) && rangeWithin(c, b))
-  );
+  // On a line of many nodes (a holder minified to one line) every node of the
+  // file is around every candidate: the file's callables are asked by range.
+  candidates = candidates.filter((c) => {
+    const around = nodesAroundLine(context, container.filePath, c.startLine);
+    const held = around.length > FEW_AROUND ? callableHolds(context.getNodesInFile(container.filePath), container, c) : undefined;
+    if (held !== undefined) return !held;
+    return !around.some((b) => inside(b) && callable(b) && b.id !== c.id && !sameRange(b, c) && rangeWithin(c, b));
+  });
   if (candidates.length === 0) return null;
 
   // Several survivors (a property AND a function for one arrow member, say):
@@ -18124,34 +18463,158 @@ export function objectLiteralMembers(holder: Node, lines: string[]): Map<string,
   return members;
 }
 
+/**
+ * A holder's text as the object-literal lookups read it (holderExtentOf),
+ * read once for all the references through it. A bundle's holder is an
+ * object of megabytes with tens of thousands of calls through it, and its
+ * text was sliced, joined and stripped again for each of them: a compiled
+ * Flutter web build of 2.7 MB took a minute and a half.
+ */
+interface HolderRead {
+  /** The file's lines the extent was cut from: the array getFileLines handed out, or readFile's text split. */
+  lines: string[];
+  /** readFile's text, when the lines are its split (a context with no getFileLines); else null. */
+  source: string | null;
+  extent: string;
+  code: string;
+  /** The literal's own members (objectLiteralMemberSpans), undefined when the holder is no `name = { … }`. */
+  spans: Array<{ start: number; end: number }> | undefined;
+  /** Built on first use: for each key, the member a lookup of it selects (see holderMembers). */
+  members?: Map<string, { start: number; end: number; binding: string | null }>;
+  /** Built as far as asked: where each of the holder's lines starts in the extent, from its first. */
+  lineStarts?: number[];
+}
+
+/** Per context: the holders read, most recent last, by file and extent (holderReadKey), and the length of the text they hold together. */
+const HOLDER_READS = new WeakMap<ResolutionContext, { reads: Map<string, HolderRead>; chars: number }>();
+
+/**
+ * How much is kept. A file's references arrive together, and a bundle calls
+ * through its holders in any order (`A.f()`, then `K.g()`, then `C.h()`), so
+ * every holder of the file being resolved must stay, however many it has:
+ * a count of holders is the wrong bound (with eight kept, sixteen holders
+ * called in turn were each read again for nearly every call). The bound is
+ * the text held: the holders of one file are no longer together than the
+ * file, and twice the largest file the engine indexes leaves room for a
+ * holder written inside another. A file of thousands of small holders is
+ * bounded by their count. The holder just read always stays.
+ */
+const HOLDER_READS_KEEP_CHARS = 2 * MAX_SOURCE_FILE_SIZE_BYTES;
+const HOLDER_READS_KEEP_COUNT = 4096;
+
+/** What holderExtentOf reads of a holder: its file, and the four ends of its range, each as it is (undefined included). */
+function holderReadKey(container: Node): string {
+  return `${container.filePath}\u0000${container.startLine}:${container.startColumn}:${container.endLine}:${container.endColumn}`;
+}
+
+/**
+ * holderExtent of `container`, with its members' spans, read once while its
+ * file's text stays the text it was read from: a kept read is used only when
+ * the context hands out the very lines array it was cut from (getFileLines),
+ * or, with no getFileLines, the same text (readFile). Anything else reads it
+ * again, as every reference did before, so an answer is what reading it again
+ * would give. A holder that can't be read (no text, no extent) is not kept.
+ */
+function holderRead(container: Node, context: ResolutionContext): HolderRead | null {
+  // What holderExtent reads: the lines getFileLines hands out, else readFile's text split.
+  const given = context.getFileLines?.(container.filePath);
+  const handed = given !== null && given !== undefined;
+  const text = handed ? null : context.readFile(container.filePath);
+  let held = HOLDER_READS.get(context);
+  if (!held) HOLDER_READS.set(context, (held = { reads: new Map(), chars: 0 }));
+  const { reads } = held;
+  const key = holderReadKey(container);
+  const kept = reads.get(key);
+  if (kept && (handed ? kept.lines === given : typeof text === 'string' && kept.source === text)) {
+    reads.delete(key);
+    reads.set(key, kept);
+    return kept;
+  }
+  const lines = given ?? text?.split('\n');
+  if (!lines) return null;
+  const extent = holderExtentOf(container, lines);
+  if (!extent) return null;
+  const read: HolderRead = {
+    lines,
+    source: handed ? null : text!,
+    extent: extent.extent,
+    code: extent.code,
+    spans: objectLiteralMemberSpans(extent.code),
+  };
+  if (kept) {
+    reads.delete(key);
+    held.chars -= kept.extent.length;
+  }
+  reads.set(key, read);
+  held.chars += read.extent.length;
+  // The oldest go while too much is held; the one just read stays.
+  while (reads.size > 1 && (held.chars > HOLDER_READS_KEEP_CHARS || reads.size > HOLDER_READS_KEEP_COUNT)) {
+    const oldest = reads.keys().next().value!;
+    held.chars -= reads.get(oldest)!.extent.length;
+    reads.delete(oldest);
+  }
+  return read;
+}
+
+/**
+ * For each key of a holder's literal, the member a lookup of it selects:
+ * the last own member of that key, unless a spread or a computed key comes
+ * after it, which throws away what came before (its members are unknowable).
+ */
+function holderMembers(read: HolderRead): Map<string, { start: number; end: number; binding: string | null }> {
+  if (read.members) return read.members;
+  const members = new Map<string, { start: number; end: number; binding: string | null }>();
+  for (const part of read.spans ?? []) {
+    const text = read.extent.slice(part.start, part.end).trim();
+    if (/^(?:\.\.\.|\[)/.test(text)) { members.clear(); continue; }
+    const found = objectLiteralMemberOf(text);
+    if (found) members.set(found.key, { start: part.start, end: part.end, binding: found.binding });
+  }
+  return (read.members = members);
+}
+
+/**
+ * Where `node` starts in a holder's extent: its column less the holder's,
+ * plus the length of each of the holder's lines before the node's, each with
+ * its line break. The sums are kept per line of the holder, built as far as
+ * asked. A range that is no whole line of the lines read (a line before the
+ * first, past the last, a fraction) is added up line by line as it always
+ * was, and fails as it always did.
+ */
+function holderOffset(read: HolderRead, container: Node, node: Node): number {
+  const result = node.startColumn - container.startColumn;
+  const first = container.startLine;
+  const before = node.startLine - first;
+  if (!(before > 0)) return result;
+  const { lines } = read;
+  if (!Number.isInteger(first) || !Number.isInteger(node.startLine) || first < 1 || node.startLine - 1 > lines.length ||
+      !Number.isInteger(node.startColumn) || !Number.isInteger(container.startColumn)) {
+    let sum = result;
+    for (let line = first; line < node.startLine; line++) sum += lines[line - 1]!.length + 1;
+    return sum;
+  }
+  const starts = (read.lineStarts ??= [0]);
+  for (let i = starts.length - 1; i < before; i++) starts.push(starts[i]! + lines[first - 1 + i]!.length + 1);
+  return result + starts[before]!;
+}
+
 /** The last own property wins; an unknown spread/computed key invalidates earlier evidence. */
 function objectLiteralProperty(
   container: Node,
   member: string,
   context: ResolutionContext,
 ): { binding: string | null; contains: (node: Node) => boolean } | null | undefined {
-  const read = holderExtent(container, context);
-  if (!read) return undefined;
-  const { lines, extent, code } = read;
-  const members = objectLiteralMemberSpans(code);
-  if (!members) return undefined;
-
-  let selected: { start: number; end: number; binding: string | null } | null = null;
-  for (const part of members) {
-    const text = extent.slice(part.start, part.end).trim();
-    if (/^(?:\.\.\.|\[)/.test(text)) { selected = null; continue; }
-    const found = objectLiteralMemberOf(text);
-    if (found?.key !== member) continue;
-    selected = { ...part, binding: found.binding };
-  }
-  if (!selected) return null;
-  const offset = (node: Node): number => {
-    let result = node.startColumn - container.startColumn;
-    for (let line = container.startLine; line < node.startLine; line++) result += lines[line - 1]!.length + 1;
-    return result;
+  const read = holderRead(container, context);
+  if (!read?.spans) return undefined;
+  const property = holderMembers(read).get(member);
+  if (!property) return null;
+  return {
+    binding: property.binding,
+    contains: (node) => {
+      const at = holderOffset(read, container, node);
+      return at >= property.start && at < property.end;
+    },
   };
-  const property = selected;
-  return { binding: property.binding, contains: (node) => offset(node) >= property.start && offset(node) < property.end };
 }
 
 /**
@@ -18259,8 +18722,11 @@ export function resolveObjectLiteralBinding(
   if (!binding) return null;
   const at: UnresolvedRef = { ...ref, filePath: container.filePath, language: container.language,
     fromNodeId: container.id, line: container.startLine, column: container.startColumn };
-  // A function around the literal holds its first line.
-  if (nodesAroundLine(context, container.filePath, container.startLine).some((n) => (n.kind === 'function' || n.kind === 'method') &&
+  // A function around the literal holds its first line. On a line of many
+  // nodes (a script minified to one line) the file's callables are asked by range.
+  const around = nodesAroundLine(context, container.filePath, container.startLine);
+  const holding = around.length > FEW_AROUND ? callablesHolding(context.getNodesInFile(container.filePath), container) : undefined;
+  if ((holding ?? around).some((n) => (n.kind === 'function' || n.kind === 'method') &&
       rangeWithin(container, n) && n.signature &&
       hasParameterBinding(`${n.signature} {`, binding.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))) return null;
 
@@ -25405,6 +25871,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   JAVA_FILE_ANCESTORS.delete(context);
   INHERITED_METHODS.delete(context);
   FILE_METHODS.delete(context);
+  SUPERTYPE_WALKS.delete(context);
   MEMBER_SHADOWS.delete(context);
   MEMBER_WALKS.delete(context);
   MEMBER_LINES.delete(context);
@@ -25497,6 +25964,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   JS_FN_LOCAL_MEMO.delete(context);
   JS_CODE_BINDS.delete(context);
   JS_FILE_BRACES.delete(context);
+  HOLDER_READS.delete(context);
   SCALA_SCOPE_CODE.delete(context);
   JS_NAME_TO_PROPERTY.delete(context);
   JS_FN_CODE.delete(context);
@@ -25867,12 +26335,24 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
   const key = `${cls.id}|${name}`;
   if (memo.has(key)) return memo.get(key)!;
   let result: string | null = null;
+  // At most eight classes are visited, each the first time it is reached.
+  // So a class already queued or visited is not queued again (its first
+  // entry is the one visited), nothing is queued once the classes waiting
+  // are enough to reach eight (none queued after them is ever visited), and
+  // what a class's type parameters stand for is read when it is visited: a
+  // supertype name that every file of a project declares queued them all,
+  // reading the head of each.
   const seen = new Set<string>();
-  const queue: Array<{ type: Node; args: Map<string, string> }> = [{ type: cls, args: new Map() }];
+  const queued = new Set<string>([cls.id]);
+  const queue: Array<{ type: Node; given: string[] | null }> = [{ type: cls, given: null }];
   while (queue.length > 0 && seen.size < 8) {
-    const { type, args } = queue.shift()!;
+    const { type, given: passed } = queue.shift()!;
     if (seen.has(type.id)) continue;
     seen.add(type.id);
+    queued.delete(type.id);
+    const args = new Map<string, string>(passed
+      ? declaredTypeParameters(type, context).map((p, i) => [p, passed[i] ?? ''] as [string, string]).filter(([, a]) => a !== '')
+      : []);
     const found = classMemberType(type, name, context);
     if (found) {
       if (type === cls) {
@@ -25892,11 +26372,14 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
       break;
     }
     for (const sup of classHeadSupertypes(type, context)) {
+      if (seen.size + queued.size >= 8) break;
       const given = headTypeArguments(type, sup, context).map((a) => args.get(a) ?? a);
       for (const decl of context.getNodesByName(sup)) {
+        if (seen.size + queued.size >= 8) break;
         if (decl.language !== type.language || !MEMBER_CLASS_KINDS.has(decl.kind)) continue;
-        const params = declaredTypeParameters(decl, context);
-        queue.push({ type: decl, args: new Map(params.map((p, i) => [p, given[i] ?? ''] as [string, string]).filter(([, a]) => a !== '')) });
+        if (seen.has(decl.id) || queued.has(decl.id)) continue;
+        queued.add(decl.id);
+        queue.push({ type: decl, given });
       }
     }
   }
@@ -26018,16 +26501,10 @@ function tsClassHead(lines: readonly string[], cls: Node): string {
   return head;
 }
 
-/** A method named `name` on a supertype of the given classes, nearest first. */
+/** A method named `name` on a supertype of the given classes, nearest first (findInheritedClassMethod). */
 function inheritedClassMethod(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null {
   if (classes.length === 0) return null;
-  let memo = INHERITED_METHODS.get(context);
-  if (!memo) INHERITED_METHODS.set(context, (memo = new Map()));
-  const key = `${classes.map((c) => c.id).join(',')}|${name}|${kind ?? ''}`;
-  if (memo.has(key)) return memo.get(key)!;
-  const found = findInheritedClassMethod(classes, name, context, kind);
-  memo.set(key, found);
-  return found;
+  return findInheritedClassMethod(classes, name, context, kind);
 }
 
 const FILE_METHODS = new WeakMap<ResolutionContext, Map<string, Map<string, Node[]>>>();
@@ -26039,6 +26516,12 @@ const FILE_METHODS = new WeakMap<ResolutionContext, Map<string, Map<string, Node
  * exact one).
  */
 function fileMethodsNamed(file: string, name: string, context: ResolutionContext): Node[] {
+  const methods = fileMethodMap(file, context);
+  return methods.get(`\0${name.toLowerCase()}`) ?? methods.get(name) ?? [];
+}
+
+/** A file's methods by name, and a PHP one's also by `\0` and its name in lower case. */
+function fileMethodMap(file: string, context: ResolutionContext): Map<string, Node[]> {
   let files = FILE_METHODS.get(context);
   if (!files) FILE_METHODS.set(context, (files = new Map()));
   let methods = files.get(file);
@@ -26056,22 +26539,451 @@ function fileMethodsNamed(file: string, name: string, context: ResolutionContext
       if (n.language === 'php') add(`\0${n.name.toLowerCase()}`, n);
     }
   }
-  return methods.get(`\0${name.toLowerCase()}`) ?? methods.get(name) ?? [];
+  return methods;
 }
 
+/** The name of the type a method's qualified name puts it in: `Base` for `Base::run` and `a.Base::run`. */
+function methodOwnerName(method: Node): string | undefined {
+  return method.qualifiedName.slice(0, Math.max(0, method.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop();
+}
+
+/** The method `name` a supertype declaration has in its own file, of the Ruby kind first. */
+function ownMethodOfSupertype(decl: Node, name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | undefined {
+  return rubyMethodsOfKindFirst(fileMethodsNamed(decl.filePath, name, context).filter((n) => methodOwnerName(n) === decl.name), kind)[0];
+}
+
+/**
+ * The walk for an inherited method, by supertype name (findInheritedClassMethod).
+ * Everything here is read from the nodes and the files, and dropped with the
+ * other memos (clearNameMatcherMemos).
+ */
+interface SupertypeName {
+  /** The declarations of the name the walk takes, in the order getNodesByName gives them. */
+  decls: Node[];
+  /** The supertype names those declarations name, in their order, each once. */
+  supers: string[];
+  /** The ids of `decls`. */
+  ids: Set<string>;
+  /** By file, the places in `decls` of its declarations of the name, in order. */
+  files: Map<string, number[]>;
+  /**
+   * By key of fileMethodMap, the files that hold a method of this name's under
+   * it, in the order of their first declaration of the name: only those can
+   * answer. A file's answer is the same for each of its declarations
+   * (ownMethodOfSupertype reads the file and the name), so it is kept per file.
+   */
+  keys: Map<string, string[]>;
+  /** Whether every declaration getNodesByName gave carries the name: the walk by name assumes it. */
+  regular: boolean;
+  /** By method name and Ruby kind: the files that may have it, in order, and each one's answer once read. */
+  methods: Map<string, { files: string[]; found: Map<string, Node | null> }>;
+}
+/**
+ * A walk, read a level at a time as far as a question needs (growWalk): a
+ * method found one level up needs no more.
+ */
+interface SupertypeWalk {
+  language: string;
+  /** The supertype names in the order the walk reaches them, as far as read: nearest first. */
+  names: string[];
+  /** Each name's entry, in the same order. */
+  entries: SupertypeName[];
+  /** Each name's place in `names`. */
+  at: Map<string, number>;
+  /** Where each level read ends in `names`. */
+  levelEnds: number[];
+  /** The names of the next level, not read yet; null once the walk is read whole. */
+  next: string[] | null;
+  /** The first level read with an entry that is not regular (SupertypeName.regular), if any. */
+  irregularFrom: number;
+  /** By method name and Ruby kind: the method found when no receiver is passed over, and the place of its name (the walk's length for none). */
+  found: Map<string, { method: Node | null; at: number }>;
+}
+interface SupertypeWalks {
+  /** By language, then name. */
+  names: Map<string, Map<string, SupertypeName>>;
+  /** By language and the supertype names the receivers name. */
+  walks: Map<string, SupertypeWalk>;
+  /** What `walks` holds: their names, places tried and answers (see SUPERTYPE_WALKS_KEPT). */
+  kept: number;
+  /** By language and a key of fileMethodMap: the supertype names that have a method under it. */
+  owners: Map<string, string[]>;
+  /** By file: the owner names of its methods, each with the keys of fileMethodMap it has methods under. */
+  fileOwners: Map<string, Map<string, Set<string>>>;
+  /** By method name: whether any file can hold a method under a key fileMethodsNamed reads for it (methodMayExist). */
+  mayExist: Map<string, boolean>;
+  /** The names of the project's PHP methods, in lower case; null when the context cannot list them. */
+  phpMethods?: Set<string> | null;
+}
+const SUPERTYPE_WALKS = new WeakMap<ResolutionContext, SupertypeWalks>();
+/** How many supertypes up the walk looks. */
+const INHERITED_METHOD_DEPTH = 5;
+/**
+ * How much the kept walks may hold, counted in names, places tried and
+ * answers: a million is some 60 MB. Past it they are all dropped and made
+ * again when asked for. A walk is a function of the nodes alone, so that
+ * costs only time, and one a caller holds stays right for that call. A
+ * project with a few thousand classes of one name, each naming a supertype
+ * of its own (protobuf's generated `Builder`s), has as many walks as classes,
+ * each about as long.
+ */
+const SUPERTYPE_WALKS_KEPT = 1000000;
+
+function supertypeWalks(context: ResolutionContext): SupertypeWalks {
+  let walks = SUPERTYPE_WALKS.get(context);
+  if (!walks) SUPERTYPE_WALKS.set(context, (walks = { names: new Map(), walks: new Map(), kept: 0, owners: new Map(), fileOwners: new Map(), mayExist: new Map() }));
+  return walks;
+}
+
+/**
+ * Whether any file can answer fileMethodsNamed(file, name) with a method: it
+ * holds one of that name (getNodesByName gives it, by the same filters as
+ * getNodesInFile, from which fileMethodMap reads), or a PHP one whose name in
+ * lower case is name's (fileMethodMap's other key). The name is asked first;
+ * the PHP methods only when it has none, and read once, through the language
+ * index, all of them (the same rows as getNodeNamesOfKinds, so none is
+ * missed): a project with no PHP pays nothing that grows with its size. When
+ * no file can, no supertype has the method, wherever the walk goes. True when
+ * the context cannot say.
+ */
+function methodMayExist(state: SupertypeWalks, name: string, context: ResolutionContext): boolean {
+  const known = state.mayExist.get(name);
+  if (known !== undefined) return known;
+  let may = context.getNodesByName(name).some((n) => n.kind === 'method');
+  if (!may) {
+    if (state.phpMethods === undefined) {
+      const php = context.getNodeNamesOfLanguageKinds?.('php', ['method']);
+      state.phpMethods = php ? new Set(php.map((n) => n.toLowerCase())) : null;
+    }
+    may = state.phpMethods === null || state.phpMethods.has(name.toLowerCase());
+  }
+  state.mayExist.set(name, may);
+  return may;
+}
+
+/** Count `size` more held by the kept walks; past the bound, drop them (SUPERTYPE_WALKS_KEPT). */
+function keepInWalks(state: SupertypeWalks, size: number): void {
+  state.kept += size;
+  if (state.kept <= SUPERTYPE_WALKS_KEPT) return;
+  state.walks.clear();
+  state.kept = 0;
+}
+
+function supertypeName(language: string, name: string, context: ResolutionContext): SupertypeName {
+  const state = supertypeWalks(context);
+  let ofLanguage = state.names.get(language);
+  if (!ofLanguage) state.names.set(language, (ofLanguage = new Map()));
+  const known = ofLanguage.get(name);
+  if (known) return known;
+  const decls: Node[] = [];
+  const files = new Map<string, number[]>();
+  const keys = new Map<string, string[]>();
+  let regular = true;
+  for (const decl of context.getNodesByName(name)) {
+    if (decl.name !== name) regular = false;
+    if (decl.language !== language || !isMethodOwnerKind(decl)) continue;
+    decls.push(decl);
+    const places = files.get(decl.filePath);
+    if (places) {
+      places.push(decls.length - 1);
+      continue;
+    }
+    files.set(decl.filePath, [decls.length - 1]);
+    let owners = state.fileOwners.get(decl.filePath);
+    if (!owners) {
+      state.fileOwners.set(decl.filePath, (owners = new Map()));
+      for (const [key, methods] of fileMethodMap(decl.filePath, context)) {
+        for (const method of methods) {
+          const owner = methodOwnerName(method);
+          if (owner === undefined) continue;
+          let ownerKeys = owners.get(owner);
+          if (!ownerKeys) owners.set(owner, (ownerKeys = new Set()));
+          ownerKeys.add(key);
+        }
+      }
+    }
+    for (const key of owners.get(name) ?? []) {
+      const holders = keys.get(key);
+      if (holders) holders.push(decl.filePath);
+      else keys.set(key, [decl.filePath]);
+    }
+  }
+  const supers: string[] = [];
+  const given = new Set<string>();
+  for (const decl of decls) {
+    for (const sup of declaredSupertypes(decl, context)) {
+      if (given.has(sup)) continue;
+      given.add(sup);
+      supers.push(sup);
+    }
+  }
+  const entry: SupertypeName = { decls, supers, ids: new Set(decls.map((d) => d.id)), files, keys, regular, methods: new Map() };
+  for (const key of keys.keys()) {
+    const ownerId = `${language}\0${key}`;
+    const list = state.owners.get(ownerId);
+    if (list) list.push(name);
+    else state.owners.set(ownerId, [name]);
+  }
+  ofLanguage.set(name, entry);
+  return entry;
+}
+
+/**
+ * The method `name` of the first of a supertype name's declarations, in the
+ * order of `decls`, that has one of its own (ownMethodOfSupertype), passing
+ * over those in `drop`. A declaration's answer is its file's, so the files
+ * that may have one are read, in the order of their first declaration, each
+ * once: the first declaration of a file with the method that is not passed
+ * over is a candidate, the earliest one wins, and the reading stops at a file
+ * whose first declaration comes after the best candidate.
+ */
+function supertypeNameMethod(entry: SupertypeName, name: string, context: ResolutionContext, kind?: RubyMethodKind, drop?: ReadonlySet<string>): Node | null {
+  const id = `${name}\0${kind ?? ''}`;
+  let read = entry.methods.get(id);
+  if (!read) {
+    const holders = new Set([...(entry.keys.get(name) ?? []), ...(entry.keys.get(`\0${name.toLowerCase()}`) ?? [])]);
+    const files = [...holders].sort((a, b) => entry.files.get(a)![0]! - entry.files.get(b)![0]!);
+    entry.methods.set(id, (read = { files, found: new Map() }));
+  }
+  let best: { at: number; method: Node } | null = null;
+  for (const file of read.files) {
+    const places = entry.files.get(file)!;
+    if (best && places[0]! > best.at) break;
+    let method = read.found.get(file);
+    if (method === undefined) {
+      method = ownMethodOfSupertype(entry.decls[places[0]!]!, name, context, kind) ?? null;
+      read.found.set(file, method);
+    }
+    if (!method) continue;
+    const at = drop ? places.find((p) => !drop.has(entry.decls[p]!.id)) : places[0];
+    if (at !== undefined && (!best || at < best.at)) best = { at, method };
+  }
+  return best?.method ?? null;
+}
+
+/** The walk from `start` (the receivers' supertype names, in order), kept per language and starting list; read lazily. */
+function supertypeWalk(language: string, start: string[], context: ResolutionContext): SupertypeWalk {
+  const state = supertypeWalks(context);
+  const id = `${language}\0${start.join('\0')}`;
+  const known = state.walks.get(id);
+  if (known) return known;
+  const walk: SupertypeWalk = { language, names: [], entries: [], at: new Map(), levelEnds: [], next: start, irregularFrom: Infinity, found: new Map() };
+  keepInWalks(state, 1);
+  state.walks.set(id, walk);
+  return walk;
+}
+
+/**
+ * Read the next level of a walk: its names, then the names of the level after
+ * it, which are the supertype names its names' declarations give, in order,
+ * first given first, less those already on the walk. Five levels at most.
+ * False when the walk is read whole.
+ */
+function growWalk(walk: SupertypeWalk, context: ResolutionContext): boolean {
+  const level = walk.next;
+  if (!level || level.length === 0) {
+    walk.next = null;
+    return false;
+  }
+  const state = supertypeWalks(context);
+  // A walk is made for each starting list, so a name already read is found without a call.
+  const ofLanguage = state.names.get(walk.language);
+  const entries = level.map((name) => ofLanguage?.get(name) ?? supertypeName(walk.language, name, context));
+  level.forEach((name, i) => {
+    walk.at.set(name, walk.names.length);
+    walk.names.push(name);
+    walk.entries.push(entries[i]!);
+  });
+  walk.levelEnds.push(walk.names.length);
+  const next: string[] = [];
+  if (walk.levelEnds.length < INHERITED_METHOD_DEPTH) {
+    const queued = new Set<string>();
+    for (const entry of entries) {
+      for (const sup of entry.supers) {
+        if (walk.at.has(sup) || queued.has(sup)) continue;
+        queued.add(sup);
+        next.push(sup);
+      }
+    }
+  }
+  if (walk.irregularFrom === Infinity && entries.some((entry) => !entry.regular)) walk.irregularFrom = walk.levelEnds.length - 1;
+  walk.next = next;
+  keepInWalks(state, level.length);
+  return true;
+}
+
+/**
+ * A method `name` on a supertype of `classes`, nearest first: up to five
+ * levels up, a supertype being every declaration of a name a class's head
+ * gives it (declaredSupertypes), of the class's language.
+ *
+ * A project that reuses a few names across thousands of files (a compiler's
+ * test suite: hundreds of protocols named `P`) makes that a walk over a large
+ * share of its classes, and the walk is asked for every reference. So it is
+ * made by NAME, and what it can share, it does:
+ *
+ * - A name's declarations are all taken together, the first time any class
+ *   names it, in the order getNodesByName gives them, and are then in `seen`:
+ *   a later class naming it adds nothing. So the walk is a walk over names,
+ *   level by level, each name once, and what a level adds is the supertype
+ *   names its names' declarations give, in order, first given first. None of
+ *   that depends on who asks or which method is sought: it is kept per name
+ *   (supertypeName) and per starting list of names (supertypeWalk, within a
+ *   bound: SUPERTYPE_WALKS_KEPT), and read a level at a time, as far as a
+ *   question needs (growWalk).
+ * - The method found is the first one on that walk: the first name, in the
+ *   walk's order, whose first declaration having it has it (ownMethodOfSupertype,
+ *   the same test as before: the Ruby kind first, PHP's case, the owner by
+ *   qualified name). A name is only tried when one of its declarations' files
+ *   has a method of its own under the key fileMethodMap would read
+ *   (`owners`): the others cannot have it. When no file of the project can
+ *   hold the method at all (methodMayExist), no walk is read.
+ * - The receivers are seen from the start, so a receiver that is a
+ *   declaration of a name the walk reaches is passed over there: its own
+ *   methods are no candidates, and its supertypes are not added. The second
+ *   changes nothing: every supertype name of every receiver is in `start`,
+ *   on the walk before any level is read, so it is passed over when a later
+ *   level is made whether a receiver gives it or not, and the names the other
+ *   declarations give first keep their order. So the walk is the same, and
+ *   the receivers are only passed over when the method is looked up, which
+ *   matters only when one of their names comes no later than the answer.
+ * - A level with an entry that is not regular (below) is where reading by
+ *   name stops being the old walk; an answer found on an earlier level is
+ *   the old one, since nothing after it decides it.
+ *
+ * Where reading by name would not give the old result, the walk class by
+ * class runs (inheritedMethodByClass), with its answer kept per list of
+ * receivers: receivers of several languages, and a context whose
+ * getNodesByName gives a node of another name. Python always takes it: it
+ * skips a declaration when the base is imported from outside the project,
+ * which depends on the class naming it.
+ */
 function findInheritedClassMethod(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null {
+  if (!methodMayExist(supertypeWalks(context), name, context)) return null;
+  const byName = inheritedMethodByName(classes, name, context, kind);
+  if (byName !== undefined) return byName;
+  let memo = INHERITED_METHODS.get(context);
+  if (!memo) INHERITED_METHODS.set(context, (memo = new Map()));
+  const key = `${classes.map((c) => c.id).join(',')}|${name}|${kind ?? ''}`;
+  if (memo.has(key)) return memo.get(key)!;
+  const found = inheritedMethodByClass(classes, name, context, kind);
+  memo.set(key, found);
+  return found;
+}
+
+/** findInheritedClassMethod's answer from the walk by name, or undefined where that walk cannot give it. */
+function inheritedMethodByName(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null | undefined {
+  const language = classes[0]!.language;
+  if (language === 'python') return undefined;
+  const start: string[] = [];
+  const started = new Set<string>();
+  let previous: string[] | undefined;
+  for (const cls of classes) {
+    if (cls.language !== language) return undefined;
+    const supers = declaredSupertypes(cls, context);
+    // Same-named classes of a language that reads supertypes by name share one list.
+    if (supers === previous) continue;
+    previous = supers;
+    for (const sup of supers) {
+      if (started.has(sup)) continue;
+      started.add(sup);
+      start.push(sup);
+    }
+  }
+  const walk = supertypeWalk(language, start, context);
+  const id = `${name}\0${kind ?? ''}`;
+  let found = walk.found.get(id);
+  if (!found) {
+    const first = firstOnWalk(walk, name, context, kind);
+    if (!first) return undefined;
+    keepInWalks(supertypeWalks(context), 1);
+    walk.found.set(id, (found = first));
+  }
+  // A receiver that is a declaration of a name the walk reaches is passed
+  // over there. That only matters when the name comes no later than the
+  // answer found without the receivers.
+  let drop: Map<string, Set<string>> | undefined;
+  for (const cls of classes) {
+    if (!isMethodOwnerKind(cls)) continue;
+    const at = walk.at.get(cls.name);
+    if (at === undefined || at > found.at) continue;
+    drop ??= new Map();
+    let ids = drop.get(cls.name);
+    if (!ids) drop.set(cls.name, (ids = new Set()));
+    ids.add(cls.id);
+  }
+  return drop ? firstOnWalk(walk, name, context, kind, drop)?.method : found.method;
+}
+
+/**
+ * The first method `name` on a walk, passing over the declarations `drop`
+ * names (by name), and the place of the name it is found at (the walk's
+ * length when none is). The walk is read a level at a time, as far as the
+ * answer needs. Undefined when a level read has an entry that is not regular.
+ */
+function firstOnWalk(walk: SupertypeWalk, name: string, context: ResolutionContext, kind?: RubyMethodKind, drop?: ReadonlyMap<string, ReadonlySet<string>>): { method: Node | null; at: number } | undefined {
+  const state = supertypeWalks(context);
+  const exact = name;
+  const folded = `\0${name.toLowerCase()}`;
+  for (let level = 0, from = 0; ; level++) {
+    if (level >= walk.levelEnds.length && !growWalk(walk, context)) return { method: null, at: walk.names.length };
+    if (level >= walk.irregularFrom) return undefined;
+    const end = walk.levelEnds[level]!;
+    // The places on this level of the names that may have it: from the
+    // owners when they are fewer, else from the level. Every name read has
+    // its entry, so the owners hold every one of them that may have it.
+    let tried: number[] = [];
+    const byExact = state.owners.get(`${walk.language}\0${exact}`) ?? [];
+    const byFolded = state.owners.get(`${walk.language}\0${folded}`) ?? [];
+    if (byExact.length + byFolded.length < end - from) {
+      for (const owner of byExact) {
+        const at = walk.at.get(owner);
+        if (at !== undefined && at >= from && at < end) tried.push(at);
+      }
+      for (const owner of byFolded) {
+        const at = walk.at.get(owner);
+        if (at !== undefined && at >= from && at < end) tried.push(at);
+      }
+      tried = [...new Set(tried)].sort((a, b) => a - b);
+    } else {
+      for (let at = from; at < end; at++) {
+        const keys = walk.entries[at]!.keys;
+        if (keys.has(exact) || keys.has(folded)) tried.push(at);
+      }
+    }
+    for (const at of tried) {
+      const method = supertypeNameMethod(walk.entries[at]!, name, context, kind, drop?.get(walk.names[at]!));
+      if (method) return { method, at };
+    }
+    from = end;
+  }
+}
+
+/**
+ * The walk class by class, as it was written first, but for a name taken twice:
+ * each supertype name's declarations are taken once per walk and language,
+ * the first time a class names it (they are all in `seen` after that, so a
+ * later class naming it would add nothing). Not in Python, whose test of a
+ * base imported from outside depends on the class naming it.
+ */
+function inheritedMethodByClass(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null {
   const seen = new Set<string>(classes.map((c) => c.id));
+  const expanded = new Set<string>();
   let frontier = classes;
-  for (let depth = 0; depth < 5 && frontier.length > 0; depth++) {
+  for (let depth = 0; depth < INHERITED_METHOD_DEPTH && frontier.length > 0; depth++) {
     const next: Node[] = [];
     for (const cls of frontier) {
       for (const sup of declaredSupertypes(cls, context)) {
+        if (cls.language !== 'python') {
+          const id = `${cls.language}\0${sup}`;
+          if (expanded.has(id)) continue;
+          expanded.add(id);
+        }
         for (const decl of context.getNodesByName(sup)) {
           if (decl.language !== cls.language || !isMethodOwnerKind(decl) || seen.has(decl.id)) continue;
           if (cls.language === 'python' && isPythonBaseFromOutside(cls, sup, decl, context)) continue;
           seen.add(decl.id);
-          const method = rubyMethodsOfKindFirst(fileMethodsNamed(decl.filePath, name, context).filter((n) =>
-            n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === decl.name), kind)[0];
+          const method = ownMethodOfSupertype(decl, name, context, kind);
           if (method) return method;
           next.push(decl);
         }

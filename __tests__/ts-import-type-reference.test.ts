@@ -8,11 +8,12 @@
  * is followed through the module, and a module the project doesn't hold links
  * nothing.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import { getKernel } from '../src/extraction/kernel/loader';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -41,6 +42,26 @@ function refs(cg: CodeGraph, file: string, name: string): string[] {
 }
 
 describe('TypeScript import types', () => {
+  it.skipIf(!getKernel()?.contractInfo?.().resolve?.includes('resolveTsQualifiedTypeRef'))(
+    'keeps import types on the TypeScript path with native resolution on',
+    async () => {
+      vi.stubEnv('CODEGRAPH_KERNEL_RESOLVE', '1');
+      let cg: CodeGraph | undefined;
+      try {
+        cg = await indexed({
+          'src/service.ts': 'export default class Service {}\nexport interface Shape {}\n',
+          'src/decoy.ts': 'export interface Options { default: string }\n',
+          'src/use.ts': 'export interface Holder { direct: import("./service").default; named: import("./service").Shape; }',
+        });
+        expect(refs(cg, 'src/use.ts', 'direct')).toEqual(['src/service.ts:Service']);
+        expect(refs(cg, 'src/use.ts', 'named')).toEqual(['src/service.ts:Shape']);
+      } finally {
+        cg?.close();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it.each([
     { extension: 'ts', decoy: false }, { extension: 'ts', decoy: true },
     { extension: 'tsx', decoy: false }, { extension: 'tsx', decoy: true },

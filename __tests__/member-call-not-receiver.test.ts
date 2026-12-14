@@ -6,7 +6,7 @@
  * (`exports.Router = Router`) still links, and an imported value (the `users`
  * array) stays the receiver its member calls link to, as before.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -62,6 +62,19 @@ describe('a member call through an import is not a call of the import itself', (
       'app.js': `${binding}\nfunction run() {\n  ${recv}.static('public');\n  ${recv}.json();\n}\nmodule.exports = run;\n`,
     });
     expect(callsOf(cg, 'run')).toEqual([]);
+  });
+
+  it('leaves a missing default-import member unresolved with native resolution on', async () => {
+    vi.stubEnv('CODEGRAPH_KERNEL_RESOLVE', '1');
+    try {
+      const cg = await indexProject({
+        'lib.js': 'export default function factory() {}',
+        'app.js': "import api from './lib';\nexport function run() { api.missing(); }",
+      });
+      expect(callsOf(cg, 'run')).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('keeps express() itself and a member the module exports by name', async () => {

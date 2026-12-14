@@ -46,7 +46,20 @@ const fill = (unit, head = '', tail = '', size = bytes) => {
 /** How many units of about `each` bytes fill the size. */
 const count = (each) => Math.max(1, Math.floor(bytes / each));
 const one = (path, text) => ({ files: { [path]: text }, main: path });
+/** Small files of one language, `file(i)` each, until they hold the size between them. */
+const namesakes = (extension, file) => {
+  const files = {};
+  for (let i = 0, length = 0; length < bytes; i++) {
+    const text = file(i);
+    files[`test/t${i}.${extension}`] = text;
+    length += text.length;
+  }
+  return { files, main: `test/t0.${extension}` };
+};
 const hex = () => '0f3a'.repeat(Math.floor(bytes / 4));
+// A Go package with a method Add and a method Done on T, for the cases that call them.
+const GO_MOD = 'module example.com/big\n\ngo 1.22\n';
+const GO_HEAD = 'package big\n\ntype T struct{}\n\nfunc (t *T) Add(x any) {}\nfunc (t *T) Done() {}\nfunc (t *T) Run(name string, f func(t *T)) {}\nfunc newB(p *T) *T { return p }\n\n';
 
 const CASES = {
   // --- languages -----------------------------------------------------------------------------
@@ -112,6 +125,120 @@ const CASES = {
   'solidity/comments': () => one('src/Big.sol', 'pragma solidity ^0.8.0;\ncontract Big {\n  function use() public pure returns (uint) { return 1; }\n}\n' + fill((i) => `// a line of commentary, number ${i}\n`)),
   'terraform/comments': () => one('main.tf', 'variable "name" {\n  type = string\n}\n' + fill((i) => `# a line of commentary, number ${i}\n`)),
   'nix/comments': () => one('default.nix', '{ pkgs }:\n' + fill((i) => `# a line of commentary, number ${i}\n`) + '{ x = 1; }\n'),
+
+  // --- many small files that reuse the same type names --------------------------------------------
+  // A compiler's test suite: thousands of independent files each declaring its own `P`, `P1`, `C`
+  // and `S`. A supertype is found by name, so each name has as many declarations as there are
+  // files, and the walk up a class's supertypes for an inherited method reaches all of them: one
+  // level up for `only7`, two for `step7`, three for `top7`, and all of them for a method no
+  // class has. Each call is on a class only its own file declares, and each method name is its
+  // file's own: a call on a name every file declares (`S.m()`) loops over its declarations in the
+  // caller, and a method name every file declares is matched against all of them, which would grow
+  // as well. The supertype names themselves (`class C: P1`) still are, a smaller part. Each file
+  // also has some code of its own, as a test file does. The size here is the number of files, not
+  // one file's: four times the size is four times the files.
+  'swift/namesakes': () => namesakes('swift', (i) => `protocol P {
+  func top${i}()
+}
+
+protocol P1: P {
+  func step${i}()
+}
+
+class C: P1 {
+  func only${i}() {}
+}
+
+class D${i}: C {
+  func run() {
+    D${i}.only${i}()
+    D${i}.step${i}()
+    D${i}.top${i}()
+    D${i}.missing()
+  }
+}
+
+struct S: P1 {
+  func only${i}() {}
+}
+
+func check${i}(_ value: Int) -> Int {
+  return twice${i}(value) + once${i}(value)
+}
+
+func twice${i}(_ value: Int) -> Int {
+  return once${i}(once${i}(value))
+}
+
+func once${i}(_ value: Int) -> Int {
+  return value + 1
+}
+
+func table${i}() -> [Int] {
+  return [check${i}(1), check${i}(2), twice${i}(3), once${i}(4)]
+}
+
+func total${i}() -> Int {
+  var sum = 0
+  for value in table${i}() {
+    sum += check${i}(value)
+  }
+  return sum
+}
+`),
+  'kotlin/namesakes': () => namesakes('kt', (i) => `interface P {
+    fun top${i}()
+}
+
+interface P1 : P {
+    fun step${i}()
+}
+
+open class C : P1 {
+    fun only${i}() {}
+}
+
+class D${i} : C() {
+    fun run() {
+        D${i}.only${i}()
+        D${i}.step${i}()
+        D${i}.top${i}()
+        D${i}.missing()
+    }
+
+    companion object {
+        fun make(): D${i} = D${i}()
+    }
+}
+
+class S : P1 {
+    fun only${i}() {}
+}
+
+fun check${i}(value: Int): Int {
+    return twice${i}(value) + once${i}(value)
+}
+
+fun twice${i}(value: Int): Int {
+    return once${i}(once${i}(value))
+}
+
+fun once${i}(value: Int): Int {
+    return value + 1
+}
+
+fun table${i}(): List<Int> {
+    return listOf(check${i}(1), check${i}(2), twice${i}(3), once${i}(4))
+}
+
+fun total${i}(): Int {
+    var sum = 0
+    for (value in table${i}()) {
+        sum += check${i}(value)
+    }
+    return sum
+}
+`),
 
   // --- frameworks: one large routes file each -----------------------------------------------------
   'django/urls': () => {
@@ -317,6 +444,40 @@ Object.assign(CASES, {
   // short name used again and again, a method of `this`, a name nothing in the file declares;
   // and one event emitted and listened to from every function, which is every pair of them.
   'js/events-minified': () => ({ files: { 'package.json': '{"name":"big"}\n', 'static/lib/bundle.min.js': fill((i) => `function f${i}(t,e){var n=this;t.on("click",function(t){return e(t)});t.on("move",u);t.on("up",this._end,this);t.on("log",console.log);t.on("change",u);n.emit("change",e)}`, 'function u(t){return t}', '\n') }, main: 'static/lib/bundle.min.js' }),
+  // A compiled bundle's namespaces (a Flutter web build): several object literals declared in
+  // one `var`, a member a line, each member calling a member of another through its holder
+  // (`A.m(…)`). Each call read its holder's whole text again: a 2.7 MB build took a minute
+  // and a half. And the same holder minified to one line.
+  'js/object-members': () => {
+    const n = count(50);
+    const per = Math.ceil(n / 4);
+    const member = (i) => { const j = (i * 13 + 1) % n; return `m${i}:function m${i}(a){return ${'JABC'[Math.floor(j / per)]}.m${j}(a)},\n`; };
+    const holders = [...'JABC'].map((h, k) => `${h}={${Array.from({ length: Math.max(0, Math.min(per, n - k * per)) }, (_, x) => member(k * per + x)).join('')}z:0}`);
+    return { files: { 'package.json': '{"name":"big"}\n', 'web/main.dart.js': `(function dartProgram(){var ${holders.join(',')}\nA.m${per}(0)})()\n` }, main: 'web/main.dart.js' };
+  },
+  'js/object-members-minified': () => {
+    const n = count(80);
+    return one('static/bundle.min.js', `var A={${Array.from({ length: n }, (_, i) => `m${i}:function(t){return t+${i}},`).join('')}z:0};${Array.from({ length: n }, (_, i) => `function f${i}(){return A.m${(i * 7) % n}(${i})}`).join('')}\n`);
+  },
+  // The same namespaces, sixteen of them, each member calling a member of ANOTHER holder chosen
+  // out of order: no two calls in a row go through the same holder. Holders kept by a count (the
+  // last eight read) were each read again for nearly every call: 57 s at 1.1 MB, 270 s at 3.5 MB.
+  'js/object-members-scattered': () => {
+    const n = count(50);
+    const holders = 16;
+    const per = Math.ceil(n / holders);
+    const name = (k) => `H${k}`;
+    const member = (i) => { const j = (i * 7919 + 1) % n; return `m${i}:function m${i}(a){return ${name(Math.floor(j / per))}.m${j}(a)},\n`; };
+    const parts = Array.from({ length: holders }, (_, k) => `${name(k)}={${Array.from({ length: Math.max(0, Math.min(per, n - k * per)) }, (_, x) => member(k * per + x)).join('')}z:0}`);
+    return { files: { 'package.json': '{"name":"big"}\n', 'web/main.dart.js': `(function dartProgram(){var ${parts.join(',')}\n${name(1)}.m${per}(0)})()\n` }, main: 'web/main.dart.js' };
+  },
+  // Go functions that each declare a local of the same name and call methods on it. Each use
+  // found every declaration of the name, and each declaration's scope was a search that ran on
+  // to the end of the file: a file of them grew as declarations times size. The same shape with
+  // a parameter of the same name in each function, and with closures that each declare one.
+  'go/same-named-locals': () => ({ files: { 'go.mod': GO_MOD, 'big.go': fill((i) => `func F${i}(p *T) {\n\tb := newB(p)\n\tb.Add(p)\n\tb.Done()\n}\n\n`, GO_HEAD) }, main: 'big.go' }),
+  'go/same-named-params': () => ({ files: { 'go.mod': GO_MOD, 'big.go': fill((i) => `func Test${i}(t *T) {\n\tt.Add(${i})\n\tt.Done()\n}\n\n`, GO_HEAD) }, main: 'big.go' }),
+  'go/subtests': () => ({ files: { 'go.mod': GO_MOD, 'big.go': fill((i) => `\tt.Run("c${i}", func(t *T) {\n\t\tt.Add(${i})\n\t})\n`, GO_HEAD + 'func TestAll(t *T) {\n', '}\n') }, main: 'big.go' }),
   'c/fnptr-table': () => {
     const n = count(75);
     return one('src/big.c', `struct op { const char *name; int (*run)(int); };\n\n${Array.from({ length: n }, (_, i) => `static int op${i}(int x) { return x + ${i}; }\n`).join('')}\nstatic const struct op OPS[] = {\n${Array.from({ length: n }, (_, i) => `  {"op${i}", op${i}},\n`).join('')}};\n\nint dispatch(int i, int x) {\n  return OPS[i].run(x);\n}\n`);
