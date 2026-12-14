@@ -58,6 +58,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Java and PHP: a method call on a variable named `parent`, `self` or `cls`, such as `parent.tag()` or PHP's `$parent->tag()`, is now read as a call on that variable: it links the method of the variable's class when its type is known, and no longer links an unrelated method or field of the same name (#3719).
 - Java: a call on what a static factory returns, such as `Option.builder("a").get()`, now links the method of the type the factory's class declares under that name, such as `Option.Builder`, instead of another class's nested type of the same name (#3729).
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
+- A long chain of calls, such as a query builder's, no longer makes the index many times larger than the code, or stops indexing for lack of memory as it did on Drupal core; re-index an affected project to shrink its index. (#3797)
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
 - A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
 - Indexing a ColdFusion project could stall for over a minute on, and then skip, a file that calls `queryExecute` with a single-quoted string, and a sync or the file watcher could stop on it for good; such files now index with their symbols.
