@@ -51,6 +51,10 @@
 > - **A static factory's result is the type its class nests.** In Java, `Option.builder("a").get()` now links
 >   `Option.Builder.get`, the type `Option` nests under the name its factory returns, instead of another class's
 >   nested `Builder` (fork fix for upstream #3729, PR #3746).
+> - **A long chain of calls no longer makes the index huge.** Each call in a chain was stored with the
+>   text of the whole chain before it, so Drupal core ran out of memory; past 1,000 characters and 32
+>   steps it is now stored with only its last steps. Re-index a project with such chains to shrink its
+>   index (fork fix for upstream #3797, PR #3799).
 > - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
 >   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
 >   to an unrelated project `useForm` the file never imports. A name that could be a project alias
