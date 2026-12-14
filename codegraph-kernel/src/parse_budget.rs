@@ -132,10 +132,12 @@ mod tests {
     }
 
     #[test]
-    fn a_parse_that_never_ends_times_out() {
-        // The issue's 16 bytes loop in tree-sitter 0.25.10's error recovery.
+    fn a_parse_past_its_budget_times_out() {
+        // Fork: the vendored runtime carries tree-sitter#5997, so the issue's 16 bytes
+        // (`<a {{b:>c:d(e f)`) no longer loop. A long file runs past a short budget instead.
+        let long = "export const a = <div>{f(1)}</div>;\n".repeat(100_000);
         let started = Instant::now();
-        let out = with_budget(Some(200), || parse(&mut tsx_parser(), "<a {{b:>c:d(e f)"));
+        let out = with_budget(Some(1), || parse(&mut tsx_parser(), &long));
         let err = out.err().expect("the parse should be cancelled");
         assert!(err.starts_with("timeout:"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(10), "cancelled late: {:?}", started.elapsed());

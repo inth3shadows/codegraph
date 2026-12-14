@@ -74,6 +74,8 @@ function expectTimedOut(result: ReturnType<typeof extractFromSource>): void {
 // Fork: the vendored runtime carries tree-sitter#5997 (docs/grammars/web-tree-sitter-runtime.md),
 // so HANG parses in a few milliseconds on the wasm path and cannot exercise the deadline there.
 const WASM_RUNTIME_FIXES_HANG = fs.existsSync(path.join(__dirname, '..', 'src', 'extraction', 'runtime', 'tree-sitter.wasm'));
+// The kernel's vendored runtime carries it too; parse_budget.rs tests the native deadline on a long file.
+const KERNEL_RUNTIME_FIXES_HANG = fs.existsSync(path.join(__dirname, '..', 'codegraph-kernel', 'vendor', 'tree-sitter', 'src', 'parser.c'));
 
 describe('an indexing parse runs within its budget (#3274)', () => {
   it.skipIf(WASM_RUNTIME_FIXES_HANG)('cancels the wasm parse that never ends, and the next parse starts afresh', () => {
@@ -89,7 +91,7 @@ describe('an indexing parse runs within its budget (#3274)', () => {
     expect(near.result.errors.map((e) => e.message).join('\n')).not.toContain('timed out');
   });
 
-  it.skipIf(!kernelBuilt || process.env.CODEGRAPH_KERNEL === '0')('cancels the native parse that never ends, with no wasm retry', () => {
+  it.skipIf(!kernelBuilt || KERNEL_RUNTIME_FIXES_HANG || process.env.CODEGRAPH_KERNEL === '0')('cancels the native parse that never ends, with no wasm retry', () => {
     expect(kernelRoutes('tsx')).toBe(true);
     const kernel = getKernel()!;
     expect(() => kernel.extractFile('src/poc.tsx', HANG, 'tsx', BUDGET_MS)).toThrow(/^timeout:/);
@@ -141,7 +143,7 @@ describe.skipIf(!distBuilt)('the CLI finishes with a file whose parse never ends
   }
 
   for (const kernel of [true, false]) {
-    it.skipIf((kernel && !kernelBuilt) || (!kernel && WASM_RUNTIME_FIXES_HANG))(`init, index and sync exit on their own (${kernel ? 'kernel' : 'wasm'})`, () => {
+    it.skipIf(kernel ? !kernelBuilt || KERNEL_RUNTIME_FIXES_HANG : WASM_RUNTIME_FIXES_HANG)(`init, index and sync exit on their own (${kernel ? 'kernel' : 'wasm'})`, () => {
       const init = cli(['init', '-y', '.'], kernel);
       expect(init.signal, init.stderr).toBeNull();
       expect(init.status, init.stderr).toBe(0);

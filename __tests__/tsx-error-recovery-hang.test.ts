@@ -42,9 +42,9 @@ describe('vendored tree-sitter runtime', () => {
 
 // The native kernel links the same runtime C (codegraph-kernel/vendor/tree-sitter, patched).
 // A native parse cannot be cancelled from JS, so it runs in a child with a hard timeout.
-// The kernel throws `defer: parse tree contains errors` for an erroring tree (the file then
-// goes to wasm): a finished parse that went through error recovery, which is what this pins.
-// Only tsx + the first input hangs an unpatched kernel; the rest pin that recovery still errors.
+// The kernel reads an erroring tree itself ('clean') or throws `defer:` for it (the file then
+// goes to wasm): either is a finished parse, which is what this pins.
+// Only tsx + the first input hangs an unpatched kernel.
 const KERNEL_PATH = path.join(__dirname, '..', 'codegraph-kernel', 'prebuilds', `${process.platform}-${process.arch}`, 'codegraph-kernel.node');
 const kernelBuilt = fs.existsSync(KERNEL_PATH);
 const expectKernel = process.env.CODEGRAPH_KERNEL_EXPECT === '1';
@@ -79,7 +79,7 @@ describe.skipIf(!kernelBuilt)('kernel: error recovery finishes on the same input
         timeout: 10_000,
       });
       expect(child.error?.message, `${language}: ${JSON.stringify(src)} — kernel parse did not finish within 10s`).toBeUndefined();
-      expect(child.stdout.trim(), child.stderr).toBe('defer');
+      expect(['clean', 'defer'], child.stderr).toContain(child.stdout.trim());
     }
   });
 });
