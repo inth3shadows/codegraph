@@ -200,11 +200,8 @@ fn main() {
     // as written. The fork patches tsx/src/scanner.c (a JSX string marker
     // outside error recovery returns early); typescript/src/scanner.c is
     // upstream's. See docs/grammars/tree-sitter-typescript.md for what the
-    // base and the fork each fix.
-    //   common/scanner.h           ce8180d07ed12e5235c8875842a751da7d13cdcd8cdd0bfe398ec044a8e6aa9f
-    //   tsx/src/scanner.c          d66248c9a043c34b74342c8aa6ca69904faafdd39e28bdac6c6d58217e17d4ec
-    //   typescript/src/parser.c    83c7c1dc70b5062809c35d1aafc737218ab501fa5cc08f32a275a660721c3721
-    //   tsx/src/parser.c           1094e54097329927ec9b24827fa40d863fd352c1be2b96c48aa2ae6885cff97f
+    // base and the fork each fix, and for the sha256 of each vendored file
+    // (checked by __tests__/vendored-grammar-hashes.test.ts).
     // Flags crib the crate's bindings/rust/build.rs (c11). Each parser.c is
     // ~9 MB.
     for dialect in ["typescript", "tsx"] {

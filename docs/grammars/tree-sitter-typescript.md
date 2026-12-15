@@ -29,6 +29,14 @@ kernel compiles the same generated C (build.rs) in place of the
 | `tree-sitter.json` | `4f39daa6a0bde84506cdeaf0b4460ed262df880030b3e6073868d0c746932291` | `5519029bd93240aa13b83db962aab985eaf1f359b69a7a96c61f6d917b4452dc` |
 | `typescript/src/parser.c` | (regenerated) | `83c7c1dc70b5062809c35d1aafc737218ab501fa5cc08f32a275a660721c3721` |
 | `tsx/src/parser.c` | (regenerated) | `1094e54097329927ec9b24827fa40d863fd352c1be2b96c48aa2ae6885cff97f` |
+| `typescript/src/scanner.c` | `9125013b42cb888379d9be909f1d73dfb75a37626c2cdbf4122718a2b431a6d3` | `9125013b42cb888379d9be909f1d73dfb75a37626c2cdbf4122718a2b431a6d3` |
+| `typescript/src/tree_sitter/alloc.h` | `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea` | `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea` |
+| `typescript/src/tree_sitter/array.h` | `4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1` | `5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94` |
+| `typescript/src/tree_sitter/parser.h` | `a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a` | `180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2` |
+| `tsx/src/tree_sitter/alloc.h` | `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea` | `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea` |
+| `tsx/src/tree_sitter/array.h` | `4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1` | `5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94` |
+| `tsx/src/tree_sitter/parser.h` | `a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a` | `180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2` |
+| `LICENSE` | `49bf33cf78ef5897e4e161ce1517df7de1ae5042a65b6bcfd44401e0fc606559` | `49bf33cf78ef5897e4e161ce1517df7de1ae5042a65b6bcfd44401e0fc606559` |
 | `tree-sitter-typescript.wasm` | — | `f956278af2135853d4e13bc897b640589145847c2dc56719110f114cd9f80247` |
 | `tree-sitter-tsx.wasm` | — | `b631c451f8c589972ed63e0a4fa8b7f9b93b9fbae61adf8878e07f6567f90397` |
 
