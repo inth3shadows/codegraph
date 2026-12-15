@@ -23,7 +23,8 @@ export const javascriptExtractor: LanguageExtractor = {
   typeAliasTypes: [],
   importTypes: ['import_statement'],
   callTypes: ['call_expression'],
-  variableTypes: ['lexical_declaration', 'variable_declaration'],
+  // `using_declaration`: `using h = open()` / `await using h = …` (fork #42).
+  variableTypes: ['lexical_declaration', 'variable_declaration', 'using_declaration'],
   nameField: 'name',
   // JS `field_definition` names its key the `property` field (TS's
   // public_field_definition uses `name`). Without this, JS class fields —
@@ -86,6 +87,8 @@ export const javascriptExtractor: LanguageExtractor = {
   // class member read as an instance one.
   isStatic: hasStaticModifier,
   isConst: (node) => {
+    // A `using` binding can't be reassigned, as a `const` can't (fork #42).
+    if (node.type === 'using_declaration') return true;
     if (node.type === 'lexical_declaration') {
       for (const child of childrenOf(node)) {
         if (child?.type === 'const') return true;

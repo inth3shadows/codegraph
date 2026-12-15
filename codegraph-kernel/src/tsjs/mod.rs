@@ -100,7 +100,8 @@ fn is_class_node(v: Variant, node: Node) -> bool {
 }
 
 fn is_variable_type(kind: &str) -> bool {
-    matches!(kind, "lexical_declaration" | "variable_declaration")
+    // `using_declaration`: `using h = open()` / `await using h = …` (fork #42).
+    matches!(kind, "lexical_declaration" | "variable_declaration" | "using_declaration")
 }
 
 /// LITERAL_RECEIVER_TYPES (tree-sitter.ts) — full set; only a handful occur in
@@ -1368,7 +1369,9 @@ impl<'t> Walker<'t> {
     }
 
     fn is_const_decl(&self, node: Node) -> bool {
-        node.kind() == "lexical_declaration" && self.has_keyword_child(node, "const")
+        // A `using` binding can't be reassigned, as a `const` can't (fork #42).
+        node.kind() == "using_declaration"
+            || (node.kind() == "lexical_declaration" && self.has_keyword_child(node, "const"))
     }
 
     // (extract_* functions continue in impl blocks below)

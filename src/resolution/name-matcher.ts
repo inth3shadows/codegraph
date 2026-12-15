@@ -16476,7 +16476,9 @@ interface LocalBindingSites {
 }
 const LOCAL_BINDING_SITES = new WeakMap<ResolutionContext, Map<string, LocalBindingSites>>();
 const LOCAL_BINDING_SITES_KEEP = 16;
-const VAR_DECL_SITE = /\b(?:const|let|var)\s/g;
+// `using` (and `await using`) declares as `const` does (fork #42), but is also an
+// ordinary name, so it counts only when a name follows it on the same line.
+const VAR_DECL_SITE = /\b(?:const|let|var|using(?=[ \t]+[A-Za-z_$]))\s/g;
 const FN_DECL_SITE = /\b(?:function|class)\s/g;
 
 function localBindingSites(filePath: string, source: string, context: ResolutionContext): LocalBindingSites {
@@ -16533,7 +16535,7 @@ function localBindingPatterns(name: string, flags: string): LocalBindingPatterns
     // `const { name } = require('./m')` / `= await import('./m')` binds an IMPORT,
     // not a shadow: the symbol lives in the other file and the call means it.
     decl: new RegExp(
-      '\\b(?:const|let|var)\\s+(?:' + n + '(?![\\w$])|[{\\[][^;=]*?\\b' + n + '(?![\\w$])[^;=]*?[}\\]])\\s*(?:=\\s*([^;\\n]*))?',
+      '\\b(?:const|let|var|using)\\s+(?:' + n + '(?![\\w$])|[{\\[][^;=]*?\\b' + n + '(?![\\w$])[^;=]*?[}\\]])\\s*(?:=\\s*([^;\\n]*))?',
       flags
     ),
     fn: new RegExp('\\b(?:function|class)\\s+' + n + '(?![\\w$])', flags),
@@ -27878,7 +27880,7 @@ function jsBindingSites(name: string, file: JsScopeFile): JsBindingSite[] {
       continue;
     }
     // `const x = require('./x')` binds an import, which the file's imports answer for.
-    const plain = !/^(?:const|let|var)\s+[{[]/.test(m[0]) && !IMPORT_BINDING_VALUE.test(m[1] ?? '');
+    const plain = !/^(?:const|let|var|using)\s+[{[]/.test(m[0]) && !IMPORT_BINDING_VALUE.test(m[1] ?? '');
     sites.push({ ...blockOf(at), at, kind: plain ? 'declaration' : 'other' });
   }
   // What the pattern reads only from the keyword, the name as the first
@@ -28308,7 +28310,7 @@ function jsParameterReading(name: string, site: JsBindingSite, file: JsScopeFile
 function jsDeclarationReading(name: string, site: JsBindingSite, file: JsScopeFile): JsBindingReading | null {
   const { code } = file;
   // At the keyword, or at a later declarator's own name (jsDeclaredNames).
-  const head = new RegExp(`(?:(?:const|let|var)\\s+)?${escapeRegExp(name)}(?![\\w$])\\s*(?:!?\\s*:\\s*${TS_ANNOTATED_TYPE})?`, 'y');
+  const head = new RegExp(`(?:(?:const|let|var|using)\\s+)?${escapeRegExp(name)}(?![\\w$])\\s*(?:!?\\s*:\\s*${TS_ANNOTATED_TYPE})?`, 'y');
   head.lastIndex = site.at;
   const m = head.exec(code);
   if (!m) return null;
@@ -28683,7 +28685,7 @@ const JS_RECEIVER_CANDIDATES = new WeakMap<ResolutionContext, Map<string, { para
  * jsCallResultReading and jsOutsideCallValue read, matched at a declaration's
  * keyword.
  */
-const JS_CALL_DECLARATION = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:([A-Za-z_$][\w$]*)\s*\(|(?!(?:this|super)\s*\.)[A-Za-z_$][\w$]*\s*\.\s*[A-Za-z_$][\w$]*\s*\()/y;
+const JS_CALL_DECLARATION = /(?:const|let|var|using)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:([A-Za-z_$][\w$]*)\s*\(|(?!(?:this|super)\s*\.)[A-Za-z_$][\w$]*\s*\.\s*[A-Za-z_$][\w$]*\s*\()/y;
 
 /** Bare calls whose value no project function's signature gives. */
 const JS_NOT_TYPED_CALLEE = new Set(['require', 'import', 'await', 'typeof', 'new', 'function', 'async', 'super']);
@@ -28966,14 +28968,14 @@ function jsCallbackParameterReading(
 function jsIsTypedDeclarationValue(code: string, fnStart: number): boolean {
   const eq = jsPrevNonSpace(code, fnStart);
   if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return false;
-  return /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:[^;]*$/.test(code.slice(Math.max(0, eq - JS_TYPED_DECLARATION_SPAN), eq));
+  return /\b(?:const|let|var|using)\s+[A-Za-z_$][\w$]*\s*:[^;]*$/.test(code.slice(Math.max(0, eq - JS_TYPED_DECLARATION_SPAN), eq));
 }
 
 /** How far before its function a typed declaration's keyword may be: the length of the name and the type between them. */
 const JS_TYPED_DECLARATION_SPAN = 600;
 
 /** A `const`/`let`/`var` of one name written with a type, matched at the keyword, up to the type. */
-const JS_TYPED_DECLARATION_HEAD = /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*/y;
+const JS_TYPED_DECLARATION_HEAD = /(?:const|let|var|using)\s+[A-Za-z_$][\w$]*\s*:\s*/y;
 
 /**
  * The type a `const`/`let`/`var` is written with when the function at
@@ -29445,7 +29447,7 @@ function jsCallResultReading(
  * A `const`/`let`/`var` of one name and its `=`, matched at the keyword, or
  * at a later declarator's own name: the head jsCallResultReading reads past.
  */
-const JS_DECLARATION_HEAD = /(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*/y;
+const JS_DECLARATION_HEAD = /(?:(?:const|let|var|using)\s+)?([A-Za-z_$][\w$]*)\s*=\s*/y;
 
 /**
  * The type a TS class's static method `name` says it returns, read where that
