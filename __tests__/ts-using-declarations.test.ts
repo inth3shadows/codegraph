@@ -64,6 +64,76 @@ const FILES: Record<string, string> = {
     '  using h = open();\n' +
     '  h.close();\n' +
     '}\n',
+  'src/db.ts':
+    'export class Db {\n' +
+    '  query(): void {}\n' +
+    '  [Symbol.dispose](): void {}\n' +
+    '}\n' +
+    'export class Pool {\n' +
+    '  query(): void {}\n' +
+    '}\n' +
+    'export const conn = new Pool();\n' +
+    'export function make(): Db {\n' +
+    '  return new Db();\n' +
+    '}\n' +
+    'export async function connect(): Promise<Db> {\n' +
+    '  return new Db();\n' +
+    '}\n' +
+    'export function helper(): number {\n' +
+    '  return 1;\n' +
+    '}\n',
+  // The word `using` in a comment, a string or a template declares nothing (F1).
+  'src/words.ts':
+    '// we are using helper here\n' +
+    "const note = 'not using helper either';\n" +
+    'const tpl = `still using helper`;\n' +
+    '/*\n' +
+    '  using helper below\n' +
+    '*/\n' +
+    'const lines = `\n' +
+    'using helper too`;\n' +
+    'export function run() {\n' +
+    '  return helper();\n' +
+    '}\n',
+  // A local `using` shadows an import of its name (F3).
+  'src/shadow.ts':
+    "import { conn, make } from './db';\n" +
+    'export function withUsing() {\n' +
+    '  using conn = make();\n' +
+    '  conn.query();\n' +
+    '}\n',
+  // `await using x = await f()` is typed by what f's promise holds (F4).
+  'src/awaited.ts':
+    "import { connect } from './db';\n" +
+    'export async function withAwaitUsing() {\n' +
+    '  await using session = await connect();\n' +
+    '  session.query();\n' +
+    '}\n',
+  // A `for await (await using … of …)` binding ends with the loop (F5).
+  'src/loop.ts':
+    "import { Db, Pool } from './db';\n" +
+    'const conn = new Pool();\n' +
+    'export async function afterLoop(xs: AsyncIterable<Db>) {\n' +
+    '  for await (await using conn of xs) {}\n' +
+    '  conn.query();\n' +
+    '}\n',
+  // An unexported module-level `using` is no other file's to name (F6).
+  'src/private.ts':
+    "import { make } from './db';\n" +
+    'using privateTick = make();\n' +
+    'export const other = 1;\n',
+  'src/caller.ts':
+    'export function callsPrivate() {\n' +
+    '  privateTick();\n' +
+    '}\n',
+  // In JavaScript, `using` as a plain name the grammar misreads declares nothing (F2).
+  'src/plain.js':
+    'var using = {};\n' +
+    'using.close();\n' +
+    'using.push(3);\n' +
+    'using.y = 2;\n' +
+    'using\n' +
+    'foo = 1;\n',
   // `using` as an ordinary name is still an ordinary name.
   'src/named.ts':
     "import { Handle } from './handle';\n" +
@@ -139,5 +209,45 @@ describe('a TypeScript or JavaScript `using` declaration', () => {
     useBackend(backend);
     cg = await CodeGraph.init(root, { index: true });
     expect(callsFrom(cg, 'src/named.ts', 'named')).toEqual(['src/handle.ts::Handle::close']);
+  });
+
+  it.each(['default', 'wasm'])('reads no binding from the word `using` in a comment or a string (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    expect(callsFrom(cg, 'src/words.ts', 'run')).toEqual(['src/db.ts::helper']);
+  });
+
+  it.each(['default', 'wasm'])('shadows an import of the name it declares (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    expect(callsFrom(cg, 'src/shadow.ts', 'withUsing')).toEqual(['src/db.ts::Db::query', 'src/db.ts::make']);
+  });
+
+  it.each(['default', 'wasm'])('types `await using` by what an awaited call resolves to (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    expect(callsFrom(cg, 'src/awaited.ts', 'withAwaitUsing')).toEqual(['src/db.ts::Db::query', 'src/db.ts::connect']);
+  });
+
+  it.each(['default', 'wasm'])('ends a `for await (await using …)` binding with its loop (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    expect(callsFrom(cg, 'src/loop.ts', 'afterLoop')).toEqual(['src/db.ts::Pool::query']);
+  });
+
+  it.each(['default', 'wasm'])('keeps an unexported module-level one out of other files\' reach (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    expect(callsFrom(cg, 'src/caller.ts', 'callsPrivate')).toEqual([]);
+  });
+
+  it.each(['default', 'wasm'])('records nothing for a JavaScript `using` the grammar misreads (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    const declared = cg.getNodesInFile('src/plain.js')
+      .filter((n) => n.kind === 'constant' || n.kind === 'variable')
+      .map((n) => `${n.kind} ${n.name}`)
+      .sort();
+    expect(declared).toEqual(['variable using']);
   });
 });
