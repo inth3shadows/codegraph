@@ -666,10 +666,33 @@ fn ref_line_crlf(ctx: &dyn Context, r: &Ref) -> Option<Vec<u16>> {
     js::index(lines.len(), r.line - 1.0).map(|i| lines[i].clone())
 }
 
-/// `typeQualifier(ref, context)`: the names, first to last; `None` is `null`.
-fn type_qualifier(ctx: &dyn Context, r: &Ref) -> X<Option<Vec<String>>> {
+/// `typeQualifier(ref, context)`'s answer: the names, first to last, and the
+/// module of the import type the path starts at.
+struct Qualifier {
+    names: Vec<String>,
+    import_type: Option<String>,
+}
+
+/// `IMPORT_TYPE_MARK` (import-type-record.ts; `tsjs::extractors` writes it).
+const IMPORT_TYPE_MARK: &str = "import()";
+
+/// `recordedImportType(ref)`: the module and the names before the reference's
+/// own that the extractor recorded; `None` is `null`.
+fn recorded_import_type(r: &Ref) -> Option<Qualifier> {
+    let c = r.candidates.as_ref()?;
+    if c.len() < 3 || c[0] != IMPORT_TYPE_MARK || c[c.len() - 1] != r.reference_name {
+        return None;
+    }
+    Some(Qualifier { names: c[2..c.len() - 1].to_vec(), import_type: Some(c[1].clone()) })
+}
+
+/// `typeQualifier(ref, context)`; `None` is `null`.
+fn type_qualifier(ctx: &dyn Context, r: &Ref) -> X<Option<Qualifier>> {
+    if let Some(recorded) = recorded_import_type(r) {
+        return Ok(Some(recorded));
+    }
     let Some(line) = ref_line_crlf(ctx, r) else { return Ok(None) };
-    qualifier_on_line(&line, &r.reference_name, r.column)
+    Ok(qualifier_on_line(&line, &r.reference_name, r.column)?.map(|names| Qualifier { names, import_type: None }))
 }
 
 /// `typeQualifier`'s reading of its line (the step `restTypeQualifier`).
@@ -692,11 +715,6 @@ pub fn qualifier_on_line(line: &[u16], reference_name: &str, column: f64) -> X<O
         i -= 1.0;
         while i >= 0.0 && is_blank(i) {
             i -= 1.0;
-        }
-        // An import type may end on an earlier line or before a comment.
-        // The TypeScript resolver reads back through that bounded extent.
-        if i < 0.0 || matches!(at(i), Some(c) if c == b')' as u16 || c == b'/' as u16) {
-            return Err("import type qualifier uses the TypeScript reader".into());
         }
         let end = i + 1.0;
         // `i` is a whole index here (it was one at the `.`).
@@ -873,10 +891,41 @@ pub fn resolve_ts_qualified_type_ref(cx: &Cx) -> X<Outcome> {
     if !ts_qualified_type_gate(r) {
         return Ok(Outcome::NotMine);
     }
-    let Some(qualifier) = type_qualifier(cx.ctx, r)? else {
+    let Some(Qualifier { names: qualifier, import_type }) = type_qualifier(cx.ctx, r)? else {
         branch("tsQualified.noQualifier");
         return Ok(Outcome::NotMine);
     };
+    if let Some(source) = import_type {
+        // `import("m").A.B`: the path starts at module m's exports, as through
+        // `import * as ns from "m"`.
+        let imp = ImportMapping {
+            local_name: String::new(),
+            exported_name: "*".to_string(),
+            source,
+            is_default: false,
+            is_namespace: true,
+            resolved_path: None,
+        };
+        let mut path = qualifier.clone();
+        path.push(r.reference_name.clone());
+        return Ok(match imported_type_member(cx, &imp, &path)? {
+            // An explicitly requested default never falls through to a
+            // same-named property elsewhere.
+            Tri::Undefined => {
+                let first = qualifier.first().unwrap_or(&r.reference_name);
+                branch("tsQualified.importTypeUnfollowed");
+                if first == "default" { Outcome::Stop } else { Outcome::NotMine }
+            }
+            Tri::Null => {
+                branch("tsQualified.importTypeNone");
+                Outcome::Stop
+            }
+            Tri::Node(n) => {
+                branch("tsQualified.importType");
+                Outcome::Resolved(hit(&n.id, 0.9, "import"))
+            }
+        });
+    }
     let head = qualifier[0].clone();
     let mut path: Vec<String> = qualifier[1..].to_vec();
     path.push(r.reference_name.clone());
@@ -1449,6 +1498,10 @@ mod tests {
         assert_eq!(q("x: 1A.C", "C", 6.0), None);
         assert_eq!(q("x: $a.C", "C", 6.0), Some(vec!["$a".to_string()]));
         assert_eq!(q("C", "C", 0.0), None);
+        // An import type's module is what the extractor recorded, never the line's.
+        assert_eq!(q("x: import(\"m\").C", "C", 15.0), None);
+        assert_eq!(q("x: f() /* c */ .C", "C", 16.0), None);
+        assert_eq!(q("  .C", "C", 3.0), None);
         // A lone surrogate before the qualifier is no part of a name.
         let mut line = u("x: ");
         line.push(0xD800);
@@ -1456,6 +1509,22 @@ mod tests {
         assert_eq!(qualifier_on_line(&line, "C", 6.0), Ok(Some(vec!["A".to_string()])));
         line[4] = 0xD800;
         assert_eq!(qualifier_on_line(&line, "C", 6.0), Ok(None));
+    }
+
+    #[test]
+    fn recorded_import_types() {
+        let with = |name: &str, candidates: Option<Vec<&str>>| {
+            let mut r = Ref::new("f", name, "references", 1.0, 0.0, "a.ts", "typescript");
+            r.candidates = candidates.map(|c| c.into_iter().map(str::to_string).collect());
+            recorded_import_type(&r).map(|q| (q.import_type.unwrap(), q.names))
+        };
+        assert_eq!(with("T", Some(vec!["import()", "./m", "T"])), Some(("./m".to_string(), vec![])));
+        assert_eq!(with("C", Some(vec!["import()", "./m", "A", "B", "C"])), Some(("./m".to_string(), vec!["A".to_string(), "B".to_string()])));
+        // A reference made from another, with its candidates and another name.
+        assert!(with("D", Some(vec!["import()", "./m", "C"])).is_none());
+        assert!(with("T", Some(vec!["T"])).is_none());
+        assert!(with("T", Some(vec!["import()", "T"])).is_none());
+        assert!(with("T", None).is_none());
     }
 
     #[test]

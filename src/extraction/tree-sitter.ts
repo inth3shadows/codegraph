@@ -49,6 +49,7 @@ import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
 import { pushAll } from '../utils';
 import { indexedMemberName } from '../search/object-member-names';
+import { importTypeModule, importTypeRecord } from './import-type-record';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -9498,7 +9499,7 @@ export class TreeSitterExtractor {
    * Recursively walk a subtree and extract all type_identifier references.
    * Handles unions, intersections, generics, arrays, etc.
    */
-  private extractTypeRefsFromSubtree(node: SyntaxNode, fromNodeId: string): void {
+  private extractTypeRefsFromSubtree(node: SyntaxNode, fromNodeId: string, importType?: { module: string; qualifier: string[] }): void {
     if (node.type === 'type_identifier') {
       const typeName = getNodeText(node, this.source);
       if (typeName && !this.BUILTIN_TYPES.has(typeName)) {
@@ -9508,9 +9509,32 @@ export class TreeSitterExtractor {
           referenceKind: 'references',
           line: node.startPosition.row + 1,
           column: node.startPosition.column,
+          ...(importType ? { candidates: importTypeRecord(importType.module, importType.qualifier, typeName) } : {}),
         });
       }
       return; // type_identifier is a leaf
+    }
+
+    // `import("./m").A.B`: the name it ends with is module ./m's, which the
+    // reference records (import-type-record.ts). Its type arguments are read
+    // as any others.
+    if (node.type === 'import_type') {
+      const quoted = node.namedChildren.find((c: SyntaxNode) => c.type === 'string');
+      const module = quoted ? importTypeModule(getNodeText(quoted, this.source)) : null;
+      for (const child of node.namedChildren) {
+        if (module !== null && child.type === 'type_identifier') {
+          this.extractTypeRefsFromSubtree(child, fromNodeId, { module, qualifier: [] });
+        } else if (module !== null && child.type === 'nested_type_identifier') {
+          const qualifier: string[] = [];
+          for (const part of child.namedChildren) {
+            if (part.type === 'type_identifier') this.extractTypeRefsFromSubtree(part, fromNodeId, { module, qualifier });
+            else this.collectQualifierNames(part, qualifier);
+          }
+        } else {
+          this.extractTypeRefsFromSubtree(child, fromNodeId);
+        }
+      }
+      return;
     }
 
     // Recurse into children (handles union_type, intersection_type, generic_type, etc.)
@@ -9519,6 +9543,16 @@ export class TreeSitterExtractor {
         this.extractTypeRefsFromSubtree(child, fromNodeId);
       }
     }
+  }
+
+  /** The names of a qualifier, `A.B` in `import("./m").A.B.C`, in order, past comments. */
+  private collectQualifierNames(node: SyntaxNode, into: string[]): void {
+    if (node.type === 'identifier' || node.type === 'property_identifier') {
+      into.push(getNodeText(node, this.source));
+      return;
+    }
+    if (node.type === 'comment') return;
+    for (const child of node.namedChildren) this.collectQualifierNames(child, into);
   }
 
   /**

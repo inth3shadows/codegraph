@@ -43,7 +43,7 @@ function refs(cg: CodeGraph, file: string, name: string): string[] {
 
 describe('TypeScript import types', () => {
   it.skipIf(!getKernel()?.contractInfo?.().resolve?.includes('resolveTsQualifiedTypeRef'))(
-    'keeps import types on the TypeScript path with native resolution on',
+    'resolves import types the same with native resolution on',
     async () => {
       vi.stubEnv('CODEGRAPH_KERNEL_RESOLVE', '1');
       let cg: CodeGraph | undefined;
@@ -309,5 +309,126 @@ describe('TypeScript import types', () => {
     } finally {
       cg.close();
     }
+  });
+});
+
+/**
+ * Both extractors record an import type's module on the reference itself, so
+ * the resolver no longer reads it back from the source text. The text reader
+ * gave up on these layouts and left the name to name matching, which took a
+ * namesake elsewhere in the project (or, for a package outside it, any
+ * project type of that name).
+ */
+describe.each([
+  { engine: 'kernel', env: {} },
+  { engine: 'wasm', env: { CODEGRAPH_KERNEL: '0' } },
+  { engine: 'kernel, native resolution checked', env: { CODEGRAPH_KERNEL_RESOLVE: 'check' } },
+])('TypeScript import types the text reader missed ($engine)', ({ env }) => {
+  async function withEngine(files: Record<string, string>, check: (cg: CodeGraph) => void): Promise<void> {
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    let cg: CodeGraph | undefined;
+    try {
+      cg = await indexed(files);
+      check(cg);
+    } finally {
+      cg?.close();
+      vi.unstubAllEnvs();
+    }
+  }
+
+  const far = [
+    '  far: import(',
+    ...Array.from({ length: 14 }, (_, i) => `    // note ${i + 1}`),
+    '    MODULE',
+    '  ).NAME;',
+  ];
+  const layouts = (module: string, name: string): string[] => [
+    'export interface Holder {',
+    ...far.map((l) => l.replace('MODULE', `"${module}"`).replace('NAME', name)),
+    `  broken: import("${module}").`,
+    `    ${name};`,
+    `  noted: import("${module}"). // the module's type`,
+    `    ${name};`,
+    `  blocked: import("${module}")./* the type */ ${name};`,
+    `  ended: import("${module}") // a note that ends */`,
+    `    .${name};`,
+    `  inner: import(/* the module,`,
+    `    // in its own words */ "${module}").${name};`,
+    `  spanning: import("${module}") /* a note`,
+    `    // inside it`,
+    `    */ .${name};`,
+    '}',
+    '',
+  ];
+  const props = ['far', 'broken', 'noted', 'blocked', 'ended', 'inner', 'spanning'];
+
+  it('reach the export of the module they name', async () => {
+    await withEngine({
+      'src/shapes.ts': 'export interface Shape { a: number }\n',
+      'src/other/shape.ts': 'export interface Shape { b: string }\n',
+      'src/use.ts': layouts('./shapes', 'Shape').join('\n'),
+    }, (cg) => {
+      for (const prop of props) expect(refs(cg, 'src/use.ts', prop), prop).toEqual(['src/shapes.ts:Shape']);
+    });
+  });
+
+  it('reach the export of the module they name after a sync, as after a full index', async () => {
+    await withEngine({
+      'src/shapes.ts': 'export interface Shape { a: number }\n',
+      'src/other/shape.ts': 'export interface Shape { b: string }\n',
+      'src/use.ts': 'export interface Holder {}\n',
+    }, () => undefined);
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    const root = roots[roots.length - 1]!;
+    let cg: CodeGraph | undefined;
+    try {
+      cg = await CodeGraph.open(root);
+      fs.writeFileSync(path.join(root, 'src/use.ts'), layouts('./shapes', 'Shape').join('\n'));
+      await cg.sync();
+      for (const prop of props) expect(refs(cg, 'src/use.ts', prop), prop).toEqual(['src/shapes.ts:Shape']);
+    } finally {
+      cg?.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('follow a namespace path written across lines', async () => {
+    await withEngine({
+      'src/ns.ts': 'export namespace Outer {\n  export interface Inner { x: number }\n}\n',
+      'src/elsewhere.ts': 'export interface Inner { y: number }\n',
+      'src/use.ts': [
+        'export const v: import("./ns").',
+        '  Outer.',
+        '  Inner = { x: 1 };',
+        'export const w: import("./ns")./* the namespace */Outer',
+        '  // and in it',
+        '  .Inner = { x: 1 };',
+        '',
+      ].join('\n'),
+    }, (cg) => {
+      expect(refs(cg, 'src/use.ts', 'v')).toEqual(['src/ns.ts:Inner']);
+      expect(refs(cg, 'src/use.ts', 'w')).toEqual(['src/ns.ts:Inner']);
+    });
+  });
+
+  it('link nothing for a package outside the project', async () => {
+    await withEngine({
+      'package.json': JSON.stringify({ name: 'app', dependencies: { lodash: '4.17.21' } }),
+      'src/dict.ts': 'export interface Dictionary<T> { [k: string]: T }\n',
+      'src/use.ts': layouts('lodash', 'Dictionary<number>').join('\n'),
+    }, (cg) => {
+      for (const prop of props) expect(refs(cg, 'src/use.ts', prop), prop).toEqual([]);
+    });
+  });
+
+  it('keep a type argument inside an import type its own module', async () => {
+    await withEngine({
+      'src/box.ts': 'export interface Box<T> { v: T }\n',
+      'src/shapes.ts': 'export interface Shape { a: number }\nexport interface Box<T> { w: T }\n',
+      'src/other/shape.ts': 'export interface Shape { b: string }\n',
+      'src/use.ts': 'export interface Holder {\n  boxed: import("./box").\n    Box<import("./shapes").\n      Shape>;\n}\n',
+    }, (cg) => {
+      expect(refs(cg, 'src/use.ts', 'boxed')).toEqual(['src/box.ts:Box', 'src/shapes.ts:Shape']);
+    });
   });
 });

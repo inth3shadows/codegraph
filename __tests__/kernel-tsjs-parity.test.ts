@@ -480,6 +480,38 @@ export const Box = () => <div data-size={THEME_TOKENS.size} />;
       .sort()).toEqual(['AuthRoutes -> LoginPage', 'Box -> THEME_TOKENS', 'Nav -> ROUTE_TABLE', 'Nav -> THEME_TOKENS']);
   });
 
+  it.each([
+    ['ts', 'typescript'], ['tsx', 'tsx'],
+  ] as const)('import types record their module and path on the reference: %s', (ext, language) => {
+    const source = [
+      'export interface Holder {',
+      '  a: import("./m").T;',
+      '  b: import("./ns").Outer.Inner;',
+      '  c: import("./ns").A.B.C<import("./n").H>;',
+      '  d: typeof import("./m");',
+      '  e: typeof import("./m").value.member;',
+      '  f: import("./m").',
+      '    T;',
+      '  g: import("./m") /* c */ . /* d */ Outer // e',
+      '    . Inner;',
+      '  h: import("./m", { with: { "resolution-mode": "import" } }).G<string>;',
+      "  i: import('./single').T;",
+      '  j: import("./esc\\u0061pe").T;',
+      '  k: import("").T;',
+      '  l: import("./é😀").Ünï.T;',
+      '  m: (import("./m").T)[] | Array<import("./m").default>;',
+      '}',
+      'export function fn(x: import("./m").P): import("./m").R { return x as never; }',
+      'export type Alias = import("./m").Outer.Inner | string;',
+      '',
+    ].join('\n');
+    for (const ending of ['\n', '\r\n']) {
+      const result = assertParity(`fixtures/import-types.${ext}`, source.replace(/\n/g, ending), language);
+      const recorded = result.unresolvedReferences.filter((r) => r.candidates?.[0] === 'import()').map((r) => r.candidates!.slice(1).join(' '));
+      expect(recorded).toEqual(expect.arrayContaining(['./m T', './ns Outer Inner', './ns A B C', './n H', './m value member', './m Outer Inner', './single T', './é😀 Ünï T', './m default']));
+    }
+  });
+
   it('torture fixture (tsx): components, stores, RTK, fn-refs, value-refs, decorators', () => {
     const file = path.join(FIXTURE_DIR, 'torture.tsx');
     assertParity('fixtures/torture.tsx', fs.readFileSync(file, 'utf8'), 'tsx');

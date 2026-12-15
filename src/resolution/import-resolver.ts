@@ -11,7 +11,6 @@ import { parse as parseJsonc } from 'jsonc-parser';
 import { readRegularFileSync } from '../file-limits';
 import { Language, LANGUAGES, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
-import { skipString } from './frameworks/object-literal';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
 import { extractLocalExportAliases } from './alias-binding';
@@ -23,6 +22,7 @@ import { ambientModuleDeclares, declaringFileAnswers, findAmbientModuleExport, f
 import { isTestFile } from '../search/query-utils';
 import { moduleReferenceKeys, moduleTail } from '../db/reference-tail';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
+import { recordedImportType } from '../extraction/import-type-record';
 import { loadWebRoot } from '../project-config';
 import { underWebRoot } from './php-web-root';
 import {
@@ -3402,11 +3402,11 @@ const TS_JS_FILE = /\.[cm]?[jt]sx?$/i;
  * `EQueryType.CLICKHOUSE` another enum's member, and outline's
  * `UnfurlResourceType.Group` the `Group` model the file imports. An import
  * type, `import("./m").A.B`, is read the same way, as a path from module m's
- * exports (`import * as ns from "./m"`), with line breaks and comments
- * inside the call or before a `.`, and import attributes (see typeQualifier
- * for the limits). undefined when the name was not written after a
- * qualifier this reads (a line break inside a qualified name), names an
- * `import X = ns.Y` alias, or names a module whose member it cannot follow;
+ * exports (`import * as ns from "./m"`), from the module and names the
+ * extractor recorded on the reference (see typeQualifier). undefined when
+ * the name was not written after a qualifier this reads (a line break
+ * inside a qualified name), names an `import X = ns.Y` alias, or names a
+ * module whose member it cannot follow;
  * null when the qualifier is a package's or a global the project doesn't
  * declare, or has no such member — so name fallbacks must not guess.
  */
@@ -3450,17 +3450,15 @@ export function resolveTsQualifiedTypeRefReference(ref: UnresolvedRef, context: 
  * own line with only spaces between. When the path starts at an import type,
  * `importType` is its module: `{names: ['Outer'], importType: './ns'}` for
  * `import("./ns").Outer.Inner`, `{names: [], importType: './m'}` for
- * `import("./m").T`. An import type may break lines and hold comments inside
- * its call and before a `.`, and a second (attributes) argument, as long as
- * its `import` starts within IMPORT_TYPE_LINES lines of the reference. Not
- * read: a line break or comment right after a `.` (`import("m").⏎ T`), a
- * `//` comment whose text holds `*\/`, and a `//` inside a block comment
- * that spans lines; each cost of the walk is linear in the reference's line,
- * so a one-line generated file with many import types costs more. Null for a name
- * written alone, after any other expression, or not where the reference puts
- * it.
+ * `import("./m").T`. That one is what the extractor recorded on the reference
+ * (import-type-record.ts), wherever the import type breaks lines or holds
+ * comments; the source is not read for it. Null for a name written alone,
+ * after any other expression (an import type the reference records nothing
+ * for included), or not where the reference puts it.
  */
 function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names: string[]; importType?: string } | null {
+  const recorded = recordedImportType(ref);
+  if (recorded) return recorded;
   const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
   const line = lines?.[ref.line - 1];
   if (!lines || !line?.startsWith(ref.referenceName, ref.column)) return null;
@@ -3471,9 +3469,6 @@ function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names:
     if (line[i] !== '.') break;
     i--;
     while (i >= 0 && (line[i] === ' ' || line[i] === '\t')) i--;
-    // `import("m").T`, or one whose import ends before a comment or an
-    // earlier line: read through the lines around it
-    if (i < 0 || line[i] === ')' || line[i] === '/') return importTypeQualifier(lines, ref);
     const end = i + 1;
     while (i >= 0 && /[\w$]/.test(line[i]!)) i--;
     const name = line.slice(i + 1, end);
@@ -3481,123 +3476,6 @@ function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names:
     names.unshift(name);
   }
   return names.length > 0 ? { names } : null;
-}
-
-/**
- * typeQualifier for a path that may start at an import type: the same walk
- * over the reference's line and the IMPORT_TYPE_LINES lines before it,
- * passing line breaks and comments. Null unless an import type heads it.
- */
-function importTypeQualifier(lines: readonly string[], ref: UnresolvedRef): { names: string[]; importType: string } | null {
-  const before = lines.slice(Math.max(0, ref.line - 1 - IMPORT_TYPE_LINES), ref.line - 1);
-  const text = [...before, lines[ref.line - 1]!].join('\n');
-  const names: string[] = [];
-  let i = text.length - lines[ref.line - 1]!.length + ref.column - 1;
-  for (;;) {
-    i = skipTriviaBack(text, i);
-    if (text[i] !== '.') return null;
-    i = skipTriviaBack(text, i - 1);
-    if (text[i] === ')') {
-      const importType = importTypeEndingAt(text, i);
-      return importType !== null ? { names, importType } : null;
-    }
-    const end = i + 1;
-    while (i >= 0 && /[\w$]/.test(text[i]!)) i--;
-    const name = text.slice(i + 1, end);
-    if (!/^[A-Za-z_$][\w$]*$/.test(name)) return null;
-    names.unshift(name);
-  }
-}
-
-/** How many lines before a reference an import type's `import` may start. */
-const IMPORT_TYPE_LINES = 12;
-
-/**
- * The index of the last code character at or before `i`, past whitespace,
- * line breaks, `/* … *\/` comments and a line's `//` comment; -1 when none.
- */
-function skipTriviaBack(text: string, i: number): number {
-  for (;;) {
-    while (i >= 0 && /\s/.test(text[i]!)) i--;
-    if (i >= 1 && text[i] === '/' && text[i - 1] === '*') {
-      const open = text.lastIndexOf('/*', i - 2);
-      if (open < 0) return -1;
-      i = open - 1;
-      continue;
-    }
-    const lineStart = text.lastIndexOf('\n', i) + 1;
-    const comment = lineCommentStart(text, lineStart, i + 1);
-    if (comment >= 0) {
-      i = comment - 1;
-      continue;
-    }
-    return i;
-  }
-}
-
-/** Where a `//` comment starts in `text[from, to)`, skipping strings and block comments; -1 when there is none. */
-function lineCommentStart(text: string, from: number, to: number): number {
-  for (let k = from; k < to; k++) {
-    const c = text[k];
-    if (c === '"' || c === "'" || c === '`') {
-      const e = skipString(text, k);
-      if (e < 0) return -1;
-      k = e;
-    } else if (c === '/' && text[k + 1] === '/') {
-      return k;
-    } else if (c === '/' && text[k + 1] === '*') {
-      const e = text.indexOf('*/', k + 2);
-      if (e < 0) return -1;
-      k = e + 1;
-    }
-  }
-  return -1;
-}
-
-/**
- * The module of the import type `import("m", …)` whose closing `)` is at
- * `text[close]`, or null when no import type ends there. Parses forward from
- * each `import` before it, so a match is a whole, well-formed call.
- */
-function importTypeEndingAt(text: string, close: number): string | null {
-  for (let at = text.lastIndexOf('import', close); at >= 0; at = at === 0 ? -1 : text.lastIndexOf('import', at - 1)) {
-    if (at > 0 && /[\w$.]/.test(text[at - 1]!)) continue;
-    const call = parseImportCall(text, at + 'import'.length);
-    if (call && call.close === close) return call.source;
-  }
-  return null;
-}
-
-/** After `import` at `i`: `( "m" [, …] )`, as its module and the index of its `)`; null otherwise. */
-function parseImportCall(text: string, i: number): { source: string; close: number } | null {
-  const skip = (j: number): number => {
-    for (;;) {
-      while (j < text.length && /\s/.test(text[j]!)) j++;
-      if (text.startsWith('//', j)) { const e = text.indexOf('\n', j); j = e < 0 ? text.length : e; continue; }
-      if (text.startsWith('/*', j)) { const e = text.indexOf('*/', j + 2); if (e < 0) return text.length; j = e + 2; continue; }
-      return j;
-    }
-  };
-  let j = skip(i);
-  if (text[j] !== '(') return null;
-  j = skip(j + 1);
-  if (text[j] !== '"' && text[j] !== "'") return null;
-  const end = skipString(text, j);
-  if (end < 0) return null;
-  const source = text.slice(j + 1, end);
-  if (!source || /[\\\n]/.test(source)) return null;
-  // the rest of the arguments, to the `)` that closes the call
-  let depth = 0;
-  for (let k = end + 1; k < text.length; k++) {
-    const c = text[k]!;
-    if (c === '"' || c === "'" || c === '`') { const e = skipString(text, k); if (e < 0) return null; k = e; continue; }
-    if (text.startsWith('//', k)) { const e = text.indexOf('\n', k); if (e < 0) return null; k = e; continue; }
-    if (text.startsWith('/*', k)) { const e = text.indexOf('*/', k + 2); if (e < 0) return null; k = e + 1; continue; }
-    if (c === '(' || c === '{' || c === '[') depth++;
-    else if (c === '}' || c === ']') depth--;
-    else if (c === ')') { if (depth === 0) return { source, close: k }; depth--; }
-  }
-  return null;
 }
 
 /**

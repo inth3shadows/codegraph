@@ -63,6 +63,7 @@ import { synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
+import { resolverCandidates } from '../extraction/import-type-record';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
@@ -1520,6 +1521,7 @@ export class ReferenceResolver {
       filePath: ref.filePath || this.getFilePathFromNodeId(ref.fromNodeId),
       language: ref.language || this.getLanguageFromNodeId(ref.fromNodeId),
       rowId: ref.rowId,
+      ...resolverCandidates(ref),
     }));
 
     const total = refs.length;
@@ -2799,6 +2801,7 @@ export class ReferenceResolver {
         filePath: raw.filePath || this.getFilePathFromNodeId(raw.fromNodeId),
         language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
         rowId: raw.rowId,
+        ...resolverCandidates(raw),
       };
       const result = this.resolveOneTimed(ref);
       if (result) {
@@ -2919,6 +2922,7 @@ export class ReferenceResolver {
         filePath: raw.filePath || this.getFilePathFromNodeId(raw.fromNodeId),
         language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
         rowId: raw.rowId,
+        ...resolverCandidates(raw),
       };
       const result = this.resolveOneTimed(ref);
       if (result) {
@@ -3974,6 +3978,7 @@ export class ReferenceResolver {
         filePath: reference.filePath || this.getFilePathFromNodeId(reference.fromNodeId),
         language,
         rowId: reference.rowId,
+        ...resolverCandidates(reference),
       };
       const name = ref.referenceName;
       if (names.has(name.slice(name.lastIndexOf('/') + 1))) return true;
