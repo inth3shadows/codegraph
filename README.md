@@ -61,6 +61,9 @@
 > - **A Python class a function declares is what that function's calls reach.** `UserSchema()` in a
 >   test that declares `class UserSchema` builds that class, not the module's import, and a method it
 >   declares links the right test's class (fork fix for upstream #3723, PR #3805).
+> - **A Java `new Outer.Inner(...)` builds Outer's Inner.** It now links the `Inner` that `Outer`
+>   declares or inherits, not another class named `Inner` in the package, an import or another
+>   type (fork fix for upstream #3722, PR #3806).
 > - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
 >   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
 >   to an unrelated project `useForm` the file never imports. A name that could be a project alias
