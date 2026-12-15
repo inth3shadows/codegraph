@@ -4808,6 +4808,18 @@ interface JavaNameRead {
   qualifiers: string[];
   /** What is written right before this very reference, when its column is on the name. */
   written: string | null;
+  /**
+   * What a construction writes before the name, read from its `new`: `Eval` in
+   * `new Eval.Attribute(key)`, `c.Eval` in `new c.Eval.Attribute(key)`. Null
+   * for a bare `new Attribute(key)` and for any other reference (#3722).
+   */
+  newQualifier: string | null;
+  /**
+   * The ids of the member types `new <newQualifier>.<name>` can build, read
+   * once a candidate needs them; null when the qualifier is no project type
+   * (a package, or a type outside the project).
+   */
+  newTargets?: Set<string> | null;
   /** Whether a type of the name is nested in `written`, read when a nested candidate needs it. */
   nestedThere?: boolean;
   /** The types around the reference, read when a nested candidate needs them. */
@@ -4823,6 +4835,20 @@ const JAVA_INNER_NEW_OF = /^([^\0]*)\0[\s\S]*?\.\s*new\s+\1\b/;
 const JAVA_QUALIFIER_BEFORE = /([A-Za-z_$][\w$.]*)\s*\.\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*$/;
 /** What's written before the name: group 2. (A type annotation may sit between: jsoup's `Range.@Nullable Spans`.) */
 const JAVA_QUALIFIER_OF = /^([^\0]*)\0[\s\S]*?([A-Za-z_$][\w$.]*)\s*\.\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*\1\b/;
+
+/**
+ * A construction's type as written from its `new`, type annotations allowed
+ * before any part: group 1 is what precedes the last name (with its dots),
+ * group 2 the last name. A type argument list ends it (`new Outer.Inner<T>(`).
+ */
+const JAVA_NEW_QUALIFIED = /^new\s+(?:@[\w.]+(?:\([^)]*\))?\s+)*((?:[A-Za-z_$][\w$]*\s*\.\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*)+)([A-Za-z_$][\w$]*)/;
+
+/** What `new Q.Name(` writes before `name` at `column`, as `Q` with no spaces or annotations; null when nothing is. */
+function javaNewQualifier(line: string, column: number, name: string): string | null {
+  const m = JAVA_NEW_QUALIFIED.exec(line.slice(column, column + 400));
+  if (!m || m[2] !== name) return null;
+  return m[1]!.replace(/@[\w.]+(?:\([^)]*\))?\s+/g, '').replace(/\s+/g, '').replace(/\.$/, '');
+}
 
 function javaQualifiersOf(line: string, name: string): string[] {
   const found: string[] = [];
@@ -4842,6 +4868,7 @@ function javaNameRead(ref: UnresolvedRef, context: ResolutionContext): JavaNameR
     innerNew: JAVA_INNER_NEW_OF.test(`${name}\0${line}`),
     qualifiers: javaQualifiersOf(line, name),
     written: line.startsWith(name, ref.column) ? JAVA_QUALIFIER_BEFORE.exec(line.slice(Math.max(0, ref.column - 240), ref.column))?.[1] ?? null : null,
+    newQualifier: ref.referenceKind === 'instantiates' && ref.column !== undefined ? javaNewQualifier(line, ref.column, name) : null,
   };
   lastJavaNameRead = { ref, context, read };
   return read;
@@ -4895,6 +4922,16 @@ function isJavaTypeVisible(candidate: Node, ref: UnresolvedRef, context: Resolut
   const named = javaNameRead(ref, context);
   const { innerNew, qualifiers, written } = named;
   if (innerNew) return true;
+  // `new Q.Name(…)` builds the member type `Name` of the type `Q` means where
+  // it is written (its own, else the nearest supertype's that declares one),
+  // or the top-level `Name` of package `Q`: never a type the line merely has
+  // in reach. jsoup's `new Evaluator.Tag("title")` is no `org.jsoup.parser.Tag` (#3722).
+  if (named.newQualifier !== null) {
+    if (named.newTargets === undefined) named.newTargets = javaNewTargets(ref, named.newQualifier, context);
+    return named.newTargets !== null
+      ? named.newTargets.has(candidate.id)
+      : `.${fqn}`.endsWith(`.${named.newQualifier}.${ref.referenceName}`);
+  }
   // Nested only inside a type the file declares; a class local to a method is
   // the lexical rule's to judge.
   const ownerQn = segs.slice(0, -1).join('::');
@@ -4977,6 +5014,177 @@ function javaQualifiedReceiverType(written: string, context: ResolutionContext):
   const qn = `${segs.slice(0, first).join('.')}::${segs.slice(first).join('::')}`;
   const types = context.getNodesByQualifiedName(qn).filter((n) => n.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(n.kind));
   return types.length === 1 ? types[0] : undefined;
+}
+
+/**
+ * What a Java construction writes before its type's name (`Eval` in `new
+ * Eval.Attribute(key)`), or null for a bare one or any other reference. An
+ * import of the bare name says nothing of a name written through a qualifier.
+ */
+export function javaConstructionQualifier(ref: UnresolvedRef, context: ResolutionContext): string | null {
+  if (ref.language !== 'java' || ref.referenceKind !== 'instantiates' || !/^[A-Za-z_$][\w$]*$/.test(ref.referenceName)) return null;
+  return javaNameRead(ref, context).newQualifier;
+}
+
+const isJavaType = (n: Node): boolean => n.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(n.kind);
+
+/** A Java type's fully qualified name, package and nesting dotted: `c.Eval.Attribute` for `c::Eval::Attribute`. */
+function javaDottedFqn(n: Node, context: ResolutionContext): string {
+  const pkg = javaFileScope(n.filePath, context).pkg;
+  const segs = n.qualifiedName.split('::');
+  return [pkg, ...(pkg && segs[0] === pkg ? segs.slice(1) : segs)].filter((p) => p !== '').join('.');
+}
+
+/** Each node once, in order. */
+function uniqueNodes(nodes: Node[]): Node[] {
+  const seen = new Set<string>();
+  return nodes.filter((n) => !seen.has(n.id) && (seen.add(n.id), true));
+}
+
+/**
+ * The member types named `name` of the Java type `owner`, the way javac finds
+ * one: its own, else those of its nearest supertypes that declare one, a
+ * nearer one hiding a farther one (`Sub extends Mid extends Eval`, Mid's and
+ * Eval's `Attribute`: Mid's). Supertypes are the ones each header's file can
+ * see. Empty when no project type on the way declares one.
+ */
+function javaMemberTypesNearest(owner: Node, name: string, context: ResolutionContext): Node[] {
+  const seen = new Set<string>([owner.id]);
+  let level = [owner];
+  for (let depth = 0; level.length > 0 && depth < 16; depth++) {
+    const found = level.flatMap((t) => context.getNodesByQualifiedName(`${t.qualifiedName}::${name}`)
+      .filter((n) => isJavaType(n) && n.filePath === t.filePath));
+    if (found.length > 0) return uniqueNodes(found);
+    const next: Node[] = [];
+    for (const t of level) {
+      for (const s of javaSupertypesInReach(t, context)) {
+        if (seen.has(s.id)) continue;
+        seen.add(s.id);
+        next.push(s);
+      }
+    }
+    level = next;
+  }
+  return [];
+}
+
+/** The supertypes a Java type's own header writes, as written (`c.Eval`, `Base`), type arguments and annotations dropped. */
+function javaHeaderSupertypesWritten(decl: Node, context: ResolutionContext): string[] {
+  const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
+  let header = '';
+  for (let i = decl.startLine - 1; i < Math.min(lines.length, decl.startLine + 6) && !header.includes('{'); i++) header += `${lines[i] ?? ''} `;
+  const list = /\b(?:extends|implements)\b([^{]*)/.exec(header.split('{')[0]!)?.[1] ?? '';
+  const written: string[] = [];
+  for (const part of list.replace(/<[^<>]*(?:<[^<>]*>[^<>]*)*>/g, '').replace(/@[\w.]+(?:\([^)]*\))?/g, ' ').split(/,|\bimplements\b|\bextends\b/)) {
+    const name = part.replace(/\s+/g, '');
+    if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(name)) written.push(name);
+  }
+  return written;
+}
+
+/**
+ * The project types a Java type's header names as supertypes, only those its
+ * own file can see: a name written with its package is that type exactly; a
+ * simple name is a type of the header's file, else the single-type import of
+ * that name (one of a type outside the project hides the package's), else the
+ * header's package's, else an on-demand import's. Never every type of the
+ * name: `Sub extends Base` under `import org.lib.Base` inherits nothing of an
+ * unrelated project `Base` (#3722).
+ */
+function javaSupertypesInReach(decl: Node, context: ResolutionContext): Node[] {
+  const here = javaFileScope(decl.filePath, context);
+  const out: Node[] = [];
+  for (const w of javaHeaderSupertypesWritten(decl, context)) {
+    const segs = w.split('.');
+    const last = segs[segs.length - 1]!;
+    const named = context.getNodesByName(last).filter((n) => isJavaType(n) && n.id !== decl.id);
+    if (segs.length > 1) {
+      // `extends c.Eval` (a package) or `extends Outer.Inner` (a type in reach, then its member).
+      const exact = named.filter((n) => javaDottedFqn(n, context) === w);
+      if (exact.length > 0) { out.push(...exact); continue; }
+      const heads = javaSimpleTypeInReach(segs[0]!, decl.filePath, here, context);
+      for (const h of heads) {
+        const fqn = `${javaDottedFqn(h, context)}.${segs.slice(1).join('.')}`;
+        out.push(...named.filter((n) => javaDottedFqn(n, context) === fqn));
+      }
+      continue;
+    }
+    out.push(...javaSimpleTypeInReach(w, decl.filePath, here, context));
+  }
+  return uniqueNodes(out);
+}
+
+/** A simple Java type name as `filePath` sees it at its top level (see javaSupertypesInReach): its own types, a single-type import, its package, an on-demand import. */
+function javaSimpleTypeInReach(name: string, filePath: string, here: { pkg: string; single: Set<string>; demand: Set<string> }, context: ResolutionContext): Node[] {
+  const named = context.getNodesByName(name).filter(isJavaType);
+  const own = named.filter((n) => n.filePath === filePath);
+  if (own.length > 0) return own;
+  const imports = [...here.single].filter((fqn) => fqn === name || fqn.endsWith(`.${name}`));
+  if (imports.length > 0) return named.filter((n) => imports.includes(javaDottedFqn(n, context)));
+  const pkgOf = (n: Node): string => javaFileScope(n.filePath, context).pkg;
+  const topLevel = named.filter((n) => javaDottedFqn(n, context) === (pkgOf(n) ? `${pkgOf(n)}.${name}` : name));
+  const local = topLevel.filter((n) => pkgOf(n) === here.pkg);
+  if (local.length > 0) return local;
+  return named.filter((n) => {
+    const fqn = javaDottedFqn(n, context);
+    return here.demand.has(fqn.slice(0, fqn.lastIndexOf('.')));
+  });
+}
+
+/**
+ * The project's Java types a simple type name means at `ref`, in javac's
+ * order: a member type (own or inherited) of a type around the reference,
+ * innermost first; a top-level type of the file; a single-type import; a
+ * top-level type of the file's package; an on-demand import. Empty when none.
+ */
+function javaTypesNamedAt(name: string, ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  const around = nodesAroundLine(context, ref.filePath, ref.line)
+    .filter((p) => isJavaType(p) && p.startLine <= ref.line && p.endLine >= ref.line)
+    .sort((a, b) => (b.startLine - a.startLine) || (a.endLine - b.endLine));
+  for (const e of around) {
+    const members = javaMemberTypesNearest(e, name, context);
+    if (members.length > 0) return members;
+  }
+  const all = context.getNodesByName(name).filter(isJavaType);
+  if (all.length === 0) return [];
+  const pkgOf = (n: Node): string => javaFileScope(n.filePath, context).pkg;
+  const topLevel = all.filter((n) => javaDottedFqn(n, context) === (pkgOf(n) ? `${pkgOf(n)}.${name}` : name));
+  const own = topLevel.filter((n) => n.filePath === ref.filePath);
+  if (own.length > 0) return own;
+  const here = javaFileScope(ref.filePath, context);
+  const imported = all.filter((n) => here.single.has(javaDottedFqn(n, context)));
+  if (imported.length > 0) return imported;
+  const local = topLevel.filter((n) => pkgOf(n) === here.pkg);
+  if (local.length > 0) return local;
+  return all.filter((n) => {
+    const fqn = javaDottedFqn(n, context);
+    return here.demand.has(fqn.slice(0, fqn.lastIndexOf('.')));
+  });
+}
+
+/**
+ * The ids of the project types `new <qualifier>.<ref name>(…)` builds: the
+ * qualifier is read as javac reads it (its first name as a type in scope at
+ * the reference, else a package prefix ending in a type, `c.Eval`), each later
+ * name as a member type of the one before, and the constructed name as a
+ * member type of the last, nearest first. Null when the qualifier is no
+ * project type: a package (`new a.Attribute()`), or a type outside the project.
+ */
+function javaNewTargets(ref: UnresolvedRef, qualifier: string, context: ResolutionContext): Set<string> | null {
+  const segs = qualifier.split('.');
+  let types = javaTypesNamedAt(segs[0]!, ref, context);
+  let next = 1;
+  for (let k = 1; types.length === 0 && k <= segs.length; k++) {
+    const prefix = segs.slice(0, k).join('.');
+    types = context.getNodesByName(segs[k - 1]!).filter((n) => isJavaType(n) && javaDottedFqn(n, context) === prefix);
+    next = k;
+  }
+  if (types.length === 0) return null;
+  for (const seg of [...segs.slice(next), ref.referenceName]) {
+    types = uniqueNodes(types.flatMap((t) => javaMemberTypesNearest(t, seg, context)));
+    if (types.length === 0) break;
+  }
+  return new Set(types.map((t) => t.id));
 }
 
 /** Whether a type of `ref`'s name is nested in the type `qualifier` ends in. */
