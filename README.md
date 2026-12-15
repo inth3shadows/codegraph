@@ -69,6 +69,9 @@
 >   import of the same name (fork fix for fork #42, PR #46).
 > - **A JavaScript template takes a bare `\u` or `\x`.** ``String.raw`\usepackage{x}` `` in a `.js` or
 >   `.jsx` file parses as it does in TypeScript, so the tag is recorded as a call (fork fix for fork #23, PR #47).
+> - **An import type links its own module.** `import("./m").A.B` links `m`'s `B` however it is laid out
+>   (a line break or comment after the `.`, a one-line `.d.ts`), and a large one-line `.d.ts` indexes in
+>   time proportional to its size; re-index TypeScript projects (fork fix for fork #42, PR #48).
 > - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
 >   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
 >   to an unrelated project `useForm` the file never imports. A name that could be a project alias
