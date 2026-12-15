@@ -9520,7 +9520,7 @@ export class TreeSitterExtractor {
     // as any others.
     if (node.type === 'import_type') {
       const quoted = node.namedChildren.find((c: SyntaxNode) => c.type === 'string');
-      const module = quoted ? importTypeModule(getNodeText(quoted, this.source)) : null;
+      const module = quoted ? importTypeModule(quoted.hasError ? null : getNodeText(quoted, this.source)) : null;
       for (const child of node.namedChildren) {
         if (module !== null && child.type === 'type_identifier') {
           this.extractTypeRefsFromSubtree(child, fromNodeId, { module, qualifier: [] });

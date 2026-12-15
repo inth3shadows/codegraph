@@ -512,6 +512,26 @@ export const Box = () => <div data-size={THEME_TOKENS.size} />;
     }
   });
 
+  it.each([
+    ['unterminated, ended by a line break', 'export type A = import("./mod\n).T;\nexport type Z = 1;\n'],
+    ['unterminated at the end of the file, after a character of two bytes', 'export type B = import("./é'],
+    ['unterminated after a character of four bytes', 'export type C = import("./😀).T;'],
+    ['closed by the other quote', 'export type D = import(\'./m").T;\n'],
+  ])('an import type whose string is not closed records no module, alike in both engines: %s', (_label, source) => {
+    for (const [ext, language] of [['ts', 'typescript'], ['tsx', 'tsx']] as const) {
+      const filePath = `fixtures/unterminated.${ext}`;
+      const text = `export function f() {}\nexport class K { m() { f(); } }\n${source}`;
+      // A parse error beside text that is not ASCII is the wasm engine's to
+      // read (the kernel defers it, by design); otherwise the two agree.
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      delete process.env.CODEGRAPH_KERNEL;
+      const deferred = tryKernelExtract(filePath, text, language) === null;
+      expect(deferred, filePath).toBe(/[^\x00-\x7f]/.test(source));
+      const result = deferred ? extractFromSource(filePath, text, language) : assertParity(filePath, text, language);
+      expect(result.unresolvedReferences.filter((r) => r.candidates?.[0] === 'import()').map((r) => r.candidates)).toEqual([]);
+    }
+  });
+
   it('torture fixture (tsx): components, stores, RTK, fn-refs, value-refs, decorators', () => {
     const file = path.join(FIXTURE_DIR, 'torture.tsx');
     assertParity('fixtures/torture.tsx', fs.readFileSync(file, 'utf8'), 'tsx');

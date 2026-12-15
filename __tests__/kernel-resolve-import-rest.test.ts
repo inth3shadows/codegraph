@@ -1435,7 +1435,7 @@ run("the rest of the import resolver: the Python configuration, the Kotlin facad
     expect(resolveTsQualifiedTypeRefReference(r, ctx)).toBeUndefined();
   });
 
-  it('a qualified type is read through the names written before it: a digit starts no name, an expression ends the chain', async () => {
+  it('a qualified type is read through the names written before it: a digit starts no name, a call ends the chain and links nothing', async () => {
     const files: Record<string, string> = { 'src/u.ts': 'let a: 1.T;\nlet b: f().A.T;\n' };
     const ctx = bound(plainContext({
       readFile: ((f: string) => files[f] ?? null) as never,
@@ -1445,10 +1445,11 @@ run("the rest of the import resolver: the Python configuration, the Kotlin facad
     const first = ref({ referenceName: 'T', referenceKind: 'references', filePath: 'src/u.ts', language: 'typescript', line: 1, column: 'let a: 1.'.length });
     const second = ref({ referenceName: 'T', referenceKind: 'references', filePath: 'src/u.ts', language: 'typescript', line: 2, column: 'let b: f().A.'.length });
     expect(resolveTsQualifiedTypeRefReference(first, ctx)).toBeUndefined();
-    expect(resolveTsQualifiedTypeRefReference(second, ctx)).toBeUndefined();
+    // A type is written after a `)` only through an import type, whose module
+    // the reference records at extraction: one that records none (an index
+    // built before the record) links nothing rather than a namesake.
+    expect(resolveTsQualifiedTypeRefReference(second, ctx)).toBeNull();
     await checkedBound('resolveTsQualifiedTypeRef', () => resolveTsQualifiedTypeRef(first, ctx), () => resolveTsQualifiedTypeRefReference(first, ctx));
-    // An import type's module is recorded on the reference at extraction, so a
-    // name after a `)` that records none ends the chain in the kernel too.
     await checkedBound('resolveTsQualifiedTypeRef', () => resolveTsQualifiedTypeRef(second, ctx), () => resolveTsQualifiedTypeRefReference(second, ctx));
   });
 

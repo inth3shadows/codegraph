@@ -2751,7 +2751,7 @@ impl<'t> Walker<'t> {
         // arguments are read as any others.
         if node.kind() == "import_type" {
             let quoted = node.named_children(&mut node.walk()).find(|c| c.kind() == "string");
-            let module = quoted.and_then(|q| import_type_module(self.text(q)));
+            let module = quoted.filter(|q| !q.has_error()).and_then(|q| import_type_module(self.text(q)));
             for c in node.named_children(&mut node.walk()) {
                 match (&module, c.kind()) {
                     (Some(m), "type_identifier") => self.extract_type_refs_in(c, from_row, Some((m.as_str(), &[] as &[String]))),
@@ -2794,11 +2794,15 @@ impl<'t> Walker<'t> {
 /// `IMPORT_TYPE_MARK` (import-type-record.ts).
 pub const IMPORT_TYPE_MARK: &str = "import()";
 
-/// importTypeModule: the module a quoted `string` names; None for an empty
-/// one, or one holding a backslash, a line break or a NUL.
+/// importTypeModule: the module a quoted `string` names; None for one not
+/// closed by the quote it opens with (an unterminated string), an empty one,
+/// or one holding a backslash, a line break or a NUL. The caller skips a
+/// string node the parser marked as holding an error.
 fn import_type_module(quoted: &str) -> Option<String> {
-    // The node's text starts and ends with its quote, one byte each.
-    if quoted.len() < 2 {
+    let b = quoted.as_bytes();
+    // Both ends are an ASCII quote, one byte each, so the slice is on char
+    // boundaries.
+    if b.len() < 2 || !matches!(b[0], b'"' | b'\'') || b[b.len() - 1] != b[0] {
         return None;
     }
     let module = &quoted[1..quoted.len() - 1];
@@ -2996,5 +3000,25 @@ fn keeps_bare_receiver(node: Node<'_>, src: &str) -> bool {
         "this" | "super" => true,
         "identifier" => &src[cur.byte_range()] == "window",
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod import_type_tests {
+    use super::import_type_module;
+
+    #[test]
+    fn import_type_modules() {
+        assert_eq!(import_type_module("\"./m\"").as_deref(), Some("./m"));
+        assert_eq!(import_type_module("'./é'").as_deref(), Some("./é"));
+        // Not closed by its own quote: an unterminated string ends wherever
+        // the parser can end it, after a character of two or four bytes too.
+        assert_eq!(import_type_module("\"./mod"), None);
+        assert_eq!(import_type_module("\"./é"), None);
+        assert_eq!(import_type_module("\"./😀"), None);
+        assert_eq!(import_type_module("'./m\""), None);
+        assert_eq!(import_type_module("\"\""), None);
+        assert_eq!(import_type_module("\""), None);
+        assert_eq!(import_type_module("\"a\\\"b\""), None);
     }
 }

@@ -16,11 +16,15 @@ export const IMPORT_TYPE_MARK = 'import()';
 
 /**
  * The module an import type's `string` names, or null when it is no plain
- * module name: empty, or holding a backslash (an escape), a line break or a
- * NUL (the kernel joins a list on NUL).
+ * module name: not closed by the quote it opens with (an unterminated string,
+ * which the parser ends wherever it can), empty, or holding a backslash (an
+ * escape), a line break or a NUL (the kernel joins a list on NUL). The caller
+ * passes null for a string node the parser marked as holding an error.
  */
-export function importTypeModule(quoted: string): string | null {
-  if (quoted.length < 2) return null;
+export function importTypeModule(quoted: string | null): string | null {
+  if (quoted === null || quoted.length < 2) return null;
+  const quote = quoted[0];
+  if ((quote !== '"' && quote !== "'") || quoted[quoted.length - 1] !== quote) return null;
   const module = quoted.slice(1, -1);
   return module && !/[\\\n\r\0]/.test(module) ? module : null;
 }

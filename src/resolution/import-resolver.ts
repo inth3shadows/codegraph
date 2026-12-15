@@ -3403,7 +3403,8 @@ const TS_JS_FILE = /\.[cm]?[jt]sx?$/i;
  * `UnfurlResourceType.Group` the `Group` model the file imports. An import
  * type, `import("./m").A.B`, is read the same way, as a path from module m's
  * exports (`import * as ns from "./m"`), from the module and names the
- * extractor recorded on the reference (see typeQualifier). undefined when
+ * extractor recorded on the reference (see typeQualifier); one it records
+ * nothing for (an index built before the record) links nothing. undefined when
  * the name was not written after a qualifier this reads (a line break
  * inside a qualified name), names an `import X = ns.Y` alias, or names a
  * module whose member it cannot follow;
@@ -3413,6 +3414,7 @@ const TS_JS_FILE = /\.[cm]?[jt]sx?$/i;
 export function resolveTsQualifiedTypeRefReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   if (ref.referenceKind !== 'references' || !ESM_IMPORT_LANGUAGES.has(ref.language) || !TS_JS_FILE.test(ref.filePath)) return undefined;
   const qualifier = typeQualifier(ref, context);
+  if (qualifier === UNRECORDED_IMPORT_TYPE) return null;
   if (!qualifier) return undefined;
   if (qualifier.importType !== undefined) {
     // `import("m").A.B`: the path starts at module m's exports, as through
@@ -3444,6 +3446,9 @@ export function resolveTsQualifiedTypeRefReference(ref: UnresolvedRef, context: 
   return target ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: imp ? 'import' : 'qualified-name' } : null;
 }
 
+/** typeQualifier's answer for an import type the reference records nothing for. */
+const UNRECORDED_IMPORT_TYPE = 'unrecorded import type';
+
 /**
  * The names a type's last name was written after, first to last: `['React']`
  * for `React.ReactNode`, `['a', 'b']` for `a.b.C`, written on the reference's
@@ -3452,11 +3457,14 @@ export function resolveTsQualifiedTypeRefReference(ref: UnresolvedRef, context: 
  * `import("./ns").Outer.Inner`, `{names: [], importType: './m'}` for
  * `import("./m").T`. That one is what the extractor recorded on the reference
  * (import-type-record.ts), wherever the import type breaks lines or holds
- * comments; the source is not read for it. Null for a name written alone,
- * after any other expression (an import type the reference records nothing
- * for included), or not where the reference puts it.
+ * comments; the source is not read for it. UNRECORDED_IMPORT_TYPE for a name
+ * written after a `)` on its line with no record: an import type the
+ * extractor that stored the reference did not record (an engine older than
+ * the record, or a sync's reference rebuilt from an edge without it), which
+ * the name alone must not guess at. Null for a name written alone, after any
+ * other expression, or not where the reference puts it.
  */
-function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names: string[]; importType?: string } | null {
+function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names: string[]; importType?: string } | typeof UNRECORDED_IMPORT_TYPE | null {
   const recorded = recordedImportType(ref);
   if (recorded) return recorded;
   const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
@@ -3469,6 +3477,7 @@ function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names:
     if (line[i] !== '.') break;
     i--;
     while (i >= 0 && (line[i] === ' ' || line[i] === '\t')) i--;
+    if (line[i] === ')') return UNRECORDED_IMPORT_TYPE;
     const end = i + 1;
     while (i >= 0 && /[\w$]/.test(line[i]!)) i--;
     const name = line.slice(i + 1, end);

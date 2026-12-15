@@ -392,6 +392,111 @@ describe.each([
     }
   });
 
+  /** `references` edges of `name` in `file`: target, and how and how surely each resolved. */
+  function edgesOf(cg: CodeGraph, file: string, name: string): string[] {
+    const from = cg.searchNodes(name, { limit: 50 }).map((r) => r.node).filter((n) => n.name === name && n.filePath === file);
+    return from
+      .flatMap((n) => cg.getCallees(n.id))
+      .filter((r) => r.edge.kind === 'references')
+      .map((r) => `${r.node.filePath}:${r.node.name} ${String(r.edge.metadata?.resolvedBy)} ${String(r.edge.metadata?.confidence)}`)
+      .sort();
+  }
+
+  /**
+   * Index `files`, then for each step write its files and sync. After each
+   * step the graph `look` reads must equal a full index of the same files;
+   * `check` gets the synced answer too.
+   */
+  async function synced(
+    files: Record<string, string>,
+    steps: Array<Record<string, string | null>>,
+    look: (cg: CodeGraph) => string[],
+    check: (got: string[], step: number) => void,
+  ): Promise<void> {
+    // A full index of the files as each step leaves them.
+    const full: string[][] = [];
+    let current: Record<string, string> = { ...files };
+    for (const step of steps) {
+      current = { ...current };
+      for (const [rel, content] of Object.entries(step)) {
+        if (content === null) delete current[rel];
+        else current[rel] = content;
+      }
+      await withEngine(current, (cg) => void full.push(look(cg)));
+    }
+    await withEngine(files, (cg) => check(look(cg), -1));
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    const root = roots[roots.length - 1]!;
+    let cg: CodeGraph | undefined;
+    try {
+      cg = await CodeGraph.open(root);
+      for (const [k, step] of steps.entries()) {
+        for (const [rel, content] of Object.entries(step)) {
+          if (content === null) fs.rmSync(path.join(root, rel));
+          else fs.writeFileSync(path.join(root, rel), content);
+        }
+        await cg.sync();
+        const got = look(cg);
+        expect(got, `step ${k}: sync against a full index`).toEqual(full[k]);
+        check(got, k);
+      }
+    } finally {
+      cg?.close();
+      vi.unstubAllEnvs();
+    }
+  }
+
+  it('keep the module they name when its type is removed and put back, as a full index does', async () => {
+    const withB = 'export namespace A { export interface B { b: 1 } }\n';
+    const files = {
+      'src/m.ts': withB,
+      'src/n.ts': 'export interface B { wrong: 1 }\n',
+      'src/use.ts': 'export type U2 = import("./m").A.B;\n',
+    };
+    const full = 'src/m.ts:B import 0.9';
+    // Moved, removed, put back, its file deleted, put back. (With the module
+    // deleted, a full index takes n.ts's B by name: an import type of a
+    // module the project lacks is left to name matching, as before.)
+    const want: Array<string[] | undefined> = [[full], [], [full], undefined, [full]];
+    await synced(files, [
+      { 'src/m.ts': '// shift\nexport namespace A { export interface B { b: 1; c: 2 } }\n' },
+      { 'src/m.ts': 'export namespace A { }\n' },
+      { 'src/m.ts': withB },
+      { 'src/m.ts': null },
+      { 'src/m.ts': withB },
+    ], (cg) => edgesOf(cg, 'src/use.ts', 'U2'), (got, step) => {
+      const wanted = step < 0 ? [full] : want[step];
+      if (wanted) expect(got, `step ${step}`).toEqual(wanted);
+    });
+  });
+
+  it('link nothing by name for an import type its reference records no module for (an index built before the record)', async () => {
+    const files = {
+      'package.json': JSON.stringify({ name: 'app', dependencies: { zod: '3.23.8' } }),
+      'src/use.ts': 'export type X = import("zod").ZodType;\nexport type Y = import("zod").z.ZodType;\n',
+    };
+    await withEngine(files, () => undefined);
+    const root = roots[roots.length - 1]!;
+    // What an older engine stored: the references without the record.
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(path.join(root, '.codegraph', 'codegraph.db'));
+    const cleared = db.prepare("UPDATE unresolved_refs SET candidates = NULL WHERE candidates LIKE '[\"import()\"%'").run();
+    db.close();
+    expect(Number(cleared.changes)).toBe(2);
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    let cg: CodeGraph | undefined;
+    try {
+      cg = await CodeGraph.open(root);
+      fs.writeFileSync(path.join(root, 'src/zod.ts'), 'export class ZodType {}\n');
+      await cg.sync();
+      expect(edgesOf(cg, 'src/use.ts', 'X')).toEqual([]);
+      expect(edgesOf(cg, 'src/use.ts', 'Y')).toEqual([]);
+    } finally {
+      cg?.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('follow a namespace path written across lines', async () => {
     await withEngine({
       'src/ns.ts': 'export namespace Outer {\n  export interface Inner { x: number }\n}\n',
