@@ -98,6 +98,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
 - Go: a method call through an embedded field written by its type's name, such as `e.Writer.Flush()` on a struct that embeds `*Writer`, now links the embedded type's method, as the same call through a named field already did (#3724).
 - Python: a class defined inside a function, such as a schema a pytest test declares, is now what that function's own calls reach: creating it no longer links a class of the same name the module imports, and calls to a method it declares, on a local made from it or on a new instance (`MySchema().dump()`), link that method instead of another test's class of the same name (#3723).
+- In JavaScript and JSX, a template string with a `\u` or `\x` that has no hex digits after it, like LaTeX in ``String.raw`\usepackage{x}` ``, now parses, as it already did in TypeScript. Before, the file had a parse error there and the template's tag, such as `String.raw`, was not recorded as a call. Re-index JavaScript projects after upgrading.
 
 
 ## [1.6.7] - 2026-11-30
