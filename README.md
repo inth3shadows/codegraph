@@ -64,6 +64,9 @@
 > - **A Java `new Outer.Inner(...)` builds Outer's Inner.** It now links the `Inner` that `Outer`
 >   declares or inherits, not another class named `Inner` in the package, an import or another
 >   type (fork fix for upstream #3722, PR #3806).
+> - **A `using` declaration is read like a `const`.** `using h = open(); h.close()` links the
+>   method of `h`'s type, a top-level `using` is indexed as a constant, and a `using` local shadows an
+>   import of the same name (fork fix for fork #42, PR #46).
 > - **A package nothing installs is still a package.** `import { useForm } from 'react-hook-form'`
 >   in a fresh clone (no `node_modules`, or a `package.json` that doesn't list it) no longer links
 >   to an unrelated project `useForm` the file never imports. A name that could be a project alias
