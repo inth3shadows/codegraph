@@ -68,8 +68,14 @@ const GRAMMARS: VendoredGrammar[] = [
     vendoredDir: 'codegraph-kernel/grammars/typescript',
     buildRs: '"grammars/typescript/{dialect}/src"',
     wasmSources: {
-      'tree-sitter-typescript.wasm': ['typescript/src/parser.c', 'typescript/src/scanner.c', 'common/scanner.h'],
-      'tree-sitter-tsx.wasm': ['tsx/src/parser.c', 'tsx/src/scanner.c', 'common/scanner.h'],
+      'tree-sitter-typescript.wasm': [
+        'typescript/src/parser.c', 'typescript/src/scanner.c', 'common/scanner.h',
+        'typescript/src/tree_sitter/alloc.h', 'typescript/src/tree_sitter/array.h', 'typescript/src/tree_sitter/parser.h',
+      ],
+      'tree-sitter-tsx.wasm': [
+        'tsx/src/parser.c', 'tsx/src/scanner.c', 'common/scanner.h',
+        'tsx/src/tree_sitter/alloc.h', 'tsx/src/tree_sitter/array.h', 'tsx/src/tree_sitter/parser.h',
+      ],
     },
   },
   {
@@ -87,7 +93,10 @@ const GRAMMARS: VendoredGrammar[] = [
     vendoredDir: 'codegraph-kernel/grammars/javascript',
     buildRs: '"grammars/javascript/parser.c"',
     wasmSources: {
-      'tree-sitter-javascript.wasm': ['src/parser.c', 'src/scanner.c'],
+      'tree-sitter-javascript.wasm': [
+        'src/parser.c', 'src/scanner.c',
+        'src/tree_sitter/alloc.h', 'src/tree_sitter/array.h', 'src/tree_sitter/parser.h',
+      ],
     },
   },
 ];
@@ -179,6 +188,8 @@ describe.each(GRAMMARS)('vendored grammar matches $doc', ({ doc, shipped, vendor
     // kernel-grammar-parity does not see a scanner-only change. So the doc
     // records what each wasm was built from, and that must be what is
     // vendored now: change a source and the wasm is rebuilt with it.
+    const shippedWasm = Object.keys(shipped).filter((f) => f.endsWith('.wasm')).sort();
+    expect(Object.keys(wasmSources).sort(), `every wasm in ${doc} names what it was built from`).toEqual(shippedWasm);
     const recorded = builtFrom(text);
     expect(Object.keys(recorded).sort(), `"built from" lines in ${doc}`).toEqual(Object.keys(wasmSources).sort());
     const stale: string[] = [];

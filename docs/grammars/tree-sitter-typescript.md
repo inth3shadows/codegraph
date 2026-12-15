@@ -46,8 +46,8 @@ it and its row and this line are updated together). Both wasm files are byte-ide
 the fork's npm release `tree-sitter-typescript-next` 0.25.2, whose tarball carries these same five
 files:
 
-- `tree-sitter-typescript.wasm` built from `typescript/src/parser.c` `83c7c1dc70b5062809c35d1aafc737218ab501fa5cc08f32a275a660721c3721`, `typescript/src/scanner.c` `9125013b42cb888379d9be909f1d73dfb75a37626c2cdbf4122718a2b431a6d3`, `common/scanner.h` `ce8180d07ed12e5235c8875842a751da7d13cdcd8cdd0bfe398ec044a8e6aa9f`
-- `tree-sitter-tsx.wasm` built from `tsx/src/parser.c` `1094e54097329927ec9b24827fa40d863fd352c1be2b96c48aa2ae6885cff97f`, `tsx/src/scanner.c` `d66248c9a043c34b74342c8aa6ca69904faafdd39e28bdac6c6d58217e17d4ec`, `common/scanner.h` `ce8180d07ed12e5235c8875842a751da7d13cdcd8cdd0bfe398ec044a8e6aa9f`
+- `tree-sitter-typescript.wasm` built from `typescript/src/parser.c` `83c7c1dc70b5062809c35d1aafc737218ab501fa5cc08f32a275a660721c3721`, `typescript/src/scanner.c` `9125013b42cb888379d9be909f1d73dfb75a37626c2cdbf4122718a2b431a6d3`, `common/scanner.h` `ce8180d07ed12e5235c8875842a751da7d13cdcd8cdd0bfe398ec044a8e6aa9f`, `typescript/src/tree_sitter/alloc.h` `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea`, `typescript/src/tree_sitter/array.h` `5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94`, `typescript/src/tree_sitter/parser.h` `180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2`
+- `tree-sitter-tsx.wasm` built from `tsx/src/parser.c` `1094e54097329927ec9b24827fa40d863fd352c1be2b96c48aa2ae6885cff97f`, `tsx/src/scanner.c` `d66248c9a043c34b74342c8aa6ca69904faafdd39e28bdac6c6d58217e17d4ec`, `common/scanner.h` `ce8180d07ed12e5235c8875842a751da7d13cdcd8cdd0bfe398ec044a8e6aa9f`, `tsx/src/tree_sitter/alloc.h` `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea`, `tsx/src/tree_sitter/array.h` `5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94`, `tsx/src/tree_sitter/parser.h` `180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2`
 
 ## What the base fixes (marionebl, over v0.23.2)
 

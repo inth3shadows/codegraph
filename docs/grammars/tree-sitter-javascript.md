@@ -33,7 +33,7 @@ The wasm was compiled from these sources, with these sha256 (each must equal its
 change to either C file fails `vendored-grammar-hashes.test.ts` until the wasm is rebuilt from it and
 its row and this line are updated together):
 
-- `tree-sitter-javascript.wasm` built from `src/parser.c` `71234138f744e40981d843cbcfed694d393bb1482b964fb7d0de4bcf0fe27751`, `src/scanner.c` `71c72b70ed1b144a143f8384db0c7e1e61ff1213f222f90b10e23d078dd50e06`
+- `tree-sitter-javascript.wasm` built from `src/parser.c` `71234138f744e40981d843cbcfed694d393bb1482b964fb7d0de4bcf0fe27751`, `src/scanner.c` `71c72b70ed1b144a143f8384db0c7e1e61ff1213f222f90b10e23d078dd50e06`, `src/tree_sitter/alloc.h` `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea`, `src/tree_sitter/array.h` `5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94`, `src/tree_sitter/parser.h` `180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2`
 
 The kernel keeps the tag's layout flattened, as `grammars/ruby` does: `parser.c`, `scanner.c`,
 `tree_sitter/` and `LICENSE` side by side (both C files include `tree_sitter/parser.h`, which
