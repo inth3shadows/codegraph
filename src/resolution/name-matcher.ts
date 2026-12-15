@@ -16185,6 +16185,16 @@ function jsCodeWordSites(code: string): Map<string, JsWordSites> {
     keywordEnd = keywordLength ? end : -1;
     blankSince = -1;
   }
+  // The text has its comments blanked but not its strings: a `using` written
+  // in a template's line (`  using helper = legacy`) declares nothing (fork #42).
+  if (code.includes('using')) {
+    const strings = blankStringContents(code);
+    for (const found of sites.values()) {
+      if (found.declared.some((at) => code.startsWith('using', at) && !strings.startsWith('using', at))) {
+        found.declared = found.declared.filter((at) => !code.startsWith('using', at) || strings.startsWith('using', at));
+      }
+    }
+  }
   return sites;
 }
 
@@ -16480,15 +16490,21 @@ interface LocalBindingSites {
 const LOCAL_BINDING_SITES = new WeakMap<ResolutionContext, Map<string, LocalBindingSites>>();
 const LOCAL_BINDING_SITES_KEEP = 16;
 // `using` (and `await using`) declares as `const` does (fork #42), but is also an
-// ordinary name and an English word: it counts only where a statement or a
-// `for` head starts (after `;`, a brace, `(`, a line break, a `case` or
-// `default` label's `:` or a comment's `*/`), or after `await` or `export`,
-// with a name after it on the same line and then the `=` (or a type's `:`)
-// every `using` declaration has, or a `for` head's `of`. A line of JSX text
-// (`using conn`) has none. Prose in a comment or a string is read past by the
-// readers that blank them; localBindingSites, which reads the raw text,
-// checks each one.
-const USING_KEYWORD = String.raw`(?<=(?:^|[;{}(:\r\n]|\*/|\bawait|\bexport)[ \t]*)using(?=[ \t]+[A-Za-z_$][\w$]*(?![\w$])(?:[ \t]*[=:](?!=)|[ \t]+of\b))`;
+// ordinary name and an English word, so it counts only in a declaration's
+// shape. As a statement: where one starts (after `;`, a brace, `(`, a line
+// break, a `case` or `default` label's `:` or a comment's `*/`) or after
+// `await` or `export`, with a name on the same line and then the `=` every
+// `using` declaration has (on any line), or a type's `:` with an `=` later on
+// its line. In a `for (` or `for await (` head: a name and then `of`. A line
+// of JSX or template text (`using conn`, `using conn: the pool`, `using conn
+// of the pool`) has none of these; one that reads `using conn = pool` does,
+// and is the known limit. Comments and strings are blanked before this is
+// read by every reader but two, which check each `using` site against a
+// blanked copy: localBindingSites (comments and strings, usingSitesInCode)
+// and jsCodeWordSites (strings; its text has comments blanked already).
+const USING_NAME = String.raw`[ \t]+[A-Za-z_$][\w$]*(?![\w$])`;
+const USING_KEYWORD = String.raw`(?:(?<=(?:^|[;{}(:\r\n]|\*/|\bawait|\bexport)[ \t]*)using(?=${USING_NAME}(?:\s*=(?!=)|[ \t]*:[^\r\n]*=))` +
+  String.raw`|(?<=\bfor\s*(?:await\s*)?\(\s*(?:await\s+)?)using(?=${USING_NAME}(?:[ \t]*:[^;\r\n]*?)?[ \t]+of\b))`;
 const VAR_DECL_SITE = new RegExp(String.raw`\b(?:const|let|var|${USING_KEYWORD})\s`, 'g');
 const FN_DECL_SITE = /\b(?:function|class)\s/g;
 

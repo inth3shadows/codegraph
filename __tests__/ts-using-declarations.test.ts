@@ -172,6 +172,41 @@ const FILES: Record<string, string> = {
     '  /* why */ using conn = make();\n' +
     '  conn.query();\n' +
     '}\n',
+  // A `using` whose `=` is on the next line, or with a type, declares (H1).
+  'src/split.ts':
+    "import { conn, make, Db } from './db';\n" +
+    'export function splitLine() {\n' +
+    '  using conn\n' +
+    '    = make();\n' +
+    '  conn.query();\n' +
+    '}\n' +
+    'export function typed() {\n' +
+    '  using conn: Db = make();\n' +
+    '  conn.query();\n' +
+    '}\n',
+  // JSX text that reads `using conn: …` or `using conn of …` declares nothing (H2).
+  'src/prose.tsx':
+    "import { conn } from './db';\n" +
+    'export function Typed() {\n' +
+    '  return (<div>\n' +
+    '    using conn: the pool\n' +
+    '    <b>{conn.query()}</b>\n' +
+    '  </div>);\n' +
+    '}\n' +
+    'export function Of() {\n' +
+    '  return (<div>\n' +
+    '    using conn of the pool\n' +
+    '    <b>{conn.query()}</b>\n' +
+    '  </div>);\n' +
+    '}\n',
+  // A line of a template that reads `using helper = …` declares nothing (H3).
+  'src/template.ts':
+    'export function run() {\n' +
+    '  const help = `\n' +
+    '  using helper = legacy\n' +
+    '`;\n' +
+    '  helper();\n' +
+    '}\n',
   // `using` as an ordinary name is still an ordinary name.
   'src/named.ts':
     "import { Handle } from './handle';\n" +
@@ -298,6 +333,27 @@ describe('a TypeScript or JavaScript `using` declaration', () => {
     for (const fn of ['inCase', 'inDefault', 'afterComment']) {
       expect(callsFrom(cg, 'src/labels.ts', fn), fn).toEqual(['src/db.ts::Db::query', 'src/db.ts::make']);
     }
+  });
+
+  it.each(['default', 'wasm'])('reads one whose `=` is on the next line, or with a type (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    for (const fn of ['splitLine', 'typed']) {
+      expect.soft(callsFrom(cg, 'src/split.ts', fn), fn).toEqual(['src/db.ts::Db::query', 'src/db.ts::make']);
+    }
+  });
+
+  it.each(['default', 'wasm'])('reads no declaration from JSX text with a `:` or an `of` (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    expect.soft(callsFrom(cg, 'src/prose.tsx', 'Typed'), 'Typed').toEqual(['src/db.ts::Pool::query']);
+    expect.soft(callsFrom(cg, 'src/prose.tsx', 'Of'), 'Of').toEqual(['src/db.ts::Pool::query']);
+  });
+
+  it.each(['default', 'wasm'])('reads no declaration from a line of a template (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    expect(callsFrom(cg, 'src/template.ts', 'run')).toEqual(['src/db.ts::helper']);
   });
 
   it.each(['default', 'wasm'])('records nothing for a JavaScript `using` the grammar misreads (%s)', async (backend) => {
