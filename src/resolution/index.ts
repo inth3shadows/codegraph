@@ -63,6 +63,7 @@ import { synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
+import { IMPORT_TYPE_RECORDS_KEY, recordedImportType, resolverCandidates } from '../extraction/import-type-record';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
@@ -882,6 +883,7 @@ export class ReferenceResolver {
     if (this.context) releaseKernelViews(this.context);
     this.mocklessContext = null;
     this.mocklessBase = null;
+    this.importTypeRecords = undefined;
     this.manualMocks = undefined;
     this.classExpressionFreeViews = new WeakMap();
     this.classExpressionFreeBases = new WeakMap();
@@ -1060,6 +1062,7 @@ export class ReferenceResolver {
    */
   private createContext(): ResolutionContext {
     return {
+      importTypesRecorded: () => (this.importTypeRecords ??= this.queries.getMetadata(IMPORT_TYPE_RECORDS_KEY) === '1'),
       // A C or C++ `#include` the import resolver can't place is linked by the
       // end of its path, as resolveOneInner's name matching does: protobuf's
       // `google/protobuf/descriptor.upb.h`, which two generated copies end in.
@@ -1520,6 +1523,7 @@ export class ReferenceResolver {
       filePath: ref.filePath || this.getFilePathFromNodeId(ref.fromNodeId),
       language: ref.language || this.getLanguageFromNodeId(ref.fromNodeId),
       rowId: ref.rowId,
+      ...resolverCandidates(ref),
     }));
 
     const total = refs.length;
@@ -2492,6 +2496,10 @@ export class ReferenceResolver {
           // deliberately NOT resurrected for the same reason.
           refName: ref.original.referenceName,
           ...(ref.original.referenceKind !== kind ? { refKind: ref.original.referenceKind } : {}),
+          // An import type's record (import-type-record.ts) is part of the
+          // reference too: resurrected without it, `import("./m").A.B` would
+          // be read as a name alone.
+          ...(recordedImportType(ref.original) ? { refCandidates: ref.original.candidates } : {}),
           // Uniform marker for function-as-value edges (#756), regardless of
           // which strategy resolved them (import vs matchFunctionRef) — lets
           // tooling label "callback registration" and lets validation diff
@@ -2799,6 +2807,7 @@ export class ReferenceResolver {
         filePath: raw.filePath || this.getFilePathFromNodeId(raw.fromNodeId),
         language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
         rowId: raw.rowId,
+        ...resolverCandidates(raw),
       };
       const result = this.resolveOneTimed(ref);
       if (result) {
@@ -2919,6 +2928,7 @@ export class ReferenceResolver {
         filePath: raw.filePath || this.getFilePathFromNodeId(raw.fromNodeId),
         language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
         rowId: raw.rowId,
+        ...resolverCandidates(raw),
       };
       const result = this.resolveOneTimed(ref);
       if (result) {
@@ -3974,6 +3984,7 @@ export class ReferenceResolver {
         filePath: reference.filePath || this.getFilePathFromNodeId(reference.fromNodeId),
         language,
         rowId: reference.rowId,
+        ...resolverCandidates(reference),
       };
       const name = ref.referenceName;
       if (names.has(name.slice(name.lastIndexOf('/') + 1))) return true;
@@ -4921,6 +4932,8 @@ export class ReferenceResolver {
   }
 
   /** Built on first use from `mocklessBase`; clearCaches drops it, and the memos keyed by it go with it. */
+  /** The index's IMPORT_TYPE_RECORDS_KEY, read once a pass (clearCaches drops it). */
+  private importTypeRecords: boolean | undefined;
   private mocklessContext: ResolutionContext | null = null;
   private mocklessBase: ResolutionContext | null = null;
   /** The names the project's manual mocks declare, null when it has none; read once per cache window. */

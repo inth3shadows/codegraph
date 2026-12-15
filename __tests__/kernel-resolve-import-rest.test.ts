@@ -1435,7 +1435,7 @@ run("the rest of the import resolver: the Python configuration, the Kotlin facad
     expect(resolveTsQualifiedTypeRefReference(r, ctx)).toBeUndefined();
   });
 
-  it('a qualified type is read through the names written before it: a digit starts no name, an expression ends the chain', async () => {
+  it('a qualified type is read through the names written before it: a digit starts no name, a call ends the chain and links nothing', async () => {
     const files: Record<string, string> = { 'src/u.ts': 'let a: 1.T;\nlet b: f().A.T;\n' };
     const ctx = bound(plainContext({
       readFile: ((f: string) => files[f] ?? null) as never,
@@ -1445,14 +1445,49 @@ run("the rest of the import resolver: the Python configuration, the Kotlin facad
     const first = ref({ referenceName: 'T', referenceKind: 'references', filePath: 'src/u.ts', language: 'typescript', line: 1, column: 'let a: 1.'.length });
     const second = ref({ referenceName: 'T', referenceKind: 'references', filePath: 'src/u.ts', language: 'typescript', line: 2, column: 'let b: f().A.'.length });
     expect(resolveTsQualifiedTypeRefReference(first, ctx)).toBeUndefined();
-    expect(resolveTsQualifiedTypeRefReference(second, ctx)).toBeUndefined();
+    // A type is written after a `)` only through an import type, whose module
+    // the reference records at extraction: one that records none (an index
+    // built before the record) links nothing rather than a namesake.
+    expect(resolveTsQualifiedTypeRefReference(second, ctx)).toBeNull();
     await checkedBound('resolveTsQualifiedTypeRef', () => resolveTsQualifiedTypeRef(first, ctx), () => resolveTsQualifiedTypeRefReference(first, ctx));
-    // Fork: a name written after a `)` may be an import type's, so the kernel leaves it to the reference.
-    await withEnv({ CODEGRAPH_KERNEL_RESOLVE: 'check' }, async () => {
-      resetKernelRouteCounts();
-      expect(resolveTsQualifiedTypeRef(second, ctx)).toBeUndefined();
-    });
-    expect(kernelRouteCounts().resolveTsQualifiedTypeRef).toMatchObject({ calls: 1, deferred: 1, answered: 0, differences: 0 });
+    await checkedBound('resolveTsQualifiedTypeRef', () => resolveTsQualifiedTypeRef(second, ctx), () => resolveTsQualifiedTypeRefReference(second, ctx));
+  });
+
+  it('an import type is read from the module and names the reference records, not from its line', async () => {
+    const files: Record<string, string> = {
+      'src/m.ts': 'export namespace Outer {\n  export interface Inner { x: number }\n}\nexport interface T { y: number }\n',
+      'src/u.ts': 'let a: import("./m").\n  T;\nlet b: import("./m")./* c */Outer\n  .Inner;\nlet c: import("./absent").T;\n',
+    };
+    const nodes = [
+      { id: 'i:Inner', kind: 'interface', name: 'Inner', qualifiedName: 'Outer::Inner', filePath: 'src/m.ts', language: 'typescript', startLine: 2, endLine: 2, startColumn: 2, endColumn: 38, isExported: true },
+      { id: 'n:Outer', kind: 'namespace', name: 'Outer', qualifiedName: 'Outer', filePath: 'src/m.ts', language: 'typescript', startLine: 1, endLine: 3, startColumn: 0, endColumn: 1, isExported: true },
+      { id: 'i:T', kind: 'interface', name: 'T', qualifiedName: 'T', filePath: 'src/m.ts', language: 'typescript', startLine: 4, endLine: 4, startColumn: 0, endColumn: 32, isExported: true },
+    ];
+    const ctx = bound(plainContext({
+      readFile: ((f: string) => files[f] ?? null) as never,
+      fileExists: ((f: string) => f in files) as never,
+      getAllFiles: (() => Object.keys(files)) as never,
+      getNodesByName: ((n: string) => nodes.filter((x) => x.name === n)) as never,
+      getNodesInFile: ((f: string) => nodes.filter((x) => x.filePath === f)) as never,
+      getNodesByQualifiedName: ((q: string) => nodes.filter((x) => x.qualifiedName === q)) as never,
+    }));
+    const recorded = (name: string, line: number, column: number, candidates: string[]) =>
+      ref({ referenceName: name, referenceKind: 'references', filePath: 'src/u.ts', language: 'typescript', line, column, candidates });
+    const refs = [
+      recorded('T', 2, 2, ['import()', './m', 'T']),
+      recorded('Inner', 4, 3, ['import()', './m', 'Outer', 'Inner']),
+      recorded('T', 5, 'let c: import("./absent").'.length, ['import()', './absent', 'T']),
+      // Made from another reference, with its candidates and another name: no record.
+      recorded('U', 2, 2, ['import()', './m', 'T']),
+    ];
+    const got: unknown[] = [];
+    for (const r of refs) {
+      got.push((await checkedBound('resolveTsQualifiedTypeRef', () => resolveTsQualifiedTypeRef(r, ctx), () => resolveTsQualifiedTypeRefReference(r, ctx)))?.targetNodeId);
+    }
+    // (The namespace path's answer needs more of a context than this one gives; ts-import-type-reference.test.ts
+    // follows it through a real index, in check mode.)
+    expect(got[0]).toBe('i:T');
+    expect(got[3]).toBeUndefined();
   });
 
   it('a member of a global namespace is found in the namespace its whole qualifier names, and in no other', async () => {

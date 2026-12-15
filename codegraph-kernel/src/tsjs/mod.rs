@@ -596,14 +596,20 @@ impl<'t> Walker<'t> {
     }
 
     fn push_ref(&mut self, from_row: u32, name: &str, kind_code: u8, node: Node) {
+        self.push_ref_with(from_row, name, kind_code, node, &[]);
+    }
+
+    /// push_ref with the reference's `candidates` (none when empty).
+    fn push_ref_with(&mut self, from_row: u32, name: &str, kind_code: u8, node: Node, candidates: &[String]) {
         let name_ref = self.arena.put(name);
+        let candidates = self.arena.put_list(candidates);
         self.tables.push_ref(&RefRow {
             from_idx: from_row,
             kind: kind_code,
             line: self.line_of(node),
             column: self.col_of(node),
             reference_name: name_ref,
-            candidates: NONE_STR,
+            candidates,
             from_id_str: NONE_STR,
         });
         if kind_code == edge_kind_index("imports").unwrap() {

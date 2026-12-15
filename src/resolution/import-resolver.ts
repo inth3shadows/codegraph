@@ -11,7 +11,6 @@ import { parse as parseJsonc } from 'jsonc-parser';
 import { readRegularFileSync } from '../file-limits';
 import { Language, LANGUAGES, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
-import { skipString } from './frameworks/object-literal';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
 import { extractLocalExportAliases } from './alias-binding';
@@ -23,6 +22,8 @@ import { ambientModuleDeclares, declaringFileAnswers, findAmbientModuleExport, f
 import { isTestFile } from '../search/query-utils';
 import { moduleReferenceKeys, moduleTail } from '../db/reference-tail';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
+import { recordedImportType } from '../extraction/import-type-record';
+import { skipString } from './frameworks/object-literal';
 import { loadWebRoot } from '../project-config';
 import { underWebRoot } from './php-web-root';
 import {
@@ -3402,17 +3403,20 @@ const TS_JS_FILE = /\.[cm]?[jt]sx?$/i;
  * `EQueryType.CLICKHOUSE` another enum's member, and outline's
  * `UnfurlResourceType.Group` the `Group` model the file imports. An import
  * type, `import("./m").A.B`, is read the same way, as a path from module m's
- * exports (`import * as ns from "./m"`), with line breaks and comments
- * inside the call or before a `.`, and import attributes (see typeQualifier
- * for the limits). undefined when the name was not written after a
- * qualifier this reads (a line break inside a qualified name), names an
- * `import X = ns.Y` alias, or names a module whose member it cannot follow;
+ * exports (`import * as ns from "./m"`), from the module and names the
+ * extractor recorded on the reference (see typeQualifier); on an index that
+ * records import types, a name after a `)` with no record links nothing.
+ * undefined when
+ * the name was not written after a qualifier this reads (a line break
+ * inside a qualified name), names an `import X = ns.Y` alias, or names a
+ * module whose member it cannot follow;
  * null when the qualifier is a package's or a global the project doesn't
  * declare, or has no such member — so name fallbacks must not guess.
  */
 export function resolveTsQualifiedTypeRefReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   if (ref.referenceKind !== 'references' || !ESM_IMPORT_LANGUAGES.has(ref.language) || !TS_JS_FILE.test(ref.filePath)) return undefined;
   const qualifier = typeQualifier(ref, context);
+  if (qualifier === UNRECORDED_IMPORT_TYPE) return null;
   if (!qualifier) return undefined;
   if (qualifier.importType !== undefined) {
     // `import("m").A.B`: the path starts at module m's exports, as through
@@ -3444,23 +3448,30 @@ export function resolveTsQualifiedTypeRefReference(ref: UnresolvedRef, context: 
   return target ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: imp ? 'import' : 'qualified-name' } : null;
 }
 
+/** typeQualifier's answer for an import type the reference records nothing for. */
+const UNRECORDED_IMPORT_TYPE = 'unrecorded import type';
+
 /**
  * The names a type's last name was written after, first to last: `['React']`
  * for `React.ReactNode`, `['a', 'b']` for `a.b.C`, written on the reference's
  * own line with only spaces between. When the path starts at an import type,
  * `importType` is its module: `{names: ['Outer'], importType: './ns'}` for
  * `import("./ns").Outer.Inner`, `{names: [], importType: './m'}` for
- * `import("./m").T`. An import type may break lines and hold comments inside
- * its call and before a `.`, and a second (attributes) argument, as long as
- * its `import` starts within IMPORT_TYPE_LINES lines of the reference. Not
- * read: a line break or comment right after a `.` (`import("m").⏎ T`), a
- * `//` comment whose text holds `*\/`, and a `//` inside a block comment
- * that spans lines; each cost of the walk is linear in the reference's line,
- * so a one-line generated file with many import types costs more. Null for a name
+ * `import("./m").T`. That one is what the extractor recorded on the reference
+ * (import-type-record.ts), wherever the import type breaks lines or holds
+ * comments; the source is not read for it. A reference without a record on
+ * an index built before the record (`importTypesRecorded()` false) may still
+ * be an import type: there one ending before a `)`, a comment or the line's
+ * start is read from the source, as those engines read it
+ * (importTypeQualifier). On an index that records every import type, a name
+ * after a `)` with no record is UNRECORDED_IMPORT_TYPE: no import type the
+ * extractor read, which the name alone must not guess at. Null for a name
  * written alone, after any other expression, or not where the reference puts
  * it.
  */
-function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names: string[]; importType?: string } | null {
+function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names: string[]; importType?: string } | typeof UNRECORDED_IMPORT_TYPE | null {
+  const recorded = recordedImportType(ref);
+  if (recorded) return recorded;
   const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
   const line = lines?.[ref.line - 1];
   if (!lines || !line?.startsWith(ref.referenceName, ref.column)) return null;
@@ -3471,9 +3482,13 @@ function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names:
     if (line[i] !== '.') break;
     i--;
     while (i >= 0 && (line[i] === ' ' || line[i] === '\t')) i--;
-    // `import("m").T`, or one whose import ends before a comment or an
-    // earlier line: read through the lines around it
-    if (i < 0 || line[i] === ')' || line[i] === '/') return importTypeQualifier(lines, ref);
+    // An import type the reference records nothing for: on an index built
+    // before the record, read it from the source as those engines did; on
+    // one that records every import type, the `)` ends one nothing names.
+    if (i < 0 || line[i] === ')' || line[i] === '/') {
+      if (context.importTypesRecorded?.() === false) return importTypeQualifier(lines, ref);
+      if (line[i] === ')') return UNRECORDED_IMPORT_TYPE;
+    }
     const end = i + 1;
     while (i >= 0 && /[\w$]/.test(line[i]!)) i--;
     const name = line.slice(i + 1, end);
@@ -3484,9 +3499,16 @@ function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names:
 }
 
 /**
- * typeQualifier for a path that may start at an import type: the same walk
- * over the reference's line and the IMPORT_TYPE_LINES lines before it,
- * passing line breaks and comments. Null unless an import type heads it.
+ * typeQualifier for a path that may start at an import type, on an index
+ * built before the record (the reader of bce6255e and earlier, kept as it
+ * was): the same walk over the reference's line and the IMPORT_TYPE_LINES
+ * lines before it, passing line breaks and comments. Null unless an import
+ * type heads it. Not read: a line break or comment right after a `.`, a `//`
+ * comment whose text holds `*\/`, and a `//` inside a block comment that
+ * spans lines. Each walk costs the length of the reference's line, so a
+ * one-line generated file of many import types costs its square, as it did
+ * on those engines, until the project is indexed again (an index this engine
+ * builds records every import type, and never reaches this).
  */
 function importTypeQualifier(lines: readonly string[], ref: UnresolvedRef): { names: string[]; importType: string } | null {
   const before = lines.slice(Math.max(0, ref.line - 1 - IMPORT_TYPE_LINES), ref.line - 1);
@@ -5666,12 +5688,24 @@ export const resolvePhpQualifiedClassRef: (ref: UnresolvedRef, context: Resoluti
   undefined,
 );
 
-export const resolveTsQualifiedTypeRef: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null | undefined = routed(
+const resolveTsQualifiedTypeRefRouted: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null | undefined = routed(
   'resolveTsQualifiedTypeRef',
   (ref) => ref.referenceKind === 'references' && ESM_IMPORT_LANGUAGES.has(ref.language) && TS_JS_FILE.test(ref.filePath),
   resolveTsQualifiedTypeRefReference,
   undefined,
 );
+
+/**
+ * resolveTsQualifiedTypeRefReference, answered by the native kernel's port on
+ * an index that records import types. On one built before the record the
+ * reference answers alone: it reads an unrecorded import type from the source
+ * (importTypeQualifier), which the port does not.
+ */
+export function resolveTsQualifiedTypeRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  return context.importTypesRecorded?.() === false
+    ? resolveTsQualifiedTypeRefReference(ref, context)
+    : resolveTsQualifiedTypeRefRouted(ref, context);
+}
 
 const asBoolean = (v: boolean): string => JSON.stringify(v);
 const asStringOrUndefined = (v: string | undefined): string | undefined => (v === undefined ? undefined : JSON.stringify(v));

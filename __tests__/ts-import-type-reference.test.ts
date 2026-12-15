@@ -43,7 +43,7 @@ function refs(cg: CodeGraph, file: string, name: string): string[] {
 
 describe('TypeScript import types', () => {
   it.skipIf(!getKernel()?.contractInfo?.().resolve?.includes('resolveTsQualifiedTypeRef'))(
-    'keeps import types on the TypeScript path with native resolution on',
+    'resolves import types the same with native resolution on',
     async () => {
       vi.stubEnv('CODEGRAPH_KERNEL_RESOLVE', '1');
       let cg: CodeGraph | undefined;
@@ -309,5 +309,327 @@ describe('TypeScript import types', () => {
     } finally {
       cg.close();
     }
+  });
+});
+
+/**
+ * Both extractors record an import type's module on the reference itself, so
+ * the resolver no longer reads it back from the source text. The text reader
+ * gave up on these layouts and left the name to name matching, which took a
+ * namesake elsewhere in the project (or, for a package outside it, any
+ * project type of that name).
+ */
+describe.each([
+  { engine: 'kernel', env: {} },
+  { engine: 'wasm', env: { CODEGRAPH_KERNEL: '0' } },
+  { engine: 'kernel, native resolution checked', env: { CODEGRAPH_KERNEL_RESOLVE: 'check' } },
+])('TypeScript import types the text reader missed ($engine)', ({ env }) => {
+  async function withEngine(files: Record<string, string>, check: (cg: CodeGraph) => void): Promise<void> {
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    let cg: CodeGraph | undefined;
+    try {
+      cg = await indexed(files);
+      check(cg);
+    } finally {
+      cg?.close();
+      vi.unstubAllEnvs();
+    }
+  }
+
+  const far = [
+    '  far: import(',
+    ...Array.from({ length: 14 }, (_, i) => `    // note ${i + 1}`),
+    '    MODULE',
+    '  ).NAME;',
+  ];
+  const layouts = (module: string, name: string): string[] => [
+    'export interface Holder {',
+    ...far.map((l) => l.replace('MODULE', `"${module}"`).replace('NAME', name)),
+    `  broken: import("${module}").`,
+    `    ${name};`,
+    `  noted: import("${module}"). // the module's type`,
+    `    ${name};`,
+    `  blocked: import("${module}")./* the type */ ${name};`,
+    `  ended: import("${module}") // a note that ends */`,
+    `    .${name};`,
+    `  inner: import(/* the module,`,
+    `    // in its own words */ "${module}").${name};`,
+    `  spanning: import("${module}") /* a note`,
+    `    // inside it`,
+    `    */ .${name};`,
+    '}',
+    '',
+  ];
+  const props = ['far', 'broken', 'noted', 'blocked', 'ended', 'inner', 'spanning'];
+
+  it('reach the export of the module they name', async () => {
+    await withEngine({
+      'src/shapes.ts': 'export interface Shape { a: number }\n',
+      'src/other/shape.ts': 'export interface Shape { b: string }\n',
+      'src/use.ts': layouts('./shapes', 'Shape').join('\n'),
+    }, (cg) => {
+      for (const prop of props) expect(refs(cg, 'src/use.ts', prop), prop).toEqual(['src/shapes.ts:Shape']);
+    });
+  });
+
+  it('reach the export of the module they name after a sync, as after a full index', async () => {
+    await withEngine({
+      'src/shapes.ts': 'export interface Shape { a: number }\n',
+      'src/other/shape.ts': 'export interface Shape { b: string }\n',
+      'src/use.ts': 'export interface Holder {}\n',
+    }, () => undefined);
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    const root = roots[roots.length - 1]!;
+    let cg: CodeGraph | undefined;
+    try {
+      cg = await CodeGraph.open(root);
+      fs.writeFileSync(path.join(root, 'src/use.ts'), layouts('./shapes', 'Shape').join('\n'));
+      await cg.sync();
+      for (const prop of props) expect(refs(cg, 'src/use.ts', prop), prop).toEqual(['src/shapes.ts:Shape']);
+    } finally {
+      cg?.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  /** `references` edges of `name` in `file`: target, and how and how surely each resolved. */
+  function edgesOf(cg: CodeGraph, file: string, name: string): string[] {
+    const from = cg.searchNodes(name, { limit: 50 }).map((r) => r.node).filter((n) => n.name === name && n.filePath === file);
+    return from
+      .flatMap((n) => cg.getCallees(n.id))
+      .filter((r) => r.edge.kind === 'references')
+      .map((r) => `${r.node.filePath}:${r.node.name} ${String(r.edge.metadata?.resolvedBy)} ${String(r.edge.metadata?.confidence)}`)
+      .sort();
+  }
+
+  /**
+   * Index `files`, then for each step write its files and sync. After each
+   * step the graph `look` reads must equal a full index of the same files;
+   * `check` gets the synced answer too.
+   */
+  async function synced(
+    files: Record<string, string>,
+    steps: Array<Record<string, string | null>>,
+    look: (cg: CodeGraph) => string[],
+    check: (got: string[], step: number) => void,
+  ): Promise<void> {
+    // A full index of the files as each step leaves them.
+    const full: string[][] = [];
+    let current: Record<string, string> = { ...files };
+    for (const step of steps) {
+      current = { ...current };
+      for (const [rel, content] of Object.entries(step)) {
+        if (content === null) delete current[rel];
+        else current[rel] = content;
+      }
+      await withEngine(current, (cg) => void full.push(look(cg)));
+    }
+    await withEngine(files, (cg) => check(look(cg), -1));
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    const root = roots[roots.length - 1]!;
+    let cg: CodeGraph | undefined;
+    try {
+      cg = await CodeGraph.open(root);
+      for (const [k, step] of steps.entries()) {
+        for (const [rel, content] of Object.entries(step)) {
+          if (content === null) fs.rmSync(path.join(root, rel));
+          else fs.writeFileSync(path.join(root, rel), content);
+        }
+        await cg.sync();
+        const got = look(cg);
+        expect(got, `step ${k}: sync against a full index`).toEqual(full[k]);
+        check(got, k);
+      }
+    } finally {
+      cg?.close();
+      vi.unstubAllEnvs();
+    }
+  }
+
+  it('keep the module they name when its type is removed and put back, as a full index does', async () => {
+    const withB = 'export namespace A { export interface B { b: 1 } }\n';
+    const files = {
+      'src/m.ts': withB,
+      'src/n.ts': 'export interface B { wrong: 1 }\n',
+      'src/use.ts': 'export type U2 = import("./m").A.B;\n',
+    };
+    const full = 'src/m.ts:B import 0.9';
+    // Moved, removed, put back, its file deleted, put back. (With the module
+    // deleted, a full index takes n.ts's B by name: an import type of a
+    // module the project lacks is left to name matching, as before.)
+    const want: Array<string[] | undefined> = [[full], [], [full], undefined, [full]];
+    await synced(files, [
+      { 'src/m.ts': '// shift\nexport namespace A { export interface B { b: 1; c: 2 } }\n' },
+      { 'src/m.ts': 'export namespace A { }\n' },
+      { 'src/m.ts': withB },
+      { 'src/m.ts': null },
+      { 'src/m.ts': withB },
+    ], (cg) => edgesOf(cg, 'src/use.ts', 'U2'), (got, step) => {
+      const wanted = step < 0 ? [full] : want[step];
+      if (wanted) expect(got, `step ${step}`).toEqual(wanted);
+    });
+  });
+
+  /** Make the index at `root` one built before the record: no mark, and no record on any reference or edge. */
+  function asBuiltBeforeTheRecord(root: string): void {
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(path.join(root, '.codegraph', 'codegraph.db'));
+    try {
+      db.prepare("DELETE FROM project_metadata WHERE key = 'import_type_records'").run();
+      db.prepare("UPDATE project_metadata SET value = '31' WHERE key = 'indexed_with_extraction_version'").run();
+      db.prepare("UPDATE unresolved_refs SET candidates = NULL WHERE candidates LIKE '[\"import()\"%'").run();
+      db.prepare("UPDATE edges SET metadata = json_remove(metadata, '$.refCandidates') WHERE metadata LIKE '%refCandidates%'").run();
+    } finally {
+      db.close();
+    }
+  }
+
+  function markOf(root: string): string | null {
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(path.join(root, '.codegraph', 'codegraph.db'), { readOnly: true });
+    try {
+      const row = db.prepare("SELECT value FROM project_metadata WHERE key = 'import_type_records'").get() as { value: string } | undefined;
+      return row?.value ?? null;
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * Index `files`, make it an index built before the record, then for each
+   * step write its files and sync, handing `check` the graph after each.
+   */
+  async function syncedOld(
+    files: Record<string, string>,
+    steps: Array<Record<string, string | null>>,
+    check: (cg: CodeGraph, step: number, root: string) => void | Promise<void>,
+  ): Promise<void> {
+    await withEngine(files, () => undefined);
+    const root = roots[roots.length - 1]!;
+    asBuiltBeforeTheRecord(root);
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    let cg: CodeGraph | undefined;
+    try {
+      cg = await CodeGraph.open(root);
+      for (const [k, step] of steps.entries()) {
+        for (const [rel, content] of Object.entries(step)) {
+          if (content === null) fs.rmSync(path.join(root, rel));
+          else fs.writeFileSync(path.join(root, rel), content);
+        }
+        await cg.sync();
+        await check(cg, k, root);
+      }
+    } finally {
+      cg?.close();
+      vi.unstubAllEnvs();
+    }
+  }
+
+  it('keep an import type\'s edge on an index built before the record when a namesake is added (as that engine did)', async () => {
+    await syncedOld({
+      'src/m.ts': 'export namespace A { export interface B { b: 1 } }\n',
+      'src/q.ts': 'export interface Q { q: 1 }\n',
+      'src/use.ts': 'export type U1 = import("./m").A.B;\nexport type U2 = import("./q").Q;\n',
+    }, [{ 'src/z.ts': 'export interface Q { other: 1 }\n' }], (cg) => {
+      expect(edgesOf(cg, 'src/use.ts', 'U1')).toEqual(['src/m.ts:B import 0.9']);
+      expect(edgesOf(cg, 'src/use.ts', 'U2')).toEqual(['src/q.ts:Q import 0.9']);
+    });
+  });
+
+  it('bring an import type\'s edge back on an index built before the record when its type is removed and put back', async () => {
+    const withB = 'export namespace A { export interface B { b: 1 } }\n';
+    const want = [[], ['src/m.ts:B import 0.9']];
+    await syncedOld({
+      'src/m.ts': withB,
+      'src/use.ts': 'export type U1 = import("./m").A.B;\n',
+    }, [{ 'src/m.ts': 'export namespace A { }\n' }, { 'src/m.ts': withB }], (cg, step) => {
+      expect(edgesOf(cg, 'src/use.ts', 'U1'), `step ${step}`).toEqual(want[step]);
+    });
+  });
+
+  it('link nothing by name for a package\'s import type on an index built before the record, however it is laid out', async () => {
+    await syncedOld({
+      'package.json': JSON.stringify({ name: 'app', dependencies: { zod: '3.23.8' } }),
+      'src/use.ts': [
+        'export type X1 = import("zod").ZodType;',
+        'export type X2 = import("zod")',
+        '  .ZodType;',
+        'export type X3 = import("zod") /* c */ .ZodType;',
+        'export type X4 = import("zod") // c',
+        '  .ZodType;',
+        'export type X5 = import("zod").z.ZodType;',
+        '',
+      ].join('\n'),
+    }, [{ 'src/own.ts': 'export class ZodType { local: 1 }\n' }], (cg) => {
+      for (const name of ['X1', 'X2', 'X3', 'X4', 'X5']) expect(edgesOf(cg, 'src/use.ts', name), name).toEqual([]);
+    });
+  });
+
+  it('mark an index built on an empty database, never one a sync or a run over an older graph touched', async () => {
+    const files = {
+      'src/m.ts': 'export interface T { t: 1 }\n',
+      'src/use.ts': 'export type U = import("./m").T;\n',
+    };
+    await withEngine(files, () => undefined);
+    expect(markOf(roots[roots.length - 1]!), 'after a full index on an empty database').toBe('1');
+    await syncedOld(files, [{ 'src/n.ts': 'export interface T { n: 1 }\n' }], async (cg, _step, root) => {
+      expect(markOf(root), 'after a sync').toBeNull();
+      await cg.indexAll();
+      expect(markOf(root), 'after a run over the older graph').toBeNull();
+      expect(edgesOf(cg, 'src/use.ts', 'U')).toEqual(['src/m.ts:T import 0.9']);
+    });
+    const root = roots[roots.length - 1]!;
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    let cg: CodeGraph | undefined;
+    try {
+      // What `codegraph index` does: a new database, indexed in full.
+      cg = await CodeGraph.recreate(root);
+      await cg.indexAll();
+      expect(markOf(root)).toBe('1');
+      expect(edgesOf(cg, 'src/use.ts', 'U')).toEqual(['src/m.ts:T import 0.9']);
+    } finally {
+      cg?.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('follow a namespace path written across lines', async () => {
+    await withEngine({
+      'src/ns.ts': 'export namespace Outer {\n  export interface Inner { x: number }\n}\n',
+      'src/elsewhere.ts': 'export interface Inner { y: number }\n',
+      'src/use.ts': [
+        'export const v: import("./ns").',
+        '  Outer.',
+        '  Inner = { x: 1 };',
+        'export const w: import("./ns")./* the namespace */Outer',
+        '  // and in it',
+        '  .Inner = { x: 1 };',
+        '',
+      ].join('\n'),
+    }, (cg) => {
+      expect(refs(cg, 'src/use.ts', 'v')).toEqual(['src/ns.ts:Inner']);
+      expect(refs(cg, 'src/use.ts', 'w')).toEqual(['src/ns.ts:Inner']);
+    });
+  });
+
+  it('link nothing for a package outside the project', async () => {
+    await withEngine({
+      'package.json': JSON.stringify({ name: 'app', dependencies: { lodash: '4.17.21' } }),
+      'src/dict.ts': 'export interface Dictionary<T> { [k: string]: T }\n',
+      'src/use.ts': layouts('lodash', 'Dictionary<number>').join('\n'),
+    }, (cg) => {
+      for (const prop of props) expect(refs(cg, 'src/use.ts', prop), prop).toEqual([]);
+    });
+  });
+
+  it('keep a type argument inside an import type its own module', async () => {
+    await withEngine({
+      'src/box.ts': 'export interface Box<T> { v: T }\n',
+      'src/shapes.ts': 'export interface Shape { a: number }\nexport interface Box<T> { w: T }\n',
+      'src/other/shape.ts': 'export interface Shape { b: string }\n',
+      'src/use.ts': 'export interface Holder {\n  boxed: import("./box").\n    Box<import("./shapes").\n      Shape>;\n}\n',
+    }, (cg) => {
+      expect(refs(cg, 'src/use.ts', 'boxed')).toEqual(['src/box.ts:Box', 'src/shapes.ts:Shape']);
+    });
   });
 });

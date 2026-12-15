@@ -2725,18 +2725,98 @@ impl<'t> Walker<'t> {
     }
 
     fn extract_type_refs_from_subtree(&mut self, node: Node<'t>, from_row: u32) {
+        self.extract_type_refs_in(node, from_row, None);
+    }
+
+    /// extractTypeRefsFromSubtree: `import_type` is the module and the names
+    /// before the reference's own that the reference records
+    /// (import-type-record.ts).
+    fn extract_type_refs_in(&mut self, node: Node<'t>, from_row: u32, import_type: Option<(&str, &[String])>) {
         stack_guard!();
         if node.kind() == "type_identifier" {
             let type_name = self.text(node).to_string();
             if !type_name.is_empty() && !is_builtin_type(&type_name) {
-                self.push_ref(from_row, &type_name, edge_kind_index("references").unwrap(), node);
+                let kind = edge_kind_index("references").unwrap();
+                match import_type {
+                    Some((module, qualifier)) => {
+                        let record = import_type_record(module, qualifier, &type_name);
+                        self.push_ref_with(from_row, &type_name, kind, node, &record);
+                    }
+                    None => self.push_ref(from_row, &type_name, kind, node),
+                }
+            }
+            return;
+        }
+        // `import("./m").A.B`: the name it ends with is module ./m's. Its type
+        // arguments are read as any others.
+        if node.kind() == "import_type" {
+            let quoted = node.named_children(&mut node.walk()).find(|c| c.kind() == "string");
+            let module = quoted.filter(|q| !q.has_error()).and_then(|q| import_type_module(self.text(q)));
+            for c in node.named_children(&mut node.walk()) {
+                match (&module, c.kind()) {
+                    (Some(m), "type_identifier") => self.extract_type_refs_in(c, from_row, Some((m.as_str(), &[] as &[String]))),
+                    (Some(m), "nested_type_identifier") => {
+                        let mut qualifier: Vec<String> = Vec::new();
+                        for part in c.named_children(&mut c.walk()) {
+                            if part.kind() == "type_identifier" {
+                                self.extract_type_refs_in(part, from_row, Some((m.as_str(), qualifier.as_slice())));
+                            } else {
+                                self.collect_qualifier_names(part, &mut qualifier);
+                            }
+                        }
+                    }
+                    _ => self.extract_type_refs_in(c, from_row, None),
+                }
             }
             return;
         }
         for c in node.named_children(&mut node.walk()) {
-            self.extract_type_refs_from_subtree(c, from_row);
+            self.extract_type_refs_in(c, from_row, None);
         }
     }
+
+    /// collectQualifierNames: the names of `A.B` in `import("./m").A.B.C`, in
+    /// order, past comments.
+    fn collect_qualifier_names(&self, node: Node<'t>, into: &mut Vec<String>) {
+        stack_guard!();
+        match node.kind() {
+            "identifier" | "property_identifier" => into.push(self.text(node).to_string()),
+            "comment" => {}
+            _ => {
+                for c in node.named_children(&mut node.walk()) {
+                    self.collect_qualifier_names(c, into);
+                }
+            }
+        }
+    }
+}
+
+/// `IMPORT_TYPE_MARK` (import-type-record.ts).
+pub const IMPORT_TYPE_MARK: &str = "import()";
+
+/// importTypeModule: the module a quoted `string` names; None for one not
+/// closed by the quote it opens with (an unterminated string), an empty one,
+/// or one holding a backslash, a line break or a NUL. The caller skips a
+/// string node the parser marked as holding an error.
+fn import_type_module(quoted: &str) -> Option<String> {
+    let b = quoted.as_bytes();
+    // Both ends are an ASCII quote, one byte each, so the slice is on char
+    // boundaries.
+    if b.len() < 2 || !matches!(b[0], b'"' | b'\'') || b[b.len() - 1] != b[0] {
+        return None;
+    }
+    let module = &quoted[1..quoted.len() - 1];
+    (!module.is_empty() && !module.contains(['\\', '\n', '\r', '\0'])).then(|| module.to_string())
+}
+
+/// importTypeRecord.
+fn import_type_record(module: &str, qualifier: &[String], name: &str) -> Vec<String> {
+    let mut record = Vec::with_capacity(qualifier.len() + 3);
+    record.push(IMPORT_TYPE_MARK.to_string());
+    record.push(module.to_string());
+    record.extend(qualifier.iter().cloned());
+    record.push(name.to_string());
+    record
 }
 
 /// A class expression's head, `class Widget extends Base`: its text up to the
@@ -2920,5 +3000,25 @@ fn keeps_bare_receiver(node: Node<'_>, src: &str) -> bool {
         "this" | "super" => true,
         "identifier" => &src[cur.byte_range()] == "window",
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod import_type_tests {
+    use super::import_type_module;
+
+    #[test]
+    fn import_type_modules() {
+        assert_eq!(import_type_module("\"./m\"").as_deref(), Some("./m"));
+        assert_eq!(import_type_module("'./é'").as_deref(), Some("./é"));
+        // Not closed by its own quote: an unterminated string ends wherever
+        // the parser can end it, after a character of two or four bytes too.
+        assert_eq!(import_type_module("\"./mod"), None);
+        assert_eq!(import_type_module("\"./é"), None);
+        assert_eq!(import_type_module("\"./😀"), None);
+        assert_eq!(import_type_module("'./m\""), None);
+        assert_eq!(import_type_module("\"\""), None);
+        assert_eq!(import_type_module("\""), None);
+        assert_eq!(import_type_module("\"a\\\"b\""), None);
     }
 }
