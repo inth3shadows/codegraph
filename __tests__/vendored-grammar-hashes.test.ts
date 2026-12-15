@@ -48,10 +48,15 @@ const SHIPPED: Record<string, string | null> = {
 /** The vendored grammar directory build.rs compiles and puts on the include path. */
 const VENDORED_DIR = 'codegraph-kernel/grammars/typescript';
 
-/** Every file under a directory, as repo-relative paths with `/`. */
+/**
+ * Every file under a directory, as repo-relative paths with `/`. Dotfiles and
+ * editor backups (`.DS_Store`, `.foo.swp`, `foo~`) are skipped: git ignores
+ * them and nothing vendored is named that way.
+ */
 function filesUnder(rel: string): string[] {
   const out: string[] = [];
   for (const e of fs.readdirSync(path.join(ROOT, rel), { withFileTypes: true })) {
+    if (e.name.startsWith('.') || e.name.endsWith('~')) continue;
     const child = `${rel}/${e.name}`;
     if (e.isDirectory()) out.push(...filesUnder(child));
     else out.push(child);
