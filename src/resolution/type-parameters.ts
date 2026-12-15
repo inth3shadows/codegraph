@@ -175,9 +175,27 @@ function scalaMemberInScope(result: ResolvedRef, ref: UnresolvedRef, context: Re
   return /^[A-Za-z_]\w*$/.test(owner.name) && /^[A-Za-z_]\w*$/.test(target.name) ? imports.test(text) : true;
 }
 
-function enclosingDeclarations(at: { filePath: string; line: number }, context: ResolutionContext): Node[] {
-  return nodesAroundLine(context, at.filePath, at.line)
-    .filter((n) => DECLARATION_KINDS.has(n.kind) && n.startLine <= at.line && n.endLine >= at.line);
+/**
+ * By the nodes `nodesAroundLine` hands out for a line: the declarations that
+ * hold each line asked about. A one-line file (a generated `.d.ts`, a
+ * minified script) has every node of the file around that line, and each of
+ * its references asked again: the square of the file.
+ */
+const DECLARATIONS_BY_LINE = new WeakMap<readonly Node[], Map<number, readonly Node[]>>();
+
+function enclosingDeclarations(at: { filePath: string; line: number }, context: ResolutionContext): readonly Node[] {
+  const around = nodesAroundLine(context, at.filePath, at.line);
+  let byLine = DECLARATIONS_BY_LINE.get(around);
+  if (!byLine) {
+    byLine = new Map();
+    DECLARATIONS_BY_LINE.set(around, byLine);
+  }
+  let found = byLine.get(at.line);
+  if (!found) {
+    found = around.filter((n) => DECLARATION_KINDS.has(n.kind) && n.startLine <= at.line && n.endLine >= at.line);
+    byLine.set(at.line, found);
+  }
+  return found;
 }
 
 /**

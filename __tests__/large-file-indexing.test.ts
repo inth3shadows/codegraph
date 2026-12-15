@@ -339,6 +339,25 @@ describe('a large file indexes in the time its size asks for', () => {
     expect(actions).toEqual(['act11', 'act7', 'act9']);
   });
 
+  it('a generated TypeScript declaration file on one line, of import types: each the export of the module it names', async () => {
+    // What a bundler's `.d.ts` emit looks like: one line, an import type in
+    // every member. Reading each import type's module back from the text read
+    // the line from its start for each one, the square of the line.
+    const { text, count } = fill(1.2 * MB, (i) => `p${i}:import("./m").T${i % 4};`, 'export interface Types{', '}\n');
+    const files = {
+      'src/types.d.ts': text,
+      'src/m.ts': 'export interface T0 {}\nexport interface T1 {}\nexport interface T2 {}\nexport interface T3 {}\n',
+      'src/other.ts': 'export interface T0 {}\nexport interface T1 {}\nexport interface T2 {}\nexport interface T3 {}\n',
+    };
+    expect(await index(files)).toBeLessThan(ALLOWED_MS);
+    expect(inFile('src/types.d.ts').filter((n) => /^p\d+$/.test(n.name))).toHaveLength(count);
+    for (const i of [0, 1, Math.floor(count / 2), count - 1]) {
+      const targets = cg!.getCallees(named('src/types.d.ts', `p${i}`).id)
+        .filter((r) => r.edge.kind === 'references').map((r) => `${r.node.filePath}:${r.node.name}`);
+      expect(targets, `p${i}`).toEqual([`src/m.ts:T${i % 4}`]);
+    }
+  });
+
   it('TypeScript objects of settings: a field for each comment, and for a member without one its name in a list', async () => {
     const documented = fill(1.2 * MB, (i) => `  /** How long step ${i} may take, in milliseconds. */\n  stepTimeout${i}: ${1000 + i},\n`,
       'export const SETTINGS = {\n', '} as const;\n');
