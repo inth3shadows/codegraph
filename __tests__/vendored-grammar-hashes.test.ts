@@ -33,9 +33,31 @@ const SHIPPED: Record<string, string | null> = {
   'tsx/src/scanner.c': 'codegraph-kernel/grammars/typescript/tsx/src/scanner.c',
   'typescript/src/parser.c': 'codegraph-kernel/grammars/typescript/typescript/src/parser.c',
   'tsx/src/parser.c': 'codegraph-kernel/grammars/typescript/tsx/src/parser.c',
+  'typescript/src/scanner.c': 'codegraph-kernel/grammars/typescript/typescript/src/scanner.c',
+  'typescript/src/tree_sitter/alloc.h': 'codegraph-kernel/grammars/typescript/typescript/src/tree_sitter/alloc.h',
+  'typescript/src/tree_sitter/array.h': 'codegraph-kernel/grammars/typescript/typescript/src/tree_sitter/array.h',
+  'typescript/src/tree_sitter/parser.h': 'codegraph-kernel/grammars/typescript/typescript/src/tree_sitter/parser.h',
+  'tsx/src/tree_sitter/alloc.h': 'codegraph-kernel/grammars/typescript/tsx/src/tree_sitter/alloc.h',
+  'tsx/src/tree_sitter/array.h': 'codegraph-kernel/grammars/typescript/tsx/src/tree_sitter/array.h',
+  'tsx/src/tree_sitter/parser.h': 'codegraph-kernel/grammars/typescript/tsx/src/tree_sitter/parser.h',
+  LICENSE: 'codegraph-kernel/grammars/typescript/LICENSE',
   'tree-sitter-typescript.wasm': 'src/extraction/wasm/tree-sitter-typescript.wasm',
   'tree-sitter-tsx.wasm': 'src/extraction/wasm/tree-sitter-tsx.wasm',
 };
+
+/** The vendored grammar directory build.rs compiles and puts on the include path. */
+const VENDORED_DIR = 'codegraph-kernel/grammars/typescript';
+
+/** Every file under a directory, as repo-relative paths with `/`. */
+function filesUnder(rel: string): string[] {
+  const out: string[] = [];
+  for (const e of fs.readdirSync(path.join(ROOT, rel), { withFileTypes: true })) {
+    const child = `${rel}/${e.name}`;
+    if (e.isDirectory()) out.push(...filesUnder(child));
+    else out.push(child);
+  }
+  return out;
+}
 
 /** The table's rows: file name and the sha256 in its last ("ours") column. */
 function tableRows(doc: string): Array<{ file: string; sha: string }> {
@@ -62,6 +84,16 @@ describe('vendored tree-sitter-typescript matches docs/grammars/tree-sitter-type
 
   it('reads every row of the table, and knows where each one lives', () => {
     expect(rows.map((r) => r.file).sort()).toEqual(Object.keys(SHIPPED).sort());
+  });
+
+  it('covers every file vendored where build.rs compiles the grammar', () => {
+    // build.rs compiles {typescript,tsx}/src/{parser,scanner}.c from this
+    // directory with its src on the include path, so every file here is
+    // compiled, included or shipped beside them; a new one needs a table row.
+    expect(fs.readFileSync(path.join(ROOT, 'codegraph-kernel', 'build.rs'), 'utf8')).toContain(`"grammars/typescript/{dialect}/src"`);
+    const covered = new Set(Object.values(SHIPPED).filter((p): p is string => p !== null));
+    const missing = filesUnder(VENDORED_DIR).filter((f) => !covered.has(f));
+    expect(missing, `vendored files with no row in docs/grammars/tree-sitter-typescript.md: ${missing.join(', ')}`).toEqual([]);
   });
 
   it('every shipped file has the sha256 the table records', () => {
