@@ -958,6 +958,20 @@ interface PascalRoutineCandidate {
   body?: SyntaxNode;
 }
 
+/**
+ * Whether a `using_declaration` is one as written, not the name `using` the
+ * JavaScript grammar misreads as one: `using.push(x)` parses as `using`, an
+ * ERROR and a declarator `push`, and `using\nfoo = 1` as a declaration of
+ * `foo`, which a line break after `using` can't be (fork #42). Mirrored in
+ * the kernel (tsjs/mod.rs is_written_using).
+ */
+function isWrittenUsingDeclaration(node: SyntaxNode): boolean {
+  if (node.hasError) return false;
+  const keyword = node.children.find((c) => c?.type === 'using');
+  const first = node.namedChildren.find((c) => c?.type === 'variable_declarator');
+  return !!keyword && !!first && keyword.endPosition.row === first.startPosition.row;
+}
+
 export class TreeSitterExtractor {
   /**
    * The node's prose, from either place it can live: a preceding comment
@@ -2044,6 +2058,7 @@ export class TreeSitterExtractor {
     // between `@implementation` and `@end`.
     else if (
       this.extractor.variableTypes.includes(nodeType) &&
+      (nodeType !== 'using_declaration' || isWrittenUsingDeclaration(node)) &&
       (!this.isInsideClassLikeNode() ||
         this.isClassScopeConstantAssignment(node) ||
         (this.language === 'objc' && node.parent?.type === 'implementation_definition'))
@@ -4600,7 +4615,8 @@ export class TreeSitterExtractor {
       if (!stmt) continue;
       if (stmt.type === 'function_declaration') {
         this.extractFunction(stmt);
-      } else if (this.extractor!.variableTypes.includes(stmt.type)) {
+      } else if (this.extractor!.variableTypes.includes(stmt.type) &&
+        (stmt.type !== 'using_declaration' || isWrittenUsingDeclaration(stmt))) {
         for (const decl of stmt.namedChildren) {
           if (decl?.type !== 'variable_declarator') continue;
           const v = getChildByField(decl, 'value');

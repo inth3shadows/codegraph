@@ -2814,7 +2814,7 @@ function isUnexportedModuleBinding(candidate: Node, context: ResolutionContext):
   // Only a declaration statement is a module binding: an object literal's
   // member (a zustand store action `setZipUri: (v) => set(…)`) is reached
   // through the object, and so is `proto.x = function x() {}`.
-  return /^\s*(?:declare\s+)?(?:async\s+)?(?:function\*?|const|let|var|(?:abstract\s+)?class|interface|type|enum)\s/.test(line);
+  return /^\s*(?:declare\s+)?(?:async\s+)?(?:function\*?|const|let|var|(?:await\s+)?using|(?:abstract\s+)?class|interface|type|enum)\s/.test(line);
 }
 
 const LUA_LOCALS = new WeakMap<ResolutionContext, Map<string, boolean>>();
@@ -16345,7 +16345,7 @@ function jsNameBinding(own: JsFunctionCode, name: string): JsNameBinding {
   const words = JS_BINDING_NAME.test(name);
   const sites = words ? (own.sites ??= jsCodeWordSites(code)).get(name) : undefined;
   const binding: JsNameBinding = { ends: [], nexts: [], plain: Infinity, lists: words ? sites?.lists ?? [] : null, parameterLine: null };
-  const declaration = new RegExp(`\\b(?:const|let|var)\\s+${escapeRegExp(name)}(?![\\w$])`, words ? 'y' : 'g');
+  const declaration = new RegExp(`\\b(?:const|let|var|${USING_KEYWORD})\\s+${escapeRegExp(name)}(?![\\w$])`, words ? 'y' : 'g');
   const blanks = /\s*/y;
   /** Notes one declaration; true when it declares the name outright, and no later one matters. */
   const note = (m: RegExpExecArray): boolean => {
@@ -16413,7 +16413,7 @@ function jsParameterLine(own: JsFunctionCode, name: string, lists: number[] | nu
 
 /** Where the words of a function's code could bind a name: see jsCodeWordSites. */
 interface JsWordSites {
-  /** Where each `const`, `let` or `var` that a blank and then the name follow starts. */
+  /** Where each `const`, `let`, `var` or `using` that a blank and then the name follow starts. */
   declared: number[];
   /** Each `(` still open where the name stands as a parameter's might, without repeats. */
   lists: number[];
@@ -16422,7 +16422,7 @@ interface JsWordSites {
 /**
  * For each word of `code` (a run of `[\w$]`), where it could be what
  * jsCodeBindsName's two patterns look for: a declaration's name, after a
- * `const`, `let` or `var` and blanks, or a parameter's, with `(`, `,`, a
+ * `const`, `let`, `var` or `using` and blanks, or a parameter's, with `(`, `,`, a
  * blank or a `.` before it and `?`, `:`, `=`, `,` or `)` after. Nearly
  * all of a function's mentions of a name it doesn't bind are calls and
  * member reads, and trying the patterns for those was most of what asking
@@ -16464,11 +16464,21 @@ function jsCodeWordSites(code: string): Map<string, JsWordSites> {
       const list = open[open.length - 1]!;
       if (lists[lists.length - 1] !== list) lists.push(list);
     }
-    // `const`, `let` or `var` ends this word: what follows it after blanks may be a declaration's name.
-    keywordLength = end - start >= 5 && code.startsWith('const', end - 5) ? 5
+    // `const`, `let`, `var` or `using` (fork #42) ends this word: what follows it after blanks may be a declaration's name.
+    keywordLength = end - start >= 5 && (code.startsWith('const', end - 5) || code.startsWith('using', end - 5)) ? 5
       : end - start >= 3 && (code.startsWith('let', end - 3) || code.startsWith('var', end - 3)) ? 3 : 0;
     keywordEnd = keywordLength ? end : -1;
     blankSince = -1;
+  }
+  // The text has its comments blanked but not its strings: a `using` written
+  // in a template's line (`  using helper = legacy`) declares nothing (fork #42).
+  if (code.includes('using')) {
+    const strings = blankStringContents(code);
+    for (const found of sites.values()) {
+      if (found.declared.some((at) => code.startsWith('using', at) && !strings.startsWith('using', at))) {
+        found.declared = found.declared.filter((at) => !code.startsWith('using', at) || strings.startsWith('using', at));
+      }
+    }
   }
   return sites;
 }
@@ -16516,6 +16526,9 @@ function jsParameterListPattern(name: string, flags: string): RegExp {
  * require('./x')` binds the import itself. A function too long to read
  * again keeps the import.
  */
+/** What a declaration in a `for` head follows: `for (`, `for await (`, and an `await using`'s `await` after either. */
+const JS_FOR_HEAD_BEFORE = /\bfor\s*(?:await\s*)?\(\s*(?:await\s+)?$/;
+
 function jsBindingEnclosesReference(name: string, fn: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   const through = jsFunctionCodeThrough(fn, ref.filePath, ref.line, context);
   const cut = through.slice(0, through.lastIndexOf('\n') + 1 + ref.column);
@@ -16527,12 +16540,12 @@ function jsBindingEnclosesReference(name: string, fn: Node, ref: UnresolvedRef, 
   const code = chars.join('');
   const n = escapeRegExp(name);
   const declaration = new RegExp(
-    `\\b(?:(?:const|let|var)\\s+${n}(?![\\w$])(?!\\s*[,\\]}])(\\s*=\\s*(?:await\\s+)?(?:require|import)\\s*\\()?|(?:function|class)\\s+${n}(?![\\w$]))`,
+    `\\b(?:(?:const|let|var|${USING_KEYWORD})\\s+${n}(?![\\w$])(?!\\s*[,\\]}])(\\s*=\\s*(?:await\\s+)?(?:require|import)\\s*\\()?|(?:function|class)\\s+${n}(?![\\w$]))`,
     'g'
   );
   for (const m of code.matchAll(declaration)) {
     if (m[1]) continue;
-    const inForHead = /\bfor\s*(?:await\s*)?\(\s*$/.test(code.slice(Math.max(0, m.index! - 16), m.index));
+    const inForHead = JS_FOR_HEAD_BEFORE.test(code.slice(Math.max(0, m.index! - 24), m.index));
     if (inForHead ? jsForStatementOpenAtEnd(code, m.index!) : jsBlockOpenAtEnd(code, m.index!)) return true;
   }
   for (const m of code.matchAll(jsParameterListPattern(name, 'g'))) {
@@ -16761,8 +16774,35 @@ interface LocalBindingSites {
 }
 const LOCAL_BINDING_SITES = new WeakMap<ResolutionContext, Map<string, LocalBindingSites>>();
 const LOCAL_BINDING_SITES_KEEP = 16;
-const VAR_DECL_SITE = /\b(?:const|let|var)\s/g;
+// `using` (and `await using`) declares as `const` does (fork #42), but is also an
+// ordinary name and an English word, so it counts only in a declaration's
+// shape. As a statement: where one starts (after `;`, a brace, `(`, a line
+// break, a `case` or `default` label's `:` or a comment's `*/`) or after
+// `await` or `export`, with a name on the same line and then the `=` every
+// `using` declaration has (on any line), or a type's `:` with an `=` later on
+// its line. In a `for (` or `for await (` head: a name and then `of`. A line
+// of JSX or template text (`using conn`, `using conn: the pool`, `using conn
+// of the pool`) has none of these; one that reads `using conn = pool` does,
+// and is the known limit. Comments and strings are blanked before this is
+// read by every reader but two, which check each `using` site against a
+// blanked copy: localBindingSites (comments and strings, usingSitesInCode)
+// and jsCodeWordSites (strings; its text has comments blanked already).
+const USING_NAME = String.raw`[ \t]+[A-Za-z_$][\w$]*(?![\w$])`;
+const USING_KEYWORD = String.raw`(?:(?<=(?:^|[;{}(:\r\n]|\*/|\bawait|\bexport)[ \t]*)using(?=${USING_NAME}(?:\s*=(?!=)|[ \t]*:[^\r\n]*=))` +
+  String.raw`|(?<=\bfor\s*(?:await\s*)?\(\s*(?:await\s+)?)using(?=${USING_NAME}(?:[ \t]*:[^;\r\n]*?)?[ \t]+of\b))`;
+const VAR_DECL_SITE = new RegExp(String.raw`\b(?:const|let|var|${USING_KEYWORD})\s`, 'g');
 const FN_DECL_SITE = /\b(?:function|class)\s/g;
+
+/**
+ * `sites` without a `using` one written in a comment or a string (`// we are
+ * using helper here`), which the raw text these sites are read from still
+ * holds. The text is blanked only for a file with such a site.
+ */
+function usingSitesInCode(source: string, sites: number[]): number[] {
+  if (!sites.some((at) => source.startsWith('using', at))) return sites;
+  const code = blankStringContents(stripCommentsForRegex(source, 'typescript'));
+  return sites.filter((at) => !source.startsWith('using', at) || code.startsWith('using', at));
+}
 
 function localBindingSites(filePath: string, source: string, context: ResolutionContext): LocalBindingSites {
   let cache = LOCAL_BINDING_SITES.get(context);
@@ -16775,7 +16815,7 @@ function localBindingSites(filePath: string, source: string, context: Resolution
     const offsets = (re: RegExp): number[] => Array.from(source.matchAll(re), (m) => m.index!);
     const arrows: number[] = [];
     for (let a = source.indexOf('=>'); a !== -1; a = source.indexOf('=>', a + 2)) arrows.push(a);
-    sites = { varDecls: offsets(VAR_DECL_SITE), fnDecls: offsets(FN_DECL_SITE), arrows };
+    sites = { varDecls: usingSitesInCode(source, offsets(VAR_DECL_SITE)), fnDecls: offsets(FN_DECL_SITE), arrows };
     if (cache.size >= LOCAL_BINDING_SITES_KEEP) cache.delete(cache.keys().next().value!);
     cache.set(filePath, sites);
   }
@@ -16818,7 +16858,7 @@ function localBindingPatterns(name: string, flags: string): LocalBindingPatterns
     // `const { name } = require('./m')` / `= await import('./m')` binds an IMPORT,
     // not a shadow: the symbol lives in the other file and the call means it.
     decl: new RegExp(
-      '\\b(?:const|let|var)\\s+(?:' + n + '(?![\\w$])|[{\\[][^;=]*?\\b' + n + '(?![\\w$])[^;=]*?[}\\]])\\s*(?:=\\s*([^;\\n]*))?',
+      '\\b(?:const|let|var|' + USING_KEYWORD + ')\\s+(?:' + n + '(?![\\w$])|[{\\[][^;=]*?\\b' + n + '(?![\\w$])[^;=]*?[}\\]])\\s*(?:=\\s*([^;\\n]*))?',
       flags
     ),
     fn: new RegExp('\\b(?:function|class)\\s+' + n + '(?![\\w$])', flags),
@@ -16877,7 +16917,10 @@ function isLocallyBoundJsName(name: string, filePath: string, context: Resolutio
 /** isLocallyBoundJsName's patterns, searched through the whole source. */
 function bindsAnywhere(source: string, name: string): boolean {
   const { decl, fn, param } = localBindingPatterns(name, 'g');
+  let code: string | undefined;
   for (const m of source.matchAll(decl)) {
+    if (source.startsWith('using', m.index!) &&
+      !(code ??= blankStringContents(stripCommentsForRegex(source, 'typescript'))).startsWith('using', m.index!)) continue;
     if (!IMPORT_BINDING_VALUE.test(m[1] ?? '')) return true;
   }
   const n = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -27849,7 +27892,7 @@ function inferEsmAwaitedCallType(
     // Raw eligibility is cheap; sanitize and index scopes only when a ref
     // actually uses one of these names. Comments cannot donate a binding:
     // the names are checked again after sanitizing on the first real lookup.
-    const names = new Set([...source.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g)].map(m => m[1]!));
+    const names = new Set([...source.matchAll(/\b(?:const|let|var|using)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g)].map(m => m[1]!));
     if (names.size) file = { code: source, ready: false, names, offsets: [], scopes: [], declarations: new Map() };
     if (files.size >= 256) files.delete(files.keys().next().value!);
     files.set(ref.filePath, file);
@@ -27857,7 +27900,7 @@ function inferEsmAwaitedCallType(
   if (!file?.names.has(receiverName)) return null;
   if (!file.ready) {
     const code = blankStringContents(stripCommentsForRegex(file.code, 'typescript'));
-    const names = new Set([...code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g)].map(m => m[1]!));
+    const names = new Set([...code.matchAll(/\b(?:const|let|var|using)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g)].map(m => m[1]!));
     const offsets = [0];
     const scopes = [{ start: -1, end: code.length, parent: -1 }];
     const stack = [0];
@@ -27869,7 +27912,7 @@ function inferEsmAwaitedCallType(
       } else if (code[i] === '}' && stack.length > 1) scopes[stack.pop()!]!.end = i;
     }
     const declarations = new Map<string, { index: number; length: number }[]>();
-    for (const m of code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*/g)) {
+    for (const m of code.matchAll(/\b(?:const|let|var|using)\s+([\w$]+)\s*=\s*/g)) {
       if (!names.has(m[1]!)) continue;
       const entries = declarations.get(m[1]!) ?? [];
       entries.push({ index: m.index!, length: m[0].length });
@@ -27932,7 +27975,7 @@ function resolveAwaitedCallType(
   // A following property/index/call is not the callee's annotated value.
   if (!/^[ \t]*(?:;|\r?\n(?![ \t]*[.(\[?]))/.test(tail)) return unknown;
   const rest = tail;
-  if (new RegExp(`\\b(?:const|let|var|function|class)\\s+(?:${escaped}\\b|\\{[^}]*\\b${escaped}\\b)`).test(rest) ||
+  if (new RegExp(`\\b(?:const|let|var|${USING_KEYWORD}|function|class)\\s+(?:${escaped}\\b|\\{[^}]*\\b${escaped}\\b)`).test(rest) ||
       new RegExp(`\\b${escaped}\\s*=(?!=)`).test(rest) || hasParameterBinding(rest, escaped)) return unknown;
 
   const bindingLine = lineAt(file.code, binding.index!);
@@ -27957,7 +28000,7 @@ function resolveAwaitedCallType(
   if (!declaring || declaring.kind !== 'function' || !declaring.signature) return unknown;
   if (!imported) {
     const beforeBinding = code.slice(0, binding.index!);
-    const shadows = new RegExp(`\\b(?:const|let|var)\\s+${calleeEscaped}\\b`, 'g');
+    const shadows = new RegExp(`\\b(?:const|let|var|${USING_KEYWORD})\\s+${calleeEscaped}\\b`, 'g');
     for (const shadow of beforeBinding.matchAll(shadows)) {
       if (!visibleAt(shadow.index!, binding.index)) continue;
       // A typed arrow function may itself be the declared local factory.
@@ -28147,7 +28190,7 @@ function jsBindingSites(name: string, file: JsScopeFile): JsBindingSite[] {
     const scope = file.scopes[jsScopeAt(file, at)]!;
     return { from: scope.start, to: scope.end };
   };
-  const inForHead = (at: number) => /\bfor\s*(?:await\s*)?\(\s*$/.test(code.slice(Math.max(0, at - 16), at));
+  const inForHead = (at: number) => JS_FOR_HEAD_BEFORE.test(code.slice(Math.max(0, at - 24), at));
   let resume = 0;
   const matched = new Set<number>();
   for (const at of file.varDecls) {
@@ -28163,7 +28206,7 @@ function jsBindingSites(name: string, file: JsScopeFile): JsBindingSite[] {
       continue;
     }
     // `const x = require('./x')` binds an import, which the file's imports answer for.
-    const plain = !/^(?:const|let|var)\s+[{[]/.test(m[0]) && !IMPORT_BINDING_VALUE.test(m[1] ?? '');
+    const plain = !/^(?:const|let|var|using)\s+[{[]/.test(m[0]) && !IMPORT_BINDING_VALUE.test(m[1] ?? '');
     sites.push({ ...blockOf(at), at, kind: plain ? 'declaration' : 'other' });
   }
   // What the pattern reads only from the keyword, the name as the first
@@ -28593,7 +28636,7 @@ function jsParameterReading(name: string, site: JsBindingSite, file: JsScopeFile
 function jsDeclarationReading(name: string, site: JsBindingSite, file: JsScopeFile): JsBindingReading | null {
   const { code } = file;
   // At the keyword, or at a later declarator's own name (jsDeclaredNames).
-  const head = new RegExp(`(?:(?:const|let|var)\\s+)?${escapeRegExp(name)}(?![\\w$])\\s*(?:!?\\s*:\\s*${TS_ANNOTATED_TYPE})?`, 'y');
+  const head = new RegExp(`(?:(?:const|let|var|using)\\s+)?${escapeRegExp(name)}(?![\\w$])\\s*(?:!?\\s*:\\s*${TS_ANNOTATED_TYPE})?`, 'y');
   head.lastIndex = site.at;
   const m = head.exec(code);
   if (!m) return null;
@@ -28968,7 +29011,7 @@ const JS_RECEIVER_CANDIDATES = new WeakMap<ResolutionContext, Map<string, { para
  * jsCallResultReading and jsOutsideCallValue read, matched at a declaration's
  * keyword.
  */
-const JS_CALL_DECLARATION = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:([A-Za-z_$][\w$]*)\s*\(|(?!(?:this|super)\s*\.)[A-Za-z_$][\w$]*\s*\.\s*[A-Za-z_$][\w$]*\s*\()/y;
+const JS_CALL_DECLARATION = /(?:const|let|var|using)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:([A-Za-z_$][\w$]*)\s*\(|(?!(?:this|super)\s*\.)[A-Za-z_$][\w$]*\s*\.\s*[A-Za-z_$][\w$]*\s*\()/y;
 
 /** Bare calls whose value no project function's signature gives. */
 const JS_NOT_TYPED_CALLEE = new Set(['require', 'import', 'await', 'typeof', 'new', 'function', 'async', 'super']);
@@ -29251,14 +29294,14 @@ function jsCallbackParameterReading(
 function jsIsTypedDeclarationValue(code: string, fnStart: number): boolean {
   const eq = jsPrevNonSpace(code, fnStart);
   if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return false;
-  return /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:[^;]*$/.test(code.slice(Math.max(0, eq - JS_TYPED_DECLARATION_SPAN), eq));
+  return /\b(?:const|let|var|using)\s+[A-Za-z_$][\w$]*\s*:[^;]*$/.test(code.slice(Math.max(0, eq - JS_TYPED_DECLARATION_SPAN), eq));
 }
 
 /** How far before its function a typed declaration's keyword may be: the length of the name and the type between them. */
 const JS_TYPED_DECLARATION_SPAN = 600;
 
 /** A `const`/`let`/`var` of one name written with a type, matched at the keyword, up to the type. */
-const JS_TYPED_DECLARATION_HEAD = /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*/y;
+const JS_TYPED_DECLARATION_HEAD = /(?:const|let|var|using)\s+[A-Za-z_$][\w$]*\s*:\s*/y;
 
 /**
  * The type a `const`/`let`/`var` is written with when the function at
@@ -29730,7 +29773,7 @@ function jsCallResultReading(
  * A `const`/`let`/`var` of one name and its `=`, matched at the keyword, or
  * at a later declarator's own name: the head jsCallResultReading reads past.
  */
-const JS_DECLARATION_HEAD = /(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*/y;
+const JS_DECLARATION_HEAD = /(?:(?:const|let|var|using)\s+)?([A-Za-z_$][\w$]*)\s*=\s*/y;
 
 /**
  * The type a TS class's static method `name` says it returns, read where that
@@ -39021,7 +39064,7 @@ function matchDestructuredStoreCall(ref: UnresolvedRef, context: ResolutionConte
     if (!scope.every((pos, i) => callScope[i] === pos)) continue;
     const rest = code.slice(m.index! + m[0].length);
     // Keep the guard when another declaration shadows the captured const.
-    if (new RegExp(`\\b(?:const|let|var|function|class)\\s+(?:${name}\\b|\\{[^}]*\\b${name}\\b)`).test(rest)) return null;
+    if (new RegExp(`\\b(?:const|let|var|${USING_KEYWORD}|function|class)\\s+(?:${name}\\b|\\{[^}]*\\b${name}\\b)`).test(rest)) return null;
     return resolveStoreAction(`${m[2]}.getState`, ref.referenceName, ref, context);
   }
   return null;
@@ -39284,7 +39327,7 @@ function destructuredCallTarget(calleeName: string, key: string, rest: string, r
   const target = destructuredKeyTarget(calleeName, key, ref, context);
   if (!target) return null;
   const name = ref.referenceName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`\\b(?:const|let|var|function|class)\\s+(?:${name}\\b|\\{[^}]*\\b${name}\\b)`).test(rest) ? null : target;
+  return new RegExp(`\\b(?:const|let|var|${USING_KEYWORD}|function|class)\\s+(?:${name}\\b|\\{[^}]*\\b${name}\\b)`).test(rest) ? null : target;
 }
 
 /** The function `calleeName` returns under `key`: one declared in its body, else a top-level one of its module. */
@@ -39370,7 +39413,7 @@ function matchSelectedStoreCall(ref: UnresolvedRef, context: ResolutionContext):
     if ((m[2] ?? m[3]) !== m[4]) continue;
     if (!stackAt(m.index!).every((pos, i) => callScope[i] === pos)) continue;
     const rest = code.slice(m.index! + m[0].length);
-    if (new RegExp(`\\b(?:const|let|var|function|class)\\s+(?:${name}\\b|\\{[^}]*\\b${name}\\b)`).test(rest) ||
+    if (new RegExp(`\\b(?:const|let|var|${USING_KEYWORD}|function|class)\\s+(?:${name}\\b|\\{[^}]*\\b${name}\\b)`).test(rest) ||
         hasParameterBinding(rest, name)) return null;
     return resolveStoreAction(`${m[1]}.getState`, m[5]!, ref, context, true);
   }
@@ -39398,7 +39441,7 @@ function importShadowedAt(name: string, ref: UnresolvedRef, context: ResolutionC
   };
   const scope = stackAt(code.length);
   // Not `\b`: there is no word boundary beside the `$` of `items$` or `$store`.
-  const declarations = new RegExp(`\\b(?:const|let|var|function|class)\\s+(?:${escaped}(?![\\w$])|\\{[^}]*(?<![\\w$])${escaped}(?![\\w$]))`, 'g');
+  const declarations = new RegExp(`\\b(?:const|let|var|${USING_KEYWORD}|function|class)\\s+(?:${escaped}(?![\\w$])|\\{[^}]*(?<![\\w$])${escaped}(?![\\w$]))`, 'g');
   return [...code.matchAll(declarations)].some(m => stackAt(m.index!).every((p, i) => scope[i] === p));
 }
 

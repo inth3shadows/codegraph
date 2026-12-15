@@ -6,7 +6,7 @@
 use crate::textutil as util;
 use super::{
     body_of, is_builtin_type, is_data_member_name, is_host_global_root, is_literal_receiver, is_object_member_function,
-    is_react_hoc, is_sfc_script_host, is_static_object_key, is_variable_type, is_vue_collection_name, Extra, Scope,
+    is_react_hoc, is_sfc_script_host, is_static_object_key, is_vue_collection_name, is_written_variable, Extra, Scope,
     object_key_name_of, push_base36, push_indexed_member_name, DataMemberHolder, ObjectMemberList, Walker,
     INIT_SIGNATURE_CHARS,
     OBJECT_DATA_MEMBER_MAX_DEPTH, OBJECT_DATA_MEMBER_VALUE_CHARS,
@@ -1996,7 +1996,7 @@ impl<'t> Walker<'t> {
         for stmt in body.named_children(&mut body.walk()) {
             if stmt.kind() == "function_declaration" {
                 self.extract_function(stmt, None);
-            } else if is_variable_type(stmt.kind()) {
+            } else if is_written_variable(stmt) {
                 for decl in stmt.named_children(&mut stmt.walk()) {
                     if decl.kind() != "variable_declarator" {
                         continue;

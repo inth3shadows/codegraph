@@ -67,6 +67,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- TypeScript and JavaScript: a `using` or `await using` declaration is now read like a `const`: one at the top of a file is indexed as a constant, and a method call on a local it declares, such as `using h = open(); h.close()`, links the method of the type its value has.
 - Java: a call whose number of arguments none of a class's own overloads takes, such as `doc.text()` on a class that declares only `text(String)` and inherits `text()`, now links the superclass method it inherits instead of the class's own (#3721).
 - Indexing a JavaScript or TypeScript project where many classes declare a method of the same name, and their methods call it through `this`, no longer slows down with the square of the number of those classes (#3631).
 - Indexing a Python project where many classes declare a method of the same name, and their methods call it through `self` or `cls`, no longer slows down with the square of the number of those classes (#3638).

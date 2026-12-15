@@ -331,7 +331,8 @@ export const typescriptExtractor: LanguageExtractor = {
   typeAliasTypes: ['type_alias_declaration'],
   importTypes: ['import_statement'],
   callTypes: ['call_expression'],
-  variableTypes: ['lexical_declaration', 'variable_declaration'],
+  // `using_declaration`: `using h = open()` / `await using h = …` (fork #42).
+  variableTypes: ['lexical_declaration', 'variable_declaration', 'using_declaration'],
   nameField: 'name',
   bodyField: 'body',
   resolveBody: (node, bodyField) => {
@@ -406,6 +407,8 @@ export const typescriptExtractor: LanguageExtractor = {
   isConst: (node) => {
     // For lexical_declaration, check if it's 'const' or 'let'
     // For variable_declaration, it's always 'var'
+    // A `using` binding can't be reassigned, as a `const` can't (fork #42).
+    if (node.type === 'using_declaration') return true;
     if (node.type === 'lexical_declaration') {
       for (const child of childrenOf(node)) {
         if (child?.type === 'const') return true;
