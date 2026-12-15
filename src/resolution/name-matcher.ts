@@ -16128,7 +16128,7 @@ function jsParameterLine(own: JsFunctionCode, name: string, lists: number[] | nu
 
 /** Where the words of a function's code could bind a name: see jsCodeWordSites. */
 interface JsWordSites {
-  /** Where each `const`, `let` or `var` that a blank and then the name follow starts. */
+  /** Where each `const`, `let`, `var` or `using` that a blank and then the name follow starts. */
   declared: number[];
   /** Each `(` still open where the name stands as a parameter's might, without repeats. */
   lists: number[];
@@ -16137,7 +16137,7 @@ interface JsWordSites {
 /**
  * For each word of `code` (a run of `[\w$]`), where it could be what
  * jsCodeBindsName's two patterns look for: a declaration's name, after a
- * `const`, `let` or `var` and blanks, or a parameter's, with `(`, `,`, a
+ * `const`, `let`, `var` or `using` and blanks, or a parameter's, with `(`, `,`, a
  * blank or a `.` before it and `?`, `:`, `=`, `,` or `)` after. Nearly
  * all of a function's mentions of a name it doesn't bind are calls and
  * member reads, and trying the patterns for those was most of what asking
@@ -16179,8 +16179,8 @@ function jsCodeWordSites(code: string): Map<string, JsWordSites> {
       const list = open[open.length - 1]!;
       if (lists[lists.length - 1] !== list) lists.push(list);
     }
-    // `const`, `let` or `var` ends this word: what follows it after blanks may be a declaration's name.
-    keywordLength = end - start >= 5 && code.startsWith('const', end - 5) ? 5
+    // `const`, `let`, `var` or `using` (fork #42) ends this word: what follows it after blanks may be a declaration's name.
+    keywordLength = end - start >= 5 && (code.startsWith('const', end - 5) || code.startsWith('using', end - 5)) ? 5
       : end - start >= 3 && (code.startsWith('let', end - 3) || code.startsWith('var', end - 3)) ? 3 : 0;
     keywordEnd = keywordLength ? end : -1;
     blankSince = -1;
@@ -16481,11 +16481,15 @@ const LOCAL_BINDING_SITES = new WeakMap<ResolutionContext, Map<string, LocalBind
 const LOCAL_BINDING_SITES_KEEP = 16;
 // `using` (and `await using`) declares as `const` does (fork #42), but is also an
 // ordinary name and an English word: it counts only where a statement or a
-// `for` head starts, after `await` or `export`, with a name after it on the
-// same line. Prose in a comment or a string is read past by the readers that
-// blank them; localBindingSites, which reads the raw text, checks each one.
-const USING_KEYWORD = String.raw`(?<=(?:^|[;{}(\r\n]|\bawait|\bexport)[ \t]*)using`;
-const VAR_DECL_SITE = new RegExp(String.raw`\b(?:const|let|var|${USING_KEYWORD}(?=[ \t]+[A-Za-z_$]))\s`, 'g');
+// `for` head starts (after `;`, a brace, `(`, a line break, a `case` or
+// `default` label's `:` or a comment's `*/`), or after `await` or `export`,
+// with a name after it on the same line and then the `=` (or a type's `:`)
+// every `using` declaration has, or a `for` head's `of`. A line of JSX text
+// (`using conn`) has none. Prose in a comment or a string is read past by the
+// readers that blank them; localBindingSites, which reads the raw text,
+// checks each one.
+const USING_KEYWORD = String.raw`(?<=(?:^|[;{}(:\r\n]|\*/|\bawait|\bexport)[ \t]*)using(?=[ \t]+[A-Za-z_$][\w$]*(?![\w$])(?:[ \t]*[=:](?!=)|[ \t]+of\b))`;
+const VAR_DECL_SITE = new RegExp(String.raw`\b(?:const|let|var|${USING_KEYWORD})\s`, 'g');
 const FN_DECL_SITE = /\b(?:function|class)\s/g;
 
 /**

@@ -134,6 +134,44 @@ const FILES: Record<string, string> = {
     'using.y = 2;\n' +
     'using\n' +
     'foo = 1;\n',
+  // A local `using` shadows a same-file declaration of its name (G1).
+  'src/literal.ts':
+    'const store = { query() {} };\n' +
+    'function fn() {}\n' +
+    'export function viaMember(open: () => any) {\n' +
+    '  using store = open();\n' +
+    '  store.query();\n' +
+    '}\n' +
+    'export function viaCall(open: () => any) {\n' +
+    '  using fn = open();\n' +
+    '  fn();\n' +
+    '}\n',
+  // A line of JSX text that reads `using conn` declares nothing (G2).
+  'src/text.tsx':
+    "import { conn } from './db';\n" +
+    'export function Text() {\n' +
+    '  return (<div>\n' +
+    '    using conn\n' +
+    '    <b>{conn.query()}</b>\n' +
+    '  </div>);\n' +
+    '}\n',
+  // After a `case` or `default` label, or a comment on its line, `using` declares (G3).
+  'src/labels.ts':
+    "import { conn, make } from './db';\n" +
+    'export function inCase(n: number) {\n' +
+    '  switch (n) {\n' +
+    '    case 1: using conn = make(); conn.query(); break;\n' +
+    '  }\n' +
+    '}\n' +
+    'export function inDefault(n: number) {\n' +
+    '  switch (n) {\n' +
+    '    default: using conn = make(); conn.query();\n' +
+    '  }\n' +
+    '}\n' +
+    'export function afterComment() {\n' +
+    '  /* why */ using conn = make();\n' +
+    '  conn.query();\n' +
+    '}\n',
   // `using` as an ordinary name is still an ordinary name.
   'src/named.ts':
     "import { Handle } from './handle';\n" +
@@ -239,6 +277,27 @@ describe('a TypeScript or JavaScript `using` declaration', () => {
     useBackend(backend);
     cg = await CodeGraph.init(root, { index: true });
     expect(callsFrom(cg, 'src/caller.ts', 'callsPrivate')).toEqual([]);
+  });
+
+  it.each(['default', 'wasm'])('shadows a same-file declaration of the name it declares (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    expect(callsFrom(cg, 'src/literal.ts', 'viaMember')).toEqual([]);
+    expect(callsFrom(cg, 'src/literal.ts', 'viaCall')).toEqual([]);
+  });
+
+  it.each(['default', 'wasm'])('reads no declaration from a line of JSX text (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    expect(callsFrom(cg, 'src/text.tsx', 'Text')).toEqual(['src/db.ts::Pool::query']);
+  });
+
+  it.each(['default', 'wasm'])('reads one after a `case` or `default` label or a comment (%s)', async (backend) => {
+    useBackend(backend);
+    cg = await CodeGraph.init(root, { index: true });
+    for (const fn of ['inCase', 'inDefault', 'afterComment']) {
+      expect(callsFrom(cg, 'src/labels.ts', fn), fn).toEqual(['src/db.ts::Db::query', 'src/db.ts::make']);
+    }
   });
 
   it.each(['default', 'wasm'])('records nothing for a JavaScript `using` the grammar misreads (%s)', async (backend) => {
