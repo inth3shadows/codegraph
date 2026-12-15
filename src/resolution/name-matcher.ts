@@ -1057,6 +1057,83 @@ export function pythonReceiverBinding(name: string, ref: UnresolvedRef, context:
 }
 
 /**
+ * The class a bare Python name read at `ref` means when the function around
+ * it, or one enclosing that, declares a class of that name in its own body
+ * (#3723): a pytest `class MySchema(Schema)` inside a test, read by
+ * `MySchema()` there or in a function nested in it. Python looks a name up
+ * in the innermost function scope that binds it, so that class hides a
+ * same-named import or module class, and a sibling function's class of the
+ * name is not in scope at all.
+ *
+ * - the class node, when the nearest function that binds the name binds it
+ *   only by one `class` statement of its own body;
+ * - `'other'`, when that function binds it any other way as well or instead
+ *   (a parameter, an assignment, an import, a `def`, two `class`
+ *   statements): the name is local there, but not one class;
+ * - null, when no function around the reference binds it, or the nearest
+ *   one that does declares it `global`: what the module binds, as before.
+ */
+export function pythonDefLocalClass(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | 'other' | null {
+  if (ref.language !== 'python' || !/^[A-Za-z_]\w*$/.test(name)) return null;
+  // Read only where the file declares a class of the name below its top level:
+  // a function's calls to many names never scan its body per name.
+  const declared = pythonNestedClassesNamed(name, ref.filePath, context);
+  if (!declared) return null;
+  if (pythonStatementBindsAt(name, ref, context)) return 'other';
+  for (const scope of pythonScopesAround(ref, context)) {
+    const binding = pythonNameScan(context, `binding\0${scope.id}\0${name}`, () => pythonScopeBinding(scope, name, context));
+    if (binding === null) continue;
+    if (binding === 'module') return null;
+    if (binding !== 'local') return 'other';
+    // What the scope binds the name to is the same for every reference in it:
+    // read its statements once per scope and name, not once per reference.
+    return pythonNameScan(context, `defclass\0${scope.id}\0${name}`, (): Node | 'other' => {
+      const { params, statements, nested } = pythonScopeText(scope, context);
+      if (params.includes(name) || nested.filter((n) => n === name).length !== 1 ||
+          statements.some((st) => {
+            const imported = pythonImportBinds(st, name);
+            return imported === undefined ? pythonStatementBinds(st, name) : !!imported;
+          })) return 'other';
+      const classes = declared.filter((n) =>
+        n.filePath === scope.filePath && n.qualifiedName === `${scope.qualifiedName}::${name}` &&
+        n.startLine > scope.startLine && n.endLine <= scope.endLine);
+      return classes.length === 1 ? classes[0]! : 'other';
+    });
+  }
+  return null;
+}
+
+/**
+ * The Python classes of `filePath` named `name` that are declared below its
+ * top level (in a function or another class), from one map per file, so no
+ * reference looks the file's nodes up itself. Undefined when there are none.
+ */
+function pythonNestedClassesNamed(name: string, filePath: string, context: ResolutionContext): Node[] | undefined {
+  return pythonNameScan(context, `nestedclasses\0${filePath}`, () => {
+    const byName = new Map<string, Node[]>();
+    for (const n of context.getNodesInFile(filePath)) {
+      if (n.kind !== 'class' || n.language !== 'python' || n.qualifiedName === n.name) continue;
+      const same = byName.get(n.name);
+      if (same) same.push(n);
+      else byName.set(n.name, [n]);
+    }
+    return byName;
+  }).get(name);
+}
+
+/**
+ * A bare Python call or value reference to a class that a function around it
+ * declares itself (pythonDefLocalClass): that class. Null for anything else,
+ * which the strategies below resolve as before.
+ */
+export function matchPythonDefLocalClassRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  if (ref.language !== 'python' || (ref.referenceKind !== 'calls' && ref.referenceKind !== 'function_ref')) return null;
+  if (!/^[A-Za-z_]\w*$/.test(ref.referenceName)) return null;
+  const cls = pythonDefLocalClass(ref.referenceName, ref, context);
+  return cls && cls !== 'other' ? { original: ref, targetNodeId: cls.id, confidence: 0.9, resolvedBy: 'exact-match' } : null;
+}
+
+/**
  * The functions and methods around a Python reference, innermost first: the
  * ones that hold its line, by where they start, the latest first. Read from
  * the file's index of them when its functions nest one inside another and
@@ -30482,6 +30559,21 @@ function matchMethodCallOn(
       ref.language === 'cpp'
         ? inferCppReceiverType(objectOrClass!, ref, context, 0, cppDecl)
         : inferLocalReceiverType(objectOrClass!, ref, context, decl));
+    // A Python local of a class a def around the call declares itself (`s =
+    // MySchema()` beside a sibling test's own `class MySchema`, #3723): the
+    // type's name finds every class of the name, so the binding decides.
+    if (ref.language === 'python' && dotMatch && inferredType && /^[A-Za-z_]\w*$/.test(inferredType) &&
+        /^[A-Za-z_]\w*$/.test(objectOrClass!) && objectOrClass !== 'self' && objectOrClass !== 'cls') {
+      // Only a method that class itself declares is taken here; anything else
+      // (an inherited method, a binding typed as another class) is left to
+      // the path below, as before.
+      const local = pythonDefLocalClass(inferredType, ref, context);
+      if (local && local !== 'other') {
+        const typed = matchPythonLocalClassCall(objectOrClass!, methodName!, ref, context);
+        const target = typed ? context.getNodeById?.(typed.targetNodeId) : null;
+        if (typed && target && target.filePath === local.filePath && target.qualifiedName === `${local.qualifiedName}::${methodName}`) return typed;
+      }
+    }
     // A Python local built through a module (`client = pkg.b.AsyncClient()`) is
     // of the class that path names, which its last name alone doesn't pick: the
     // project may have another `AsyncClient` in another module (#2957).
@@ -35211,6 +35303,22 @@ function pythonHierarchyKnown(cls: Node, context: ResolutionContext, seen: Set<s
 }
 
 /**
+ * The method `methodName` that class `cls` declares itself: the one its
+ * qualified name owns, else one written in its body. A namesake class in a
+ * sibling def (`test_one::MySchema` beside `test_two::MySchema`, #3723)
+ * shares the last names but not the body.
+ */
+function pythonOwnMethod(cls: Node, methodName: string, context: ResolutionContext): Node | undefined {
+  const named = context
+    .getNodesByName(methodName)
+    .filter((m) =>
+      m.kind === 'method' && m.language === 'python' && m.filePath === cls.filePath &&
+      (m.qualifiedName === `${cls.name}::${methodName}` || m.qualifiedName.endsWith(`::${cls.name}::${methodName}`)));
+  return named.find((m) => m.qualifiedName === `${cls.qualifiedName}::${methodName}`) ??
+    named.find((m) => m.startLine > cls.startLine && m.endLine <= cls.endLine);
+}
+
+/**
  * `method` on class `cls`, or on a base its own `class` line names, with
  * whether it was inherited. Files whose text was read are added to `read`.
  */
@@ -35223,11 +35331,7 @@ function pythonFindMethod(
 ): { method: Node; inherited: boolean } | null {
   if (seen.has(cls.id) || seen.size >= 5) return null;
   seen.add(cls.id);
-  const own = context
-    .getNodesByName(methodName)
-    .find((m) =>
-      m.kind === 'method' && m.language === 'python' && m.filePath === cls.filePath &&
-      (m.qualifiedName === `${cls.name}::${methodName}` || m.qualifiedName.endsWith(`::${cls.name}::${methodName}`)));
+  const own = pythonOwnMethod(cls, methodName, context);
   if (own) return { method: own, inherited: false };
 
   read.add(cls.filePath);
@@ -35640,7 +35744,7 @@ export function matchPythonTypedLocalCall(ref: UnresolvedRef, context: Resolutio
   const scope = pythonBindingScope(receiver, ref, context);
   if (!scope) return null;
   const read = new Set<string>();
-  const cls = pythonLocalClass(scope, receiver, ref, context, read);
+  const cls = pythonLocalClassForMethod(scope, receiver, m[2]!, ref, context, read);
   if (!cls || cls === 'runtime') return null;
   const hit = pythonMethodOnClass(cls, m[2]!, ref, context, read);
   if (!hit) return null;
@@ -35660,7 +35764,7 @@ function matchPythonLocalClassCall(receiver: string, methodName: string, ref: Un
   const scope = pythonBindingScope(receiver, ref, context);
   if (!scope) return undefined;
   const read = new Set<string>();
-  const cls = pythonLocalClass(scope, receiver, ref, context, read);
+  const cls = pythonLocalClassForMethod(scope, receiver, methodName, ref, context, read);
   if (cls === null) return undefined;
   if (cls === 'runtime') return null;
   const hit = pythonMethodOnClass(cls, methodName, ref, context, read) ?? pythonSubclassMethod(cls, methodName, ref, context);
@@ -35798,19 +35902,39 @@ const PY_LOCAL_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer:
  * are unknown — and a callee the scope or a def around it rebinds (`Store =
  * load(); reg = Store()`).
  */
+/**
+ * pythonLocalClass, for a call of `methodName` on the local: a class a def
+ * declares itself (#3723) answers only for a method that class declares
+ * itself. For anything its bases would have to supply, the answer is the one
+ * read without that rule, as before it.
+ */
+function pythonLocalClassForMethod(
+  scope: Node,
+  name: string,
+  methodName: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const cls = pythonLocalClass(scope, name, ref, context, read);
+  if (!cls || cls === 'runtime' || cls.qualifiedName === cls.name) return cls;
+  return pythonOwnMethod(cls, methodName, context) ? cls : pythonLocalClass(scope, name, ref, context, read, false);
+}
+
 function pythonLocalClass(
   scope: Node,
   name: string,
   ref: UnresolvedRef,
   context: ResolutionContext,
   read: Set<string>,
+  defLocal = true,
 ): PythonTypeAnswer {
   const memo = pyMemo(PY_LOCAL_CLASS_MEMO, context);
-  const key = `${scope.id}\0${name}`;
+  const key = `${scope.id}\0${name}${defLocal ? '' : '\0main'}`;
   let hit = memo.get(key);
   if (!hit) {
     const own = new Set<string>();
-    hit = { answer: pythonLocalClassUncached(scope, name, ref, context, own), read: [...own] };
+    hit = { answer: pythonLocalClassUncached(scope, name, ref, context, own, true, defLocal), read: [...own] };
     if (memo.size >= PY_MEMO_CAP) memo.clear();
     memo.set(key, hit);
   }
@@ -35825,6 +35949,7 @@ function pythonLocalClassUncached(
   context: ResolutionContext,
   read: Set<string>,
   viaLocalCalls = true,
+  defLocal = true,
 ): PythonTypeAnswer {
   const filePath = scope.filePath;
   const { param, bindings } = pythonScopeBindings(scope, name, context);
@@ -35848,6 +35973,18 @@ function pythonLocalClassUncached(
     }
     if (b.kind !== 'assign') return null;
     let ev: PythonAttrEvidence;
+    // `s = MySchema()` or `s: MySchema = …`, where a def around the binding
+    // declares `class MySchema` itself: that class, not a namesake the file
+    // imports or a sibling def declares (#3723).
+    const written = b.type ?? (b.value && b.value !== 'None' ? pythonConstructorCall(b.value) : null);
+    if (defLocal && written && /^[A-Za-z_]\w*$/.test(written)) {
+      const constructor = b.type && b.value && b.value !== 'None' ? pythonConstructorCall(b.value) : null;
+      const local = constructor && constructor !== written ? null : pythonDefLocalClass(written, { ...ref, line: b.line + 1 }, context);
+      if (local && local !== 'other') {
+        made.push(local);
+        continue;
+      }
+    }
     if (b.type) {
       // `reg: Base = make()` trusts the annotation; `reg: A = B()` contradicts it.
       const constructor = b.value && b.value !== 'None' ? pythonConstructorCall(b.value) : null;
@@ -36341,6 +36478,17 @@ function matchPythonFactoryChain(ref: UnresolvedRef, context: ResolutionContext)
   const m = /^([A-Za-z_][\w.]*)\(\)\.(\w+)$/.exec(ref.referenceName);
   if (!m) return null;
   const [, callee, methodName] = m as unknown as [string, string, string];
+  // `MySchema().dump()` where a def around the call declares `class
+  // MySchema` itself: a method of that class (#3723).
+  // Only a method the class itself declares: one found through its bases
+  // would be looked up from the module, not the def (no edge, as before).
+  const local = callee.includes('.') ? null : pythonDefLocalClass(callee, ref, context);
+  if (local && local !== 'other') {
+    const hit = pythonFindMethod(local, methodName, context, new Set<string>());
+    return hit && !hit.inherited
+      ? { original: ref, targetNodeId: hit.method.id, confidence: 0.85, resolvedBy: 'instance-method' }
+      : null;
+  }
   // `Backend = load(); Backend().run()`, or a `make` parameter: the name the
   // call spells is a local there, not the module's class or factory.
   const lines = pythonLines(context, ref.filePath);
