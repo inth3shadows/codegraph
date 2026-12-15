@@ -36,6 +36,12 @@ interface VendoredGrammar {
   vendoredDir: string;
   /** The text in build.rs that compiles from `vendoredDir`. */
   buildRs: string;
+  /**
+   * For each wasm row, the source rows the wasm is compiled from. The doc
+   * records their sha256 at the time the wasm was built, on a
+   * "- `x.wasm` built from `row` `sha`, ..." line under the table.
+   */
+  wasmSources: Record<string, string[]>;
 }
 
 const GRAMMARS: VendoredGrammar[] = [
@@ -61,6 +67,10 @@ const GRAMMARS: VendoredGrammar[] = [
     },
     vendoredDir: 'codegraph-kernel/grammars/typescript',
     buildRs: '"grammars/typescript/{dialect}/src"',
+    wasmSources: {
+      'tree-sitter-typescript.wasm': ['typescript/src/parser.c', 'typescript/src/scanner.c', 'common/scanner.h'],
+      'tree-sitter-tsx.wasm': ['tsx/src/parser.c', 'tsx/src/scanner.c', 'common/scanner.h'],
+    },
   },
   {
     doc: 'docs/grammars/tree-sitter-javascript.md',
@@ -76,6 +86,9 @@ const GRAMMARS: VendoredGrammar[] = [
     },
     vendoredDir: 'codegraph-kernel/grammars/javascript',
     buildRs: '"grammars/javascript/parser.c"',
+    wasmSources: {
+      'tree-sitter-javascript.wasm': ['src/parser.c', 'src/scanner.c'],
+    },
   },
 ];
 
@@ -109,14 +122,32 @@ function tableRows(doc: string): Array<{ file: string; sha: string }> {
   return rows;
 }
 
+/**
+ * The doc's "built from" lines (a list item naming a wasm, then each source
+ * and its sha256, each in backticks), as a map from wasm to the sha256 of each
+ * source it was built from.
+ */
+function builtFrom(doc: string): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {};
+  for (const line of doc.split(/\r?\n/)) {
+    const m = /^- `([^`]+\.wasm)` built from (.+)$/.exec(line);
+    if (!m) continue;
+    const sources: Record<string, string> = {};
+    for (const [, file, sha] of m[2]!.matchAll(/`([^`]+)` `([0-9a-f]{64})`/g)) sources[file!] = sha!;
+    out[m[1]!] = sources;
+  }
+  return out;
+}
+
 function sha256Of(rel: string): string {
   let bytes = fs.readFileSync(path.join(ROOT, rel));
   if (!rel.endsWith('.wasm')) bytes = Buffer.from(bytes.toString('latin1').replace(/\r\n/g, '\n'), 'latin1');
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
-describe.each(GRAMMARS)('vendored grammar matches $doc', ({ doc, shipped, vendoredDir, buildRs }) => {
-  const rows = tableRows(fs.readFileSync(path.join(ROOT, doc), 'utf8'));
+describe.each(GRAMMARS)('vendored grammar matches $doc', ({ doc, shipped, vendoredDir, buildRs, wasmSources }) => {
+  const text = fs.readFileSync(path.join(ROOT, doc), 'utf8');
+  const rows = tableRows(text);
 
   it('reads every row of the table, and knows where each one lives', () => {
     expect(rows.map((r) => r.file).sort()).toEqual(Object.keys(shipped).sort());
@@ -139,5 +170,29 @@ describe.each(GRAMMARS)('vendored grammar matches $doc', ({ doc, shipped, vendor
       .filter((m) => m.actual !== m.expected)
       .map((m) => `${m.file} (table row \`${m.row}\`): sha256 ${m.actual}, table says ${m.expected}`);
     expect(mismatches, mismatches.join('\n')).toEqual([]);
+  });
+
+  it('each wasm was built from the C the kernel compiles now', () => {
+    // The wasm's own row only says the shipped wasm is the one recorded. A
+    // change to parser.c or a scanner (and its row) with no wasm rebuild
+    // would leave the kernel and the wasm parsing differently, and
+    // kernel-grammar-parity does not see a scanner-only change. So the doc
+    // records what each wasm was built from, and that must be what is
+    // vendored now: change a source and the wasm is rebuilt with it.
+    const recorded = builtFrom(text);
+    expect(Object.keys(recorded).sort(), `"built from" lines in ${doc}`).toEqual(Object.keys(wasmSources).sort());
+    const stale: string[] = [];
+    for (const [wasm, sources] of Object.entries(wasmSources)) {
+      expect(Object.keys(recorded[wasm]!).sort(), `${wasm}: the sources its line names`).toEqual([...sources].sort());
+      for (const source of sources) {
+        const vendored = shipped[source];
+        expect(vendored, `${source} is a vendored row`).toBeTruthy();
+        const actual = sha256Of(vendored!);
+        if (recorded[wasm]![source] !== actual) {
+          stale.push(`${wasm} was built from ${source} ${recorded[wasm]![source]}, but ${vendored} is now ${actual}: rebuild the wasm and update its row and its "built from" line`);
+        }
+      }
+    }
+    expect(stale, stale.join('\n')).toEqual([]);
   });
 });

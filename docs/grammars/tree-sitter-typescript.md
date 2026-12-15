@@ -40,6 +40,15 @@ kernel compiles the same generated C (build.rs) in place of the
 | `tree-sitter-typescript.wasm` | — | `f956278af2135853d4e13bc897b640589145847c2dc56719110f114cd9f80247` |
 | `tree-sitter-tsx.wasm` | — | `b631c451f8c589972ed63e0a4fa8b7f9b93b9fbae61adf8878e07f6567f90397` |
 
+Each wasm was compiled from these sources, with these sha256 (each must equal its row above, so a
+change to a parser or scanner fails `vendored-grammar-hashes.test.ts` until the wasm is rebuilt from
+it and its row and this line are updated together). Both wasm files are byte-identical to those in
+the fork's npm release `tree-sitter-typescript-next` 0.25.2, whose tarball carries these same five
+files:
+
+- `tree-sitter-typescript.wasm` built from `typescript/src/parser.c` `83c7c1dc70b5062809c35d1aafc737218ab501fa5cc08f32a275a660721c3721`, `typescript/src/scanner.c` `9125013b42cb888379d9be909f1d73dfb75a37626c2cdbf4122718a2b431a6d3`, `common/scanner.h` `ce8180d07ed12e5235c8875842a751da7d13cdcd8cdd0bfe398ec044a8e6aa9f`
+- `tree-sitter-tsx.wasm` built from `tsx/src/parser.c` `1094e54097329927ec9b24827fa40d863fd352c1be2b96c48aa2ae6885cff97f`, `tsx/src/scanner.c` `d66248c9a043c34b74342c8aa6ca69904faafdd39e28bdac6c6d58217e17d4ec`, `common/scanner.h` `ce8180d07ed12e5235c8875842a751da7d13cdcd8cdd0bfe398ec044a8e6aa9f`
+
 ## What the base fixes (marionebl, over v0.23.2)
 
 - TypeScript 4.7 variance annotations (`<in T>`, `<out T>`, `<in out T>`), in a `variance` node.
@@ -237,8 +246,8 @@ Fixes land in the fork first, under its differential. To pick one up:
    `tree-sitter-{typescript,tsx}.wasm` into `src/extraction/wasm/`.
 2. Regenerate `tree-sitter-typescript.patch` as `git diff 53071c9 <commit> --
    common/define-grammar.js common/scanner.h tsx/src/scanner.c tree-sitter.json`.
-3. Update the commit and the hashes here and in `codegraph-kernel/build.rs`'s comment
-   (`common/scanner.h`, `tsx/src/scanner.c` and both `parser.c`).
+3. Update the commit and the hashes here (the table and the "built from" lines) and in
+   `codegraph-kernel/build.rs`'s comment (`common/scanner.h`, `tsx/src/scanner.c` and both `parser.c`).
 4. `npm run build:kernel`, then `kernel-grammar-parity.test.ts`,
    `typescript-member-asi-parse.test.ts`, `typescript-variance-parse.test.ts` and
    `typescript-grammar-fork-shapes.test.ts`, and re-baseline this repo's differential.
