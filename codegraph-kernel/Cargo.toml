@@ -29,7 +29,8 @@ regress = { version = "0.12", features = ["utf16"] }
 # bump these together with the wasm side or that gate fails.
 # typescript + tsx: vendored C (grammars/typescript, compiled in build.rs) —
 # our fork inth3shadows/tree-sitter-typescript (marionebl 53071c9 + docs/grammars/tree-sitter-typescript.patch), regenerated.
-tree-sitter-javascript = "0.25"
+# javascript + jsx: vendored C (grammars/javascript, compiled in build.rs) —
+# tree-sitter-javascript v0.25.0 + docs/grammars/tree-sitter-javascript.patch, regenerated.
 tree-sitter-java = "0.23"
 tree-sitter-python = "0.23"
 tree-sitter-go = "0.23"
