@@ -470,27 +470,123 @@ describe.each([
     });
   });
 
-  it('link nothing by name for an import type its reference records no module for (an index built before the record)', async () => {
-    const files = {
-      'package.json': JSON.stringify({ name: 'app', dependencies: { zod: '3.23.8' } }),
-      'src/use.ts': 'export type X = import("zod").ZodType;\nexport type Y = import("zod").z.ZodType;\n',
-    };
-    await withEngine(files, () => undefined);
-    const root = roots[roots.length - 1]!;
-    // What an older engine stored: the references without the record.
+  /** Make the index at `root` one built before the record: no mark, and no record on any reference or edge. */
+  function asBuiltBeforeTheRecord(root: string): void {
     const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
     const db = new DatabaseSync(path.join(root, '.codegraph', 'codegraph.db'));
-    const cleared = db.prepare("UPDATE unresolved_refs SET candidates = NULL WHERE candidates LIKE '[\"import()\"%'").run();
-    db.close();
-    expect(Number(cleared.changes)).toBe(2);
+    try {
+      db.prepare("DELETE FROM project_metadata WHERE key = 'import_type_records'").run();
+      db.prepare("UPDATE project_metadata SET value = '31' WHERE key = 'indexed_with_extraction_version'").run();
+      db.prepare("UPDATE unresolved_refs SET candidates = NULL WHERE candidates LIKE '[\"import()\"%'").run();
+      db.prepare("UPDATE edges SET metadata = json_remove(metadata, '$.refCandidates') WHERE metadata LIKE '%refCandidates%'").run();
+    } finally {
+      db.close();
+    }
+  }
+
+  function markOf(root: string): string | null {
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(path.join(root, '.codegraph', 'codegraph.db'), { readOnly: true });
+    try {
+      const row = db.prepare("SELECT value FROM project_metadata WHERE key = 'import_type_records'").get() as { value: string } | undefined;
+      return row?.value ?? null;
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * Index `files`, make it an index built before the record, then for each
+   * step write its files and sync, handing `check` the graph after each.
+   */
+  async function syncedOld(
+    files: Record<string, string>,
+    steps: Array<Record<string, string | null>>,
+    check: (cg: CodeGraph, step: number, root: string) => void | Promise<void>,
+  ): Promise<void> {
+    await withEngine(files, () => undefined);
+    const root = roots[roots.length - 1]!;
+    asBuiltBeforeTheRecord(root);
     for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
     let cg: CodeGraph | undefined;
     try {
       cg = await CodeGraph.open(root);
-      fs.writeFileSync(path.join(root, 'src/zod.ts'), 'export class ZodType {}\n');
-      await cg.sync();
-      expect(edgesOf(cg, 'src/use.ts', 'X')).toEqual([]);
-      expect(edgesOf(cg, 'src/use.ts', 'Y')).toEqual([]);
+      for (const [k, step] of steps.entries()) {
+        for (const [rel, content] of Object.entries(step)) {
+          if (content === null) fs.rmSync(path.join(root, rel));
+          else fs.writeFileSync(path.join(root, rel), content);
+        }
+        await cg.sync();
+        await check(cg, k, root);
+      }
+    } finally {
+      cg?.close();
+      vi.unstubAllEnvs();
+    }
+  }
+
+  it('keep an import type\'s edge on an index built before the record when a namesake is added (as that engine did)', async () => {
+    await syncedOld({
+      'src/m.ts': 'export namespace A { export interface B { b: 1 } }\n',
+      'src/q.ts': 'export interface Q { q: 1 }\n',
+      'src/use.ts': 'export type U1 = import("./m").A.B;\nexport type U2 = import("./q").Q;\n',
+    }, [{ 'src/z.ts': 'export interface Q { other: 1 }\n' }], (cg) => {
+      expect(edgesOf(cg, 'src/use.ts', 'U1')).toEqual(['src/m.ts:B import 0.9']);
+      expect(edgesOf(cg, 'src/use.ts', 'U2')).toEqual(['src/q.ts:Q import 0.9']);
+    });
+  });
+
+  it('bring an import type\'s edge back on an index built before the record when its type is removed and put back', async () => {
+    const withB = 'export namespace A { export interface B { b: 1 } }\n';
+    const want = [[], ['src/m.ts:B import 0.9']];
+    await syncedOld({
+      'src/m.ts': withB,
+      'src/use.ts': 'export type U1 = import("./m").A.B;\n',
+    }, [{ 'src/m.ts': 'export namespace A { }\n' }, { 'src/m.ts': withB }], (cg, step) => {
+      expect(edgesOf(cg, 'src/use.ts', 'U1'), `step ${step}`).toEqual(want[step]);
+    });
+  });
+
+  it('link nothing by name for a package\'s import type on an index built before the record, however it is laid out', async () => {
+    await syncedOld({
+      'package.json': JSON.stringify({ name: 'app', dependencies: { zod: '3.23.8' } }),
+      'src/use.ts': [
+        'export type X1 = import("zod").ZodType;',
+        'export type X2 = import("zod")',
+        '  .ZodType;',
+        'export type X3 = import("zod") /* c */ .ZodType;',
+        'export type X4 = import("zod") // c',
+        '  .ZodType;',
+        'export type X5 = import("zod").z.ZodType;',
+        '',
+      ].join('\n'),
+    }, [{ 'src/own.ts': 'export class ZodType { local: 1 }\n' }], (cg) => {
+      for (const name of ['X1', 'X2', 'X3', 'X4', 'X5']) expect(edgesOf(cg, 'src/use.ts', name), name).toEqual([]);
+    });
+  });
+
+  it('mark an index built on an empty database, never one a sync or a run over an older graph touched', async () => {
+    const files = {
+      'src/m.ts': 'export interface T { t: 1 }\n',
+      'src/use.ts': 'export type U = import("./m").T;\n',
+    };
+    await withEngine(files, () => undefined);
+    expect(markOf(roots[roots.length - 1]!), 'after a full index on an empty database').toBe('1');
+    await syncedOld(files, [{ 'src/n.ts': 'export interface T { n: 1 }\n' }], async (cg, _step, root) => {
+      expect(markOf(root), 'after a sync').toBeNull();
+      await cg.indexAll();
+      expect(markOf(root), 'after a run over the older graph').toBeNull();
+      expect(edgesOf(cg, 'src/use.ts', 'U')).toEqual(['src/m.ts:T import 0.9']);
+    });
+    const root = roots[roots.length - 1]!;
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    let cg: CodeGraph | undefined;
+    try {
+      // What `codegraph index` does: a new database, indexed in full.
+      cg = await CodeGraph.recreate(root);
+      await cg.indexAll();
+      expect(markOf(root)).toBe('1');
+      expect(edgesOf(cg, 'src/use.ts', 'U')).toEqual(['src/m.ts:T import 0.9']);
     } finally {
       cg?.close();
       vi.unstubAllEnvs();

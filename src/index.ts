@@ -53,6 +53,7 @@ import { Mutex, FileLock, escapesRoot } from './utils';
 import type { FileWatcher, WatchOptions, PendingFile } from './sync';
 import { LockUnavailableError } from './errors';
 import { EXTRACTION_VERSION } from './extraction/extraction-version';
+import { IMPORT_TYPE_RECORDS_KEY } from './extraction/import-type-record';
 import { getCodeGraphDir } from './directory';
 import { deriveProjectNameTokens } from './search/query-utils';
 import ignore from 'ignore';
@@ -738,6 +739,13 @@ export class CodeGraph {
         // marker behind, so `codegraph status` can tell a truncated index
         // from a completed one instead of silently serving partial results.
         try { this.queries.setMetadata('index_state', 'indexing'); } catch { /* metadata is advisory */ }
+        // Every reference this run writes records its import types. Only an
+        // empty database is all this engine's: over an existing graph the run
+        // skips unchanged files, whose references an older engine may have
+        // written, and a sync never sets it (import-type-record.ts).
+        if (freshDb) {
+          try { this.queries.setMetadata(IMPORT_TYPE_RECORDS_KEY, '1'); } catch { /* the resolver reads the source instead */ }
+        }
         // Segment vocabulary. On a fresh database it starts empty, and the node
         // write path fills it as every file indexes below. Over an existing
         // graph the store skips unchanged files, which never write their names

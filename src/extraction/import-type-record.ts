@@ -15,6 +15,16 @@
 export const IMPORT_TYPE_MARK = 'import()';
 
 /**
+ * The project metadata key that says every reference and edge in the index
+ * was written by an engine that records import types: set to '1' when a full
+ * index starts on an empty database (CodeGraph.indexAll), never by a sync. An
+ * index built before the record lacks it; there a reference without a record
+ * may still be an import type, and the resolver reads it from the source as
+ * those engines did (`importTypeQualifier` in resolution/import-resolver.ts).
+ */
+export const IMPORT_TYPE_RECORDS_KEY = 'import_type_records';
+
+/**
  * The module an import type's `string` names, or null when it is no plain
  * module name: not closed by the quote it opens with (an unterminated string,
  * which the parser ends wherever it can), empty, or holding a backslash (an

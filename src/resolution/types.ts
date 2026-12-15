@@ -228,6 +228,12 @@ export interface ResolutionContext {
    */
   isOutOfRepoImport?(source: string, fromFile: string, language: Language): boolean;
   /**
+   * Whether the index records import types on its references
+   * (`IMPORT_TYPE_RECORDS_KEY`): false for an index built before the record,
+   * where a reference without one may still be an import type. Absent: true.
+   */
+  importTypesRecorded?(): boolean;
+  /**
    * The project file a module specifier, written in `fromFile`, names — the
    * import resolver's own answer (for Python: from the package roots), or null
    * when no project file provides it. Supplied by the coordinator.

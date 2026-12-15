@@ -23,6 +23,7 @@ import { isTestFile } from '../search/query-utils';
 import { moduleReferenceKeys, moduleTail } from '../db/reference-tail';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { recordedImportType } from '../extraction/import-type-record';
+import { skipString } from './frameworks/object-literal';
 import { loadWebRoot } from '../project-config';
 import { underWebRoot } from './php-web-root';
 import {
@@ -3403,8 +3404,9 @@ const TS_JS_FILE = /\.[cm]?[jt]sx?$/i;
  * `UnfurlResourceType.Group` the `Group` model the file imports. An import
  * type, `import("./m").A.B`, is read the same way, as a path from module m's
  * exports (`import * as ns from "./m"`), from the module and names the
- * extractor recorded on the reference (see typeQualifier); one it records
- * nothing for (an index built before the record) links nothing. undefined when
+ * extractor recorded on the reference (see typeQualifier); on an index that
+ * records import types, a name after a `)` with no record links nothing.
+ * undefined when
  * the name was not written after a qualifier this reads (a line break
  * inside a qualified name), names an `import X = ns.Y` alias, or names a
  * module whose member it cannot follow;
@@ -3457,12 +3459,15 @@ const UNRECORDED_IMPORT_TYPE = 'unrecorded import type';
  * `import("./ns").Outer.Inner`, `{names: [], importType: './m'}` for
  * `import("./m").T`. That one is what the extractor recorded on the reference
  * (import-type-record.ts), wherever the import type breaks lines or holds
- * comments; the source is not read for it. UNRECORDED_IMPORT_TYPE for a name
- * written after a `)` on its line with no record: an import type the
- * extractor that stored the reference did not record (an engine older than
- * the record, or a sync's reference rebuilt from an edge without it), which
- * the name alone must not guess at. Null for a name written alone, after any
- * other expression, or not where the reference puts it.
+ * comments; the source is not read for it. A reference without a record on
+ * an index built before the record (`importTypesRecorded()` false) may still
+ * be an import type: there one ending before a `)`, a comment or the line's
+ * start is read from the source, as those engines read it
+ * (importTypeQualifier). On an index that records every import type, a name
+ * after a `)` with no record is UNRECORDED_IMPORT_TYPE: no import type the
+ * extractor read, which the name alone must not guess at. Null for a name
+ * written alone, after any other expression, or not where the reference puts
+ * it.
  */
 function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names: string[]; importType?: string } | typeof UNRECORDED_IMPORT_TYPE | null {
   const recorded = recordedImportType(ref);
@@ -3477,7 +3482,13 @@ function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names:
     if (line[i] !== '.') break;
     i--;
     while (i >= 0 && (line[i] === ' ' || line[i] === '\t')) i--;
-    if (line[i] === ')') return UNRECORDED_IMPORT_TYPE;
+    // An import type the reference records nothing for: on an index built
+    // before the record, read it from the source as those engines did; on
+    // one that records every import type, the `)` ends one nothing names.
+    if (i < 0 || line[i] === ')' || line[i] === '/') {
+      if (context.importTypesRecorded?.() === false) return importTypeQualifier(lines, ref);
+      if (line[i] === ')') return UNRECORDED_IMPORT_TYPE;
+    }
     const end = i + 1;
     while (i >= 0 && /[\w$]/.test(line[i]!)) i--;
     const name = line.slice(i + 1, end);
@@ -3485,6 +3496,130 @@ function typeQualifier(ref: UnresolvedRef, context: ResolutionContext): { names:
     names.unshift(name);
   }
   return names.length > 0 ? { names } : null;
+}
+
+/**
+ * typeQualifier for a path that may start at an import type, on an index
+ * built before the record (the reader of bce6255e and earlier, kept as it
+ * was): the same walk over the reference's line and the IMPORT_TYPE_LINES
+ * lines before it, passing line breaks and comments. Null unless an import
+ * type heads it. Not read: a line break or comment right after a `.`, a `//`
+ * comment whose text holds `*\/`, and a `//` inside a block comment that
+ * spans lines. Each walk costs the length of the reference's line, so a
+ * one-line generated file of many import types costs its square, as it did
+ * on those engines, until the project is indexed again (an index this engine
+ * builds records every import type, and never reaches this).
+ */
+function importTypeQualifier(lines: readonly string[], ref: UnresolvedRef): { names: string[]; importType: string } | null {
+  const before = lines.slice(Math.max(0, ref.line - 1 - IMPORT_TYPE_LINES), ref.line - 1);
+  const text = [...before, lines[ref.line - 1]!].join('\n');
+  const names: string[] = [];
+  let i = text.length - lines[ref.line - 1]!.length + ref.column - 1;
+  for (;;) {
+    i = skipTriviaBack(text, i);
+    if (text[i] !== '.') return null;
+    i = skipTriviaBack(text, i - 1);
+    if (text[i] === ')') {
+      const importType = importTypeEndingAt(text, i);
+      return importType !== null ? { names, importType } : null;
+    }
+    const end = i + 1;
+    while (i >= 0 && /[\w$]/.test(text[i]!)) i--;
+    const name = text.slice(i + 1, end);
+    if (!/^[A-Za-z_$][\w$]*$/.test(name)) return null;
+    names.unshift(name);
+  }
+}
+
+/** How many lines before a reference an import type's `import` may start. */
+const IMPORT_TYPE_LINES = 12;
+
+/**
+ * The index of the last code character at or before `i`, past whitespace,
+ * line breaks, `/* … *\/` comments and a line's `//` comment; -1 when none.
+ */
+function skipTriviaBack(text: string, i: number): number {
+  for (;;) {
+    while (i >= 0 && /\s/.test(text[i]!)) i--;
+    if (i >= 1 && text[i] === '/' && text[i - 1] === '*') {
+      const open = text.lastIndexOf('/*', i - 2);
+      if (open < 0) return -1;
+      i = open - 1;
+      continue;
+    }
+    const lineStart = text.lastIndexOf('\n', i) + 1;
+    const comment = lineCommentStart(text, lineStart, i + 1);
+    if (comment >= 0) {
+      i = comment - 1;
+      continue;
+    }
+    return i;
+  }
+}
+
+/** Where a `//` comment starts in `text[from, to)`, skipping strings and block comments; -1 when there is none. */
+function lineCommentStart(text: string, from: number, to: number): number {
+  for (let k = from; k < to; k++) {
+    const c = text[k];
+    if (c === '"' || c === "'" || c === '`') {
+      const e = skipString(text, k);
+      if (e < 0) return -1;
+      k = e;
+    } else if (c === '/' && text[k + 1] === '/') {
+      return k;
+    } else if (c === '/' && text[k + 1] === '*') {
+      const e = text.indexOf('*/', k + 2);
+      if (e < 0) return -1;
+      k = e + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * The module of the import type `import("m", …)` whose closing `)` is at
+ * `text[close]`, or null when no import type ends there. Parses forward from
+ * each `import` before it, so a match is a whole, well-formed call.
+ */
+function importTypeEndingAt(text: string, close: number): string | null {
+  for (let at = text.lastIndexOf('import', close); at >= 0; at = at === 0 ? -1 : text.lastIndexOf('import', at - 1)) {
+    if (at > 0 && /[\w$.]/.test(text[at - 1]!)) continue;
+    const call = parseImportCall(text, at + 'import'.length);
+    if (call && call.close === close) return call.source;
+  }
+  return null;
+}
+
+/** After `import` at `i`: `( "m" [, …] )`, as its module and the index of its `)`; null otherwise. */
+function parseImportCall(text: string, i: number): { source: string; close: number } | null {
+  const skip = (j: number): number => {
+    for (;;) {
+      while (j < text.length && /\s/.test(text[j]!)) j++;
+      if (text.startsWith('//', j)) { const e = text.indexOf('\n', j); j = e < 0 ? text.length : e; continue; }
+      if (text.startsWith('/*', j)) { const e = text.indexOf('*/', j + 2); if (e < 0) return text.length; j = e + 2; continue; }
+      return j;
+    }
+  };
+  let j = skip(i);
+  if (text[j] !== '(') return null;
+  j = skip(j + 1);
+  if (text[j] !== '"' && text[j] !== "'") return null;
+  const end = skipString(text, j);
+  if (end < 0) return null;
+  const source = text.slice(j + 1, end);
+  if (!source || /[\\\n]/.test(source)) return null;
+  // the rest of the arguments, to the `)` that closes the call
+  let depth = 0;
+  for (let k = end + 1; k < text.length; k++) {
+    const c = text[k]!;
+    if (c === '"' || c === "'" || c === '`') { const e = skipString(text, k); if (e < 0) return null; k = e; continue; }
+    if (text.startsWith('//', k)) { const e = text.indexOf('\n', k); if (e < 0) return null; k = e; continue; }
+    if (text.startsWith('/*', k)) { const e = text.indexOf('*/', k + 2); if (e < 0) return null; k = e + 1; continue; }
+    if (c === '(' || c === '{' || c === '[') depth++;
+    else if (c === '}' || c === ']') depth--;
+    else if (c === ')') { if (depth === 0) return { source, close: k }; depth--; }
+  }
+  return null;
 }
 
 /**
@@ -5553,12 +5688,24 @@ export const resolvePhpQualifiedClassRef: (ref: UnresolvedRef, context: Resoluti
   undefined,
 );
 
-export const resolveTsQualifiedTypeRef: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null | undefined = routed(
+const resolveTsQualifiedTypeRefRouted: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null | undefined = routed(
   'resolveTsQualifiedTypeRef',
   (ref) => ref.referenceKind === 'references' && ESM_IMPORT_LANGUAGES.has(ref.language) && TS_JS_FILE.test(ref.filePath),
   resolveTsQualifiedTypeRefReference,
   undefined,
 );
+
+/**
+ * resolveTsQualifiedTypeRefReference, answered by the native kernel's port on
+ * an index that records import types. On one built before the record the
+ * reference answers alone: it reads an unrecorded import type from the source
+ * (importTypeQualifier), which the port does not.
+ */
+export function resolveTsQualifiedTypeRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  return context.importTypesRecorded?.() === false
+    ? resolveTsQualifiedTypeRefReference(ref, context)
+    : resolveTsQualifiedTypeRefRouted(ref, context);
+}
 
 const asBoolean = (v: boolean): string => JSON.stringify(v);
 const asStringOrUndefined = (v: string | undefined): string | undefined => (v === undefined ? undefined : JSON.stringify(v));
