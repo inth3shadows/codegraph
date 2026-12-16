@@ -62,7 +62,7 @@
 >   test that declares `class UserSchema` builds that class, not the module's import, and a method it
 >   declares links the right test's class (fork fix for upstream #3723, PR #3805).
 > - **A Java `new Outer.Inner(...)` builds Outer's Inner.** It now links the `Inner` that `Outer`
->   declares or inherits, not another class named `Inner` in the package, an import or another
+>   declares, not another class named `Inner` in the package, an import or another
 >   type (fork fix for upstream #3722, PR #3806).
 > - **A `using` declaration is read like a `const`.** `using h = open(); h.close()` links the
 >   method of `h`'s type, a top-level `using` is indexed as a constant, and a `using` local shadows an
