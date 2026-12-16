@@ -7,7 +7,8 @@
 //!
 //! The name matcher's `retargetSelfOverload` (a result crosses as JSON without
 //! `original`, which is the run's reference; its answer the same way) and
-//! `isKotlinExtensionInScope` (the node by its handle) are host helpers.
+//! `isKotlinExtensionInScope` (the node by its handle) are host helpers, and so
+//! is `javaNewQualified` (#3722).
 //!
 //! Patterns, by hand: `/^\w+Kt$/`, `/(?:^|\/)src\/([^/]+)\//`,
 //! `/(?:Main|(?:Unit|Instrumented|Device|Host)?Test)$/` (removed where it
@@ -25,7 +26,6 @@ use super::node::Node;
 use super::outcome::{Ref, Resolved};
 use super::via_import::{node_arg, resolved_answer, Cx, X};
 use crate::jspath::posix;
-use crate::jsre::{JsRegex, JsText};
 use std::rc::Rc;
 
 const JVM_IMPORT_LANGUAGES: [&str; 2] = ["java", "kotlin"];
@@ -271,43 +271,24 @@ fn in_file(n: &Node, file: &[u16]) -> bool {
     })
 }
 
-thread_local! {
-    /// `JAVA_NEW_QUALIFIED` (name-matcher.ts), compiled once per thread.
-    static JAVA_NEW_QUALIFIED: Rc<JsRegex> = Rc::new(
-        JsRegex::new(
-            r"^new\s+(?:@[\w.]+(?:\([^)]*\))?\s+)*((?:[A-Za-z_$][\w$]*\s*\.\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*)+)([A-Za-z_$][\w$]*)",
-            "",
-        )
-        .expect("a pattern the port writes compiles"),
-    );
+/// `isJavaSimpleConstruction(ref)` (name-matcher.ts): a Java construction of a
+/// simple name, read from the reference alone.
+fn java_simple_construction(r: &Ref) -> bool {
+    let b = r.reference_name.as_bytes();
+    r.language == "java"
+        && r.reference_kind == "instantiates"
+        && !b.is_empty()
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_' || b[0] == b'$')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$')
 }
 
-/// `javaConstructionQualifier(ref, context) !== null` (name-matcher.ts): a Java
-/// construction that writes a qualifier before its type's name, `new
-/// Eval.Attribute(key)`, read from its `new` on the reference's line (#3722).
-fn java_construction_qualified(cx: &Cx) -> bool {
-    let r = cx.r;
-    if r.language != "java" || r.reference_kind != "instantiates" {
-        return false;
-    }
-    let simple = {
-        let b = r.reference_name.as_bytes();
-        !b.is_empty()
-            && (b[0].is_ascii_alphabetic() || b[0] == b'_' || b[0] == b'$')
-            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$')
-    };
-    if !simple || !r.column.is_finite() || r.column < 0.0 {
-        return false;
-    }
-    let line = super::nm_core_b::file_line_at(cx.ctx, &r.file_path, r.line).unwrap_or_default();
-    // `line.slice(column, column + 400)`.
-    let from = (r.column as usize).min(line.len());
-    let to = (from + 400).min(line.len());
-    let text = &line[from..to];
-    let m = JAVA_NEW_QUALIFIED.with(|re| re.find_at(&JsText::from_units(text), 0, false));
-    match m.and_then(|m| m.get(2)) {
-        Some((a, b)) => text[a..b] == units(&r.reference_name)[..],
-        None => false,
+/// `javaNewQualified(ref, context)` (name-matcher.ts), a host helper: whether the
+/// construction writes a qualifier before its type's name, `new Q.Name(…)`, which
+/// then says which `Name` it is, whatever the file imports by that name (#3722).
+fn java_new_qualified(cx: &Cx) -> X<bool> {
+    match cx.helper(Helper::JavaNewQualified, "null")? {
+        Some(Json::Bool(b)) => Ok(b),
+        _ => Err("javaNewQualified answered no boolean".into()),
     }
 }
 
@@ -318,7 +299,6 @@ pub fn resolve_java_imported_reference(cx: &Cx, imports: &Mappings) -> X<Option<
         return Ok(None);
     }
     let name = &r.reference_name;
-    let mut construction_qualified: Option<bool> = None;
     for imp in imports_read_by(imports, name).iter() {
         let matches_bare = imp.local_name == *name;
         let matches_qualified = name.starts_with(&format!("{}.", imp.local_name));
@@ -326,7 +306,7 @@ pub fn resolve_java_imported_reference(cx: &Cx, imports: &Mappings) -> X<Option<
             continue;
         }
         // `new Eval.Tag(n)` under `import x.Tag` builds Eval's `Tag` (#3722).
-        if matches_bare && *construction_qualified.get_or_insert_with(|| java_construction_qualified(cx)) {
+        if matches_bare && java_simple_construction(r) && java_new_qualified(cx)? {
             continue;
         }
         let member_path: Vec<&str> = if matches_bare { Vec::new() } else { name[imp.local_name.len() + 1..].split('.').collect() };
