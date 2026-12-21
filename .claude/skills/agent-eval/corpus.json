@@ -630,5 +630,28 @@
       "files": "~1813",
       "question": "When code is pushed with `git push dokku main`, how does dokku's git plugin turn the push into a deploy? Trace the flow from the receive-app trigger through the git plugin's functions to the code that starts the app's build."
     }
+  ],
+  "Haskell": [
+    {
+      "name": "xmonad",
+      "repo": "https://github.com/xmonad/xmonad",
+      "size": "Small",
+      "files": "~63",
+      "question": "How does a key press turn into a change of window layout on screen? Trace the flow from the X event handler through the key-binding lookup to the operation that updates the window set and the refresh that lays out and maps the windows."
+    },
+    {
+      "name": "postgrest",
+      "repo": "https://github.com/PostgREST/postgrest",
+      "size": "Medium",
+      "files": "~487",
+      "question": "How does an incoming HTTP request become the SQL statement PostgREST runs? Trace the flow from the request handler through parsing the request into an API request and building the query plan, to the code that renders the SQL query and executes it."
+    },
+    {
+      "name": "ghc",
+      "repo": "https://github.com/ghc/ghc",
+      "size": "Large",
+      "files": "~27500",
+      "question": "How does GHC take a single parsed module through renaming and type checking? Trace the flow from the driver's per-module compilation pipeline into the renamer and the typechecker entry points, and show where the typechecked result is handed back to the driver."
+    }
   ]
 }
