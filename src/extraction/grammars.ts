@@ -52,6 +52,7 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   terraform: 'tree-sitter-terraform.wasm',
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
+  crystal: 'tree-sitter-crystal.wasm',
 };
 
 /**
@@ -107,6 +108,7 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.twig': 'twig',
   '.rb': 'ruby',
   '.rake': 'ruby',
+  '.cr': 'crystal',
   '.swift': 'swift',
   '.kt': 'kotlin',
   '.kts': 'kotlin',
@@ -501,6 +503,12 @@ export async function initGrammars(): Promise<void> {
  * nix-community/tree-sitter-nix @ 3d0173d (MIT) with tree-sitter-cli 0.25.10
  * (`generate` + `build --wasm`, ABI 15 — upstream's checked-in parser.c is
  * still ABI 13; all 54 upstream corpus tests pass on the regenerated parser).
+ * Crystal: no npm/tree-sitter-wasms build exists at all; we vendor a wasm built
+ * from crystal-lang-tools/tree-sitter-crystal @ 50ca9e6 (MIT) with
+ * tree-sitter-cli 0.25.10 (`build --wasm` on the repo's CHECKED-IN parser.c —
+ * no `generate`), ABI 15. Crystal is not kernel-routed, so this is the only
+ * grammar artifact for the language. See docs/grammars/tree-sitter-crystal.md
+ * for the source hashes and the rebuild.
  *
  * TypeScript/TSX/JavaScript (+jsx, which shares the javascript grammar): the
  * tree-sitter-wasms builds are 2023-era (^0.20.x); we vendor wasm built from
@@ -530,7 +538,7 @@ export async function initGrammars(): Promise<void> {
  */
 const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   'pascal', 'scala', 'lua', 'luau', 'csharp', 'r', 'cfml', 'cfscript', 'cfquery',
-  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix',
+  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix', 'crystal',
   // Bash: tree-sitter-wasms ships 0.20.5 (ABI 13), whose scanner fails on a
   // plain `case … esac` under web-tree-sitter 0.25. Vendored: tree-sitter-bash
   // 0.25.1 (ABI 15) with docs/grammars/tree-sitter-bash.patch (`coproc`
@@ -1330,6 +1338,7 @@ export function getLanguageDisplayName(language: Language): string {
     erlang: 'Erlang',
     terraform: 'Terraform',
     arkts: 'ArkTS',
+    crystal: 'Crystal',
     unknown: 'Unknown',
   };
   return names[language] || language;
