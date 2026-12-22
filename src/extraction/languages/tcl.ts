@@ -28,7 +28,9 @@ import { TCL_CHAIN_MARK } from '../tcl-chain';
 // and type bodies, `interp eval`, `apply`, `trace`, `dict for/map/with/update`
 // bodies, `namespace code/inscope`, `rename`, `interp alias`, `$obj method`,
 // anything under `namespace eval $dynamic`, a builtin another file redefines
-// in a namespace, and an import or `namespace path` written in another file.
+// (a user `proc update`, `load` or `time` in `lib.tcl` gets no edge from a
+// call in `main.tcl`: docs/grammars/tree-sitter-tcl.md, gap 6), and an import
+// or `namespace path` written in another file.
 
 /** Core Tcl and Tk builtins. A call to one is claimed (no reference) unless
  *  the file defines a proc of that name in the namespace the call runs in.

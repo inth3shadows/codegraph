@@ -97,4 +97,8 @@ honestly (`codegraph status` names such a file) and README lists Tcl as
    `apply`, `trace`, `dict for/map/with/update` and `namespace code/inscope`.
    A builtin is claimed unless the calling file defines a proc of that name in
    the calling namespace, so one redefined only in another file loses its
-   callers.
+   callers: a user `proc update`, `proc load` or `proc time` (any name in the
+   extractor's builtin list) defined in `lib.tcl` and called from `main.tcl`
+   gets no edge from that call. Known limit by ruling (#3568 review, V2-7):
+   telling the two apart needs every file's procs before any file's calls are
+   read, which extraction, one file at a time, does not have.
