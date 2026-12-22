@@ -1,6 +1,11 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { getNodeText, getChildByField, namedChildrenOf } from '../tree-sitter-helpers';
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
+import type { Node } from '../../types';
+import { CRYSTAL_LOCAL_RECEIVER_MARK, CRYSTAL_PARAM_RECEIVER_MARK } from '../import-type-record';
+import {
+  addToCrystalRecord, CRYSTAL_PATH, crystalInitializedPart, crystalMixinPart, crystalTypeHead, crystalUnreadInitializePart,
+} from '../crystal-type-record';
 
 /**
  * Accessor-generating macros. These are how a Crystal type declares almost all
@@ -159,15 +164,15 @@ const BLOCK_PARENTS = new Set([
  * - `visibility`: the `private`/`protected` of each declaration a
  *   `visibility_modifier` wraps, by its offset and type.
  * - `enumMembers`: each `const_assign` written directly in an enum's body.
- * - `localReceivers`: each identifier that is a call's receiver and names a
- *   local (see isLocalReceiver).
+ * - `receivers`: each identifier that is a call's receiver and names a local
+ *   or a parameter, with what its call records (see receiverRecord).
  */
 interface SyntaxFacts {
   bareCalls: Map<number, string>;
   inBlock: Set<number>;
   visibility: Map<number, { type: string; visibility: 'private' | 'protected' }>;
   enumMembers: Set<number>;
-  localReceivers: Set<number>;
+  receivers: Map<number, string[]>;
 }
 
 const syntaxFactsCache = new WeakMap<object, SyntaxFacts>();
@@ -180,7 +185,7 @@ const KEPT_ANCESTORS = new Set([
 function syntaxFacts(tree: SyntaxNode['tree']): SyntaxFacts {
   const cached = syntaxFactsCache.get(tree);
   if (cached) return cached;
-  const facts: SyntaxFacts = { bareCalls: new Map(), inBlock: new Set(), visibility: new Map(), enumMembers: new Set(), localReceivers: new Set() };
+  const facts: SyntaxFacts = { bareCalls: new Map(), inBlock: new Set(), visibility: new Map(), enumMembers: new Set(), receivers: new Map() };
   syntaxFactsCache.set(tree, facts);
 
   // The ancestors of the cursor's node, outermost first: their types, and the
@@ -238,9 +243,10 @@ function record(
   if (type !== 'identifier') return;
 
   // `x.m`: a receiver is never a bare call, and the resolver types it only
-  // when it is no local (see isLocalReceiver).
+  // when it is no local (see receiverRecord).
   if (parentType === 'call' && cursor.currentFieldName === 'receiver') {
-    if (isLocalReceiver(cursor.currentNode.text, types, kept)) facts.localReceivers.add(start);
+    const recorded = receiverRecord(cursor.currentNode.text, types, kept);
+    if (recorded) facts.receivers.set(start, recorded);
     return;
   }
 
@@ -297,32 +303,120 @@ function isLocalName(node: SyntaxNode, name: string, types: string[], kept: (Syn
   return !!kept[0] && assignedBefore(kept[0]);
 }
 
+/** What a call on a local records: its receiver has no type the resolver may read. */
+const LOCAL_RECEIVER = [CRYSTAL_LOCAL_RECEIVER_MARK];
+
 /**
- * True when the receiver `name` of a call names a local where it is written,
- * not the enclosing def's parameter or a method of self: a parameter of an
- * enclosing block or proc, or a local one assigns, the variable of an
- * enclosing `rescue`, or a name the enclosing def (or, outside any def, the
- * file) assigns or declares anywhere, its blocks included, which reassigns
- * a parameter as well. Read from the tree, so a block's scope, a binding on
- * the call's own line and text in a string all count as Crystal counts them;
- * a name assigned anywhere in the def is a local all through it, which gives
- * up a call before the assignment rather than type a value the code
- * replaced. `types` and `kept` are the receiver's ancestors (see syntaxFacts).
+ * What a call records of its receiver `name`, read from the tree where it is
+ * written: LOCAL_RECEIVER for a local, the type's path for a parameter of the
+ * enclosing def declared with one, nothing for a name neither binds, which is
+ * a method of self.
+ *
+ * A local is a parameter of an enclosing block or proc, or a name one binds,
+ * or one the enclosing def (or, outside any def, the file) binds anywhere,
+ * its blocks included, which reassigns a parameter as well. So a block's
+ * scope, a binding on the call's own line and text in a string all count as
+ * Crystal counts them; a name bound anywhere in the def is a local all
+ * through it, which gives up a call before the assignment rather than type a
+ * value the code replaced. A parameter with no type, or one that is no plain
+ * path, is a local too, and so is every name in a def whose header the parser
+ * could not read: any of them may be its parameter. `types` and `kept` are
+ * the receiver's ancestors (see syntaxFacts).
  */
-function isLocalReceiver(name: string, types: string[], kept: (SyntaxNode | null)[]): boolean {
+function receiverRecord(name: string, types: string[], kept: (SyntaxNode | null)[]): string[] | undefined {
   for (let i = types.length - 1; i >= 0; i--) {
     const type = types[i]!;
     const p = kept[i];
-    if (TYPE_SCOPES.has(type)) return false;
+    if (TYPE_SCOPES.has(type)) return undefined;
     if (!p) continue;
-    if (type === 'rescue' && getChildByField(p, 'variable')?.text === name) return true;
+    if (type === 'rescue' && getChildByField(p, 'variable')?.text === name) return LOCAL_RECEIVER;
     if (type === 'block' || type === 'proc') {
-      if (declaresParam(p, name) || localsOf(p).has(name)) return true;
+      if (declaresParam(p, name) || localsOf(p).has(name)) return LOCAL_RECEIVER;
       continue;
     }
-    if (SCOPE_BOUNDARIES.has(type)) return assignedAnywhere(p).has(name);
+    if (SCOPE_BOUNDARIES.has(type)) {
+      if (assignedAnywhere(p).has(name)) return LOCAL_RECEIVER;
+      const params = paramsOf(p);
+      if (!params) return LOCAL_RECEIVER;
+      const param = params.get(name);
+      if (!param) return undefined;
+      if (param.type) return [CRYSTAL_PARAM_RECEIVER_MARK, param.type];
+      // `def m(@x)` binds `x` to what the instance variable is given: with no
+      // type of its own, it has the variable's, which the getter `x` has too.
+      return param.ivar && !param.typed ? undefined : LOCAL_RECEIVER;
+    }
   }
-  return !!kept[0] && assignedAnywhere(kept[0]).has(name);
+  return kept[0] && assignedAnywhere(kept[0]).has(name) ? LOCAL_RECEIVER : undefined;
+}
+
+/** A def's parameter: whether it sets an instance variable (`@x`), whether a type is written, and that type's path when it is a plain one. */
+interface DefParam {
+  ivar: boolean;
+  typed: boolean;
+  type: string | null;
+}
+
+/** Per-tree cache of paramsOf, by def node id. */
+const paramsCache = new WeakMap<object, Map<number, Map<string, DefParam> | null>>();
+
+/**
+ * A def's parameters by the name its body calls them, `@x` by `x`; null when
+ * the parser could not read the header, whose parameters are then unknown.
+ */
+function paramsOf(def: SyntaxNode): Map<string, DefParam> | null {
+  let byDef = paramsCache.get(def.tree);
+  if (!byDef) paramsCache.set(def.tree, (byDef = new Map()));
+  const cached = byDef.get(def.id);
+  if (cached !== undefined) return cached;
+  let params: Map<string, DefParam> | null = null;
+  if (headerNodes(def).every((n) => n.type !== 'ERROR' && !n.isMissing && !n.hasError)) {
+    params = new Map();
+    // `forall T`: a type of the call's, which names no class.
+    const free = new Set((getChildByField(def, 'forall')?.namedChildren ?? []).map((n: SyntaxNode | null) => n?.text));
+    for (const param of getChildByField(def, 'params')?.namedChildren ?? []) {
+      const name = param && getChildByField(param, 'name');
+      if (!name || (name.type !== 'identifier' && name.type !== 'instance_var')) continue;
+      const written = param.childrenForFieldName('type').find((n) => n?.isNamed) ?? null;
+      const type = param.type === 'param' || param.type === 'fun_param' ? plainTypePath(written) : null;
+      params.set(name.text.replace(/^@/, ''), {
+        ivar: name.type === 'instance_var',
+        typed: written !== null,
+        type: type !== null && !free.has(type.split('::')[0]!) ? type : null,
+      });
+    }
+  }
+  byDef.set(def.id, params);
+  return params;
+}
+
+/** The path a constant writes, `A::Store`, or the generic one's of `Box(Int32)`; null for anything else. */
+function constantPath(node: SyntaxNode | null): string | null {
+  if (node?.type === 'generic_instance_type') return constantPath(node.namedChildren[0] ?? null);
+  return node?.type === 'constant' && CRYSTAL_PATH.test(node.text) ? node.text : null;
+}
+
+/** The path a type names when it is one class's, its arguments and a `?` aside: null for a union, a metaclass, a proc, a pointer. */
+function plainTypePath(node: SyntaxNode | null): string | null {
+  return node?.type === 'nilable_type' ? plainTypePath(node.namedChildren[0] ?? null) : constantPath(node);
+}
+
+/** The fields of a def that are no part of its header. */
+const DEF_BODY_FIELDS = new Set(['body', 'rescue', 'else', 'ensure']);
+
+/** The parts of a def's header, tokens and comments included, in order: all that comes before its body and its `end`. */
+function headerNodes(def: SyntaxNode): SyntaxNode[] {
+  const nodes: SyntaxNode[] = [];
+  const cursor = def.walk();
+  try {
+    if (!cursor.gotoFirstChild()) return nodes;
+    do {
+      if (DEF_BODY_FIELDS.has(cursor.currentFieldName ?? '') || (cursor.nodeType === 'end' && !cursor.nodeIsNamed)) break;
+      nodes.push(cursor.currentNode);
+    } while (cursor.gotoNextSibling());
+  } finally {
+    cursor.delete();
+  }
+  return nodes;
 }
 
 /** Per-tree cache of assignedAnywhere, by scope node id. */
@@ -359,49 +453,49 @@ function assignedAnywhere(scope: SyntaxNode): Set<string> {
 }
 
 /**
- * Whether the identifier `node`, a call's receiver, names a local where it
- * is written (see isLocalReceiver): the extractor records it on the call, and
- * the resolver types no such receiver.
+ * What a call on the identifier `node` records of it for the resolver, as the
+ * reference's `candidates` (see receiverRecord); undefined for a name that is
+ * no local or parameter.
  */
-export function isCrystalLocalReceiver(node: SyntaxNode): boolean {
-  return node.type === 'identifier' && syntaxFacts(node.tree).localReceivers.has(node.startIndex);
+export function crystalReceiverRecord(node: SyntaxNode): string[] | undefined {
+  return node.type === 'identifier' ? syntaxFacts(node.tree).receivers.get(node.startIndex) : undefined;
 }
 
 /**
- * Per-extraction index of node kinds by id, keyed by the context's node list.
+ * Per-extraction index of nodes by id, keyed by the context's node list.
  * The list only grows during a file's extraction, so the index catches up on
  * the nodes appended since the last lookup: every assignment and every call —
  * including each infix operator, which this grammar parses as a call — asks
  * for its enclosing kind, and a linear scan per ask made a large file quadratic.
  */
-const kindIndex = new WeakMap<object, { kinds: Map<string, string>; scanned: number }>();
+const nodeIndex = new WeakMap<object, { byId: Map<string, Node>; scanned: number }>();
 
-/** Kind of the innermost enclosing scope node, or undefined at file scope. */
-function enclosingKind(ctx: ExtractorContext): string | undefined {
+/** The innermost enclosing scope node: the file's at file scope. */
+function enclosingNode(ctx: ExtractorContext): Node | undefined {
   const parentId = ctx.nodeStack[ctx.nodeStack.length - 1];
   if (!parentId) return undefined;
-  let index = kindIndex.get(ctx.nodes);
+  let index = nodeIndex.get(ctx.nodes);
   if (!index) {
-    index = { kinds: new Map(), scanned: 0 };
-    kindIndex.set(ctx.nodes, index);
+    index = { byId: new Map(), scanned: 0 };
+    nodeIndex.set(ctx.nodes, index);
   }
   for (; index.scanned < ctx.nodes.length; index.scanned++) {
     const node = ctx.nodes[index.scanned]!;
     // First wins, as the `find` this replaces did.
-    if (!index.kinds.has(node.id)) index.kinds.set(node.id, node.kind);
+    if (!index.byId.has(node.id)) index.byId.set(node.id, node);
   }
-  return index.kinds.get(parentId);
+  return index.byId.get(parentId);
 }
 
 /** True when no declaration encloses the node — it sits directly in the file. */
 function atFileScope(ctx: ExtractorContext): boolean {
-  const kind = enclosingKind(ctx);
+  const kind = enclosingNode(ctx)?.kind;
   return kind === undefined || kind === 'file';
 }
 
 /** True when the innermost scope is a type or module body (not a file/function). */
 function inTypeBody(ctx: ExtractorContext): boolean {
-  const kind = enclosingKind(ctx);
+  const kind = enclosingNode(ctx)?.kind;
   return (
     kind === 'class' || kind === 'struct' || kind === 'module' ||
     kind === 'interface' || kind === 'trait' || kind === 'enum'
@@ -420,6 +514,34 @@ function typeName(nameNode: SyntaxNode, source: string): string {
 }
 
 /**
+ * Records on the node of a type what its header declares, its type parameters
+ * and superclass (extraction/crystal-type-record.ts); its mixins and what its
+ * `initialize` types join them as the walk of its body reaches each.
+ */
+export function recordCrystalTypeHead(decl: Pick<Node, 'kind' | 'name' | 'signature'>, node: SyntaxNode): void {
+  const head = typeHead(getChildByField(node, 'name'), getChildByField(node, 'superclass'));
+  if (head) decl.signature = `${decl.kind} ${decl.name}${head}`;
+}
+
+/** `(T) < Base` of a type named by `nameNode`: '' for a plain `class Foo`. */
+function typeHead(nameNode: SyntaxNode | null, superclass: SyntaxNode | null): string {
+  const generic = nameNode?.type === 'generic_type' || nameNode?.type === 'generic_instance_type';
+  const list = generic ? getChildByField(nameNode, 'params') : null;
+  // `T`, or the constant of `*T`.
+  const parameters = (list?.namedChildren ?? [])
+    .map((p: SyntaxNode | null) => (p?.type === 'constant' ? p : p?.namedChildren[0])?.text ?? '')
+    .filter((p: string) => CRYSTAL_PATH.test(p));
+  return crystalTypeHead(parameters, constantPath(superclass));
+}
+
+/** Records what an `initialize` types: each parameter `@x : T`, or that its header could not be read. */
+function recordInitialize(node: SyntaxNode, decl: Node): void {
+  const params = paramsOf(node);
+  if (!params) addToCrystalRecord(decl, crystalUnreadInitializePart());
+  for (const [name, p] of params ?? []) if (p.ivar && p.typed) addToCrystalRecord(decl, crystalInitializedPart(name, p.type));
+}
+
+/**
  * Create a named container node (module / lib / annotation), then walk its body
  * with the container on the scope stack so members get qualified names.
  */
@@ -433,6 +555,7 @@ function extractContainer(
 
   const created = ctx.createNode(kind, typeName(nameNode, ctx.source), node);
   if (!created) return false;
+  if (kind === 'module') recordCrystalTypeHead(created, node);
 
   const body = getChildByField(node, 'body');
   if (body) {
@@ -624,6 +747,8 @@ function extractRecord(node: SyntaxNode, ctx: ExtractorContext): boolean {
     visibility: visibilityOf(node),
   });
   if (!record) return false;
+  const head = typeHead(nameArg, null);
+  if (head) record.signature = `${record.kind} ${record.name}${head}`;
 
   ctx.pushScope(record.id);
   let field = 0;
@@ -641,36 +766,19 @@ function extractRecord(node: SyntaxNode, ctx: ExtractorContext): boolean {
 }
 
 /**
- * A def's header on one line: its text from `def` to the end of the last
- * part before the body (the parameters and their `)`, the return type,
- * `forall`), each comment inside it left out and each run of whitespace
- * read as one space.
+ * A def's header on one line, from `def` to the last token before its body
+ * (headerNodes), each comment in it left out and each run of whitespace read
+ * as one space.
  */
-function defHeader(node: SyntaxNode, source: string, bodyStart: number): string {
+function defHeader(node: SyntaxNode, source: string): string {
   let end = node.startIndex;
-  const parts: SyntaxNode[] = [];
   const comments: [number, number][] = [];
-  for (const child of namedChildrenOf(node)) {
-    if (child.startIndex >= bodyStart) break;
-    if (child.type === 'comment') comments.push([child.startIndex, child.endIndex]);
-    else {
-      parts.push(child);
-      if (child.endIndex > end) end = child.endIndex;
-    }
-  }
-  // The grammar's parameter list holds the parameters, not the parentheses.
-  const params = getChildByField(node, 'params');
-  if (params && params.endIndex === end) {
-    const close = source.indexOf(')', end);
-    if (close >= 0 && close < bodyStart) end = close + 1;
-  }
+  const parts = headerNodes(node);
+  for (const part of parts) if (part.type !== 'comment' && part.endIndex > end) end = part.endIndex;
   while (parts.length > 0) {
     const current = parts.pop()!;
-    for (const child of current.namedChildren) {
-      if (!child) continue;
-      if (child.type === 'comment') comments.push([child.startIndex, child.endIndex]);
-      else parts.push(child);
-    }
+    if (current.type === 'comment') comments.push([current.startIndex, current.endIndex]);
+    else if (current.isNamed) for (const child of namedChildrenOf(current)) parts.push(child);
   }
   comments.sort((x, y) => x[0] - y[0]);
   let text = '';
@@ -739,7 +847,13 @@ export const crystalExtractor: LanguageExtractor = {
         // A file-scope `include Helpers` mixes the module into the top level:
         // the file depends on it, but a file implements nothing.
         const referenceKind = atFileScope(ctx) ? 'references' : 'implements';
+        // The enclosing type's record, or the file's, keeps the mixin: the
+        // reference is an edge, or a failed row, once it is resolved.
+        const recorded = atFileScope(ctx) || inTypeBody(ctx) ? enclosingNode(ctx) : undefined;
         for (const arg of namedChildrenOf(node)) {
+          // `extend self`, and a module by its whole path, its arguments aside.
+          const mixin = arg.type === 'self' ? 'self' : constantPath(arg);
+          if (recorded && mixin) addToCrystalRecord(recorded, crystalMixinPart(node.type, mixin));
           // `Mod` is `constant`; `Enumerable(String)` is `generic_instance_type`
           // — reference the bare constant so it matches the module's own name.
           const target = arg.type === 'generic_instance_type' ? arg.namedChild(0) : arg;
@@ -754,6 +868,15 @@ export const crystalExtractor: LanguageExtractor = {
           });
         }
         return true; // handled — never record a call to a method named "include"
+      }
+
+      // `def initialize(@db : Database)` types an instance variable of its
+      // class: recorded there, and the def itself extracted as any other.
+      case 'method_def': {
+        if (getChildByField(node, 'name')?.text === 'initialize' && !getChildByField(node, 'class') && inTypeBody(ctx)) {
+          recordInitialize(node, enclosingNode(ctx)!);
+        }
+        return false;
       }
 
       // `Red = 1` inside an enum body. Reached only via the core's enum walk
@@ -858,15 +981,13 @@ export const crystalExtractor: LanguageExtractor = {
   /**
    * The declaration line: everything up to the body (or the whole node if
    * bodiless). A def's whole header, which may take several lines (`def
-   * initialize(\n @db : Database,\n …)`), on one line without its comments:
-   * the resolver reads a def's parameters and their types from it.
+   * initialize(\n @db : Database,\n …)`), on one line without its comments.
    */
   getSignature: (node, source) => {
+    if (node.type === 'method_def' || node.type === 'abstract_method_def') return defHeader(node, source);
     const body = getChildByField(node, 'body');
-    const end = body ? body.startIndex : node.endIndex;
-    const header = source.substring(node.startIndex, end).trim();
-    if (node.type !== 'method_def' && node.type !== 'abstract_method_def') return (header.split('\n')[0] ?? '').trim();
-    return defHeader(node, source, end);
+    const header = source.substring(node.startIndex, body ? body.startIndex : node.endIndex).trim();
+    return (header.split('\n')[0] ?? '').trim();
   },
 
   /**

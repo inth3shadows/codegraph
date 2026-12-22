@@ -66,12 +66,25 @@ export function recordedImportType(ref: { referenceName: string; candidates?: st
 export const CRYSTAL_LOCAL_RECEIVER_MARK = 'crystal:local';
 
 /**
+ * A Crystal call whose receiver is a parameter of the def it is written in
+ * (`x.m` in `def go(x : A::Store)`): this mark and the path of the
+ * parameter's type, read from the syntax tree. The resolver finds the class
+ * the path names from there, as Crystal does. A parameter with no such type
+ * is recorded as a local.
+ */
+export const CRYSTAL_PARAM_RECEIVER_MARK = 'crystal:param';
+
+/** The type's path a Crystal call records for its receiver, a parameter; null when it records none. */
+export function recordedCrystalParamType(ref: { candidates?: string[] }): string | null {
+  return ref.candidates?.[0] === CRYSTAL_PARAM_RECEIVER_MARK ? ref.candidates[1] ?? null : null;
+}
+
+/**
  * What of a stored reference's `candidates` the resolver is handed: an import
- * type's record or a Crystal local receiver's mark, which it reads, and
- * nothing else (the other lists a reference may carry were never handed to
+ * type's record or a Crystal receiver's, which it reads, and nothing else (the other lists a reference may carry were never handed to
  * it).
  */
 export function resolverCandidates(ref: { candidates?: string[] }): { candidates?: string[] } {
   const first = ref.candidates?.[0];
-  return first === IMPORT_TYPE_MARK || first === CRYSTAL_LOCAL_RECEIVER_MARK ? { candidates: ref.candidates } : {};
+  return first === IMPORT_TYPE_MARK || first === CRYSTAL_LOCAL_RECEIVER_MARK || first === CRYSTAL_PARAM_RECEIVER_MARK ? { candidates: ref.candidates } : {};
 }

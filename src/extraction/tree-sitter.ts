@@ -49,8 +49,8 @@ import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
 import { pushAll } from '../utils';
 import { indexedMemberName } from '../search/object-member-names';
-import { importTypeModule, importTypeRecord, CRYSTAL_LOCAL_RECEIVER_MARK } from './import-type-record';
-import { isCrystalLocalReceiver } from './languages/crystal';
+import { importTypeModule, importTypeRecord } from './import-type-record';
+import { crystalReceiverRecord, recordCrystalTypeHead } from './languages/crystal';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -6361,14 +6361,15 @@ export class TreeSitterExtractor {
       // constructed receiver has in every language, rather than the receiver's
       // text with its arguments in it (#684).
       const constructed = rubyConstructedClass(receiverNode, this.source);
+      const crystalReceiver = this.language === 'crystal' ? crystalReceiverRecord(receiverNode) : undefined;
       this.unresolvedReferences.push({
         fromNodeId: callerId,
         referenceName: skip ? methodName : constructed ? `new ${constructed}().${methodName}` : `${receiverName}.${methodName}`,
         referenceKind: 'calls',
         line,
         column,
-        // A Crystal local, which the resolver types by nothing.
-        ...(this.language === 'crystal' && isCrystalLocalReceiver(receiverNode) ? { candidates: [CRYSTAL_LOCAL_RECEIVER_MARK] } : {}),
+        // What the tree says of a Crystal local or parameter.
+        ...(crystalReceiver ? { candidates: crystalReceiver } : {}),
       });
       // A capitalized (constant) receiver — `Foo.bar`, a class/module method call
       // — is itself a dependency on that constant; emit a `references` ref so a
@@ -8720,6 +8721,8 @@ export class TreeSitterExtractor {
     // parent. Mixins (`include`/`extend`) are emitted separately by the
     // Crystal extractor's visitNode hook.
     if (this.language === 'crystal') {
+      const decl = this.nodesById.get(classId);
+      if (decl) recordCrystalTypeHead(decl, node);
       const superclass = getChildByField(node, 'superclass');
       if (superclass) {
         // Reference the bare constant so it matches the parent's own

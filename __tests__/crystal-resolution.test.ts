@@ -1561,6 +1561,95 @@ end
 const STORE_PUT = 'Store::put@2';
 const OTHER_PUT = 'Other::put@6';
 
+describe("Crystal def headers read from the tree (round 5: CR4-2, V1)", () => {
+  const svc = (body: string): Record<string, string> => ({
+    'src/stores.cr': STORES,
+    'src/svc.cr': `class Svc\n  getter store : Store\n${body}\n  def plain\n    store.put 1\n  end\nend\n`,
+  });
+
+  it('types a parameter whatever its header holds: a comment with a paren, an annotation, a default with an unbalanced one', async () => {
+    const headers: Record<string, string> = {
+      comment: 'def m(\n    from : Store,\n    store : Other # target (may be empty)\n  )',
+      annotated: 'def m(@[Foo] store : Other)',
+      regex: 'def m(sep = /\\(/, store : Other = Other.new)',
+      string: 'def m(sep = "(", store : Other = Other.new)',
+      interpolated: 'def m(sep = "#{")"})", store : Other = Other.new)',
+      char: "def m(sep = '(', store : Other = Other.new)",
+      words: 'def m(sep = %w[( a], store : Other = Other.new)',
+      last: 'def m(store : Other, sep = /\\)/)',
+      nilable: 'def m(ext store : Other? = nil)',
+    };
+    for (const [shape, header] of Object.entries(headers)) {
+      await calls(svc(`  ${header}\n    store.put 2\n  end`), (callsOf) => {
+        expect(callsOf('Svc::m').filter((c) => c.includes('put')), shape).toEqual([OTHER_PUT]);
+        expect(callsOf('Svc::plain'), shape).toEqual([STORE_PUT]);
+      });
+    }
+  });
+
+  it('gives no edge, never the getter\'s, where a parameter has no plain type or the header can\'t be read', async () => {
+    const headers: Record<string, string> = {
+      untyped: 'def m(@[Foo] store)',
+      union: 'def m(sep = /\\(/, store : Other | Nil = nil)',
+      free: 'def m(sep = "(", store : Other = nil) forall Other',
+      splat: 'def m(sep = "(", *store : Other)',
+      block: 'def m(sep = "(", &store : Other -> Nil)',
+      // The grammar has no quoted external name: the header is an error there.
+      quoted: 'def m("a b" store : Other)',
+      quotedOther: 'def m("a b" x : Other)',
+    };
+    for (const [shape, header] of Object.entries(headers)) {
+      await calls(svc(`  ${header}\n    store.put 2\n  end`), (callsOf) => {
+        expect(callsOf('Svc::m').filter((c) => c.includes('put')), shape).toEqual([]);
+        expect(callsOf('Svc::plain'), shape).toEqual([STORE_PUT]);
+      });
+    }
+  });
+
+  it('types an instance variable by an `initialize` parameter, or by nothing where that header can\'t be read', async () => {
+    await calls({
+      'src/stores.cr': STORES,
+      'src/svc.cr': `class Base
+  @audit : Store
+end
+class Svc < Base
+  def initialize(
+    @store : Store, # primary (rw)
+    sep = /\\)/,
+    @[Foo] @audit : Other # audit log (append only)
+  )
+  end
+  def go
+    @audit.put 1
+  end
+end
+class Quoted < Base
+  def initialize("a b" @audit : Other)
+  end
+  def go
+    @audit.put 1
+  end
+end
+class Plain < Base
+  def go
+    @audit.put 1
+  end
+end
+`,
+    }, (callsOf) => {
+      expect(callsOf('Svc::go')).toEqual([OTHER_PUT]);
+      expect(callsOf('Quoted::go')).toEqual([]);
+      expect(callsOf('Plain::go')).toEqual([STORE_PUT]);
+    });
+  });
+
+  it('keeps the whole header as the signature', async () => {
+    await calls(svc('  def m(\n    from : Store, # source (ro)\n    store : Other # target :)\n  ) : Nil\n    store.put 2\n  end'), (_, cg) => {
+      expect(find(cg, 'Svc::m').signature).toBe('def m( from : Store, store : Other ) : Nil');
+    });
+  });
+});
+
 describe("Crystal splat targets and `out` arguments are locals (round 5: CR4-1, V3)", () => {
   it('links nothing on one, and the getter\'s type where nothing binds the name', async () => {
     const bindings: Record<string, string> = {

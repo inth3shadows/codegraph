@@ -11,7 +11,11 @@
  * gives, four times over.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { Node as TSNode } from 'web-tree-sitter';
+import { CodeGraph } from '../src';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 
@@ -126,5 +130,55 @@ describe('Crystal extraction of a module-wrapped file', () => {
     expect(node('name399')?.visibility).not.toBe('private');
     expect(r.nodes.filter((n) => n.kind === 'enum_member' && n.qualifiedName.startsWith('App::Level399::')).map((n) => n.name))
       .toEqual(['Low', 'High']);
+  });
+});
+
+/** How many list elements resolving the files' references steps through, and how many calls link. */
+async function resolveCounting(files: Record<string, string>): Promise<{ work: number; calls: number }> {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-crystal-cost-'));
+  for (const [rel, src] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), src);
+  }
+  const lists = Array.prototype as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const walks = ['filter', 'some', 'every', 'map', 'find', 'flatMap', 'forEach'];
+  const plain = walks.map((name) => lists[name]!);
+  const split = String.prototype.split;
+  let work = 0;
+  walks.forEach((name, i) => {
+    lists[name] = function (this: unknown[], ...args: unknown[]) {
+      work += this.length;
+      return plain[i]!.apply(this, args);
+    };
+  });
+  // What reading a record costs: its length.
+  String.prototype.split = function (this: string, ...args: unknown[]) {
+    work += this.length;
+    return (split as (...a: unknown[]) => string[]).apply(this, args);
+  } as typeof split;
+  const cg = CodeGraph.initSync(root);
+  try {
+    await cg.indexAll();
+    return { work, calls: cg.getNodesByKind('file').concat(cg.getNodesByKind('method')).reduce((n, node) => n + cg.getCallees(node.id).filter((c) => c.edge.kind === 'calls').length, 0) };
+  } finally {
+    walks.forEach((name, i) => { lists[name] = plain[i]!; });
+    String.prototype.split = split;
+    cg.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe('Crystal resolution', () => {
+  it('reads a type\'s record once, however many instance variables and calls it has', async () => {
+    const wide = (n: number): Record<string, string> => ({
+      'src/dep.cr': 'class Dep\n  def go(x)\n  end\nend\n',
+      'src/wide.cr': `class Wide\n  def initialize(\n${Array.from({ length: n }, (_, i) => `    @dep${i} : Dep, # (${i}`).join('\n')}\n  )\n  end\n${
+        Array.from({ length: n }, (_, i) => `  def m${i}(d : Dep, sep = /\\(/)\n    @dep${i}.go 1\n    d.go 1\n  end`).join('\n')}\nend\n`,
+    });
+    const small = await resolveCounting(wide(100));
+    const large = await resolveCounting(wide(400));
+    expect(small.calls).toBe(100);
+    expect(large.calls).toBe(4 * small.calls);
+    expect(large.work).toBeLessThanOrEqual(8 * small.work);
   });
 });

@@ -8,12 +8,12 @@
  * constant path through Crystal's lookup from where it is written
  * (constantsNamed):
  *
- * - a parameter of the calling def, `def m(x : T)`, read from the def's own
- *   header (the extractor writes the whole header, over as many lines as it
- *   takes, as the def's signature);
+ * - a parameter of the calling def, `def m(x : T)`, whose type the extractor
+ *   records on the call itself;
  * - an instance variable: the declarations of the first of the class and
  *   its ancestors that types it, `@x : T`, `getter x : T` / `property x :
- *   T`, `def initialize(@x : T)`; an untyped one (`getter x`,
+ *   T`, `def initialize(@x : T)` (which the extractor records on the class,
+ *   extraction/crystal-type-record.ts); an untyped one (`getter x`,
  *   `initialize(@x)`) is no declaration of a type, and is passed over;
  * - a bare name the calling def doesn't bind, or `self.x`: the getter of
  *   the first of the class and its ancestors that defines a method of the
@@ -26,7 +26,8 @@
  *   (crystalClassMethodOf), never an instance method or a getter.
  *
  * A local or a block's parameter types nothing: the extractor marks a call on
- * one, from the tree, and it gets no edge. Nor does a type that is not a
+ * one, from the tree, and it gets no edge, as it marks every call on a name in
+ * a def whose header the parser could not read. Nor does a type that is not a
  * plain path (`Logger.class`, `Logger ->`, a union), one the project doesn't
  * declare (`HTTP::Client`), one an `alias` or a type parameter around the
  * declaration names (`class Box(T)`, `forall T`), or one a superclass's
@@ -34,7 +35,8 @@
  */
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
-import { CRYSTAL_LOCAL_RECEIVER_MARK } from '../extraction/import-type-record';
+import { CRYSTAL_LOCAL_RECEIVER_MARK, recordedCrystalParamType } from '../extraction/import-type-record';
+import { readCrystalTypeRecord, type CrystalTypeRecord } from '../extraction/crystal-type-record';
 import { constantsNamed, innermostNamespace } from './ruby-constant-paths';
 import { crystalClassMethodOf, isRubyDeclarationVisible, isRubySuiteFile, rubyAncestry, rubyMethodsOf } from './name-matcher';
 
@@ -48,28 +50,12 @@ const IVAR_CALL = new RegExp(`^@([a-z_]\\w*)\\.(${METHOD})$`);
 const NAME_CALL = new RegExp(`^(self\\.)?([a-z_]\\w*)\\.(${METHOD})$`);
 /** `Foo.m`, `::A::B.m`. */
 const CONSTANT_CALL = new RegExp(`^(::)?([A-Z]\\w*(?:::[A-Z]\\w*)*)\\.(${METHOD})$`);
-/** `class Box(K, V)`, `abstract struct Pair(T) < Base`: group 1 is the type parameters. */
-const GENERIC_HEADER = /^\s*(?:(?:private|abstract)\s+)*(?:class|struct|module)\s+[\w:]+\(([^)]*)\)/;
-
-/**
- * A type written as a plain constant path, where it is written (its lookup
- * starts there), and the type parameters of the def it is written in
- * (`forall T`), which name no class.
- */
+/** A type written as a plain constant path, and where it is written: its lookup starts there. */
 interface WrittenType {
   path: string;
   absolute: boolean;
   filePath: string;
   line: number;
-  free?: ReadonlySet<string>;
-}
-
-/** A def's parameter: its name, whether it assigns an instance variable (`@x : T`), whether a type is written, and that type when it is a plain path. */
-interface Parameter {
-  name: string;
-  ivar: boolean;
-  typed: boolean;
-  type: WrittenType | null;
 }
 
 /** A declaration of a type: the type when it is a plain path (else null), and the file it is written in. */
@@ -79,13 +65,13 @@ interface Declared {
 }
 
 const IVAR_TYPES = new WeakMap<ResolutionContext, Map<string, Node | null>>();
-const DEF_PARAMETERS = new WeakMap<ResolutionContext, Map<string, Parameter[] | null>>();
+const TYPE_RECORDS = new WeakMap<ResolutionContext, Map<string, CrystalTypeRecord>>();
 const TYPE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
 
-/** Drops what was read from the files of a context whose caches are cleared. */
+/** Drops what was read of the declarations of a context whose caches are cleared. */
 export function clearCrystalReceiverMemos(context: ResolutionContext): void {
   IVAR_TYPES.delete(context);
-  DEF_PARAMETERS.delete(context);
+  TYPE_RECORDS.delete(context);
   TYPE_PARAMETERS.delete(context);
 }
 
@@ -112,8 +98,8 @@ export function matchCrystalReceiverCall(ref: UnresolvedRef, context: Resolution
       const caller = context.getNodeById?.(ref.fromNodeId);
       // A macro's parameters are code, typed by nothing here.
       if (caller && /^macro\s/.test(caller.signature ?? '')) return null;
-      const param = caller ? parameterOf(caller, local[2]!, context) : undefined;
-      if (param !== undefined) return onInstance(param && typeNamed(param, context), local[3]!, ref, context);
+      const param = recordedCrystalParamType(ref);
+      if (param !== null) return onInstance(typeNamed(writtenPath(param, ref.filePath, ref.line), context), local[3]!, ref, context);
     }
     return onInstance(getterType(local[2]!, ref, context), local[3]!, ref, context);
   }
@@ -155,7 +141,7 @@ function typeNamed(type: WrittenType, context: ResolutionContext): Node | null {
   const around = type.absolute ? undefined : innermostNamespace(at, context);
   if (!type.absolute) {
     const first = type.path.split('::')[0]!;
-    if (type.free?.has(first) || (around && typeParametersAround(around.qualifiedName, context).has(first))) return null;
+    if (around && typeParametersAround(around.qualifiedName, context).has(first)) return null;
   }
   const found = constantsNamed(type.path, type.absolute, at, context)[0];
   if (!found || (found.kind !== 'class' && found.kind !== 'struct' && found.kind !== 'enum' && found.kind !== 'module')) return null;
@@ -171,7 +157,22 @@ function typeNamed(type: WrittenType, context: ResolutionContext): Node | null {
   return found;
 }
 
-/** The type parameters of the namespace `qn` and of those around it (`class Box(T)`), read from each declaration's header. */
+/** What the type `decl` records of itself, read once. */
+function typeRecord(decl: Node, context: ResolutionContext): CrystalTypeRecord {
+  let memo = TYPE_RECORDS.get(context);
+  if (!memo) TYPE_RECORDS.set(context, (memo = new Map()));
+  let record = memo.get(decl.id);
+  if (!record) memo.set(decl.id, (record = readCrystalTypeRecord(decl.signature)));
+  return record;
+}
+
+/** The declarations of the class, struct, enum or module `qn`: each place that opens it. */
+function typesNamed(qn: string, context: ResolutionContext): Node[] {
+  return context.getNodesByQualifiedName(qn).filter((n) => n.language === 'crystal' &&
+    (n.kind === 'class' || n.kind === 'struct' || n.kind === 'enum' || n.kind === 'module'));
+}
+
+/** The type parameters of the namespace `qn` and of those around it (`class Box(T)`). */
 function typeParametersAround(qn: string, context: ResolutionContext): ReadonlySet<string> {
   let memo = TYPE_PARAMETERS.get(context);
   if (!memo) TYPE_PARAMETERS.set(context, (memo = new Map()));
@@ -179,12 +180,7 @@ function typeParametersAround(qn: string, context: ResolutionContext): ReadonlyS
   if (hit) return hit;
   const names = new Set<string>();
   for (let q = qn; q; q = q.includes('::') ? q.slice(0, q.lastIndexOf('::')) : '') {
-    for (const decl of context.getNodesByQualifiedName(q)) {
-      if (decl.language !== 'crystal' || (decl.kind !== 'class' && decl.kind !== 'struct' && decl.kind !== 'module')) continue;
-      const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
-      const generic = GENERIC_HEADER.exec(lines[decl.startLine - 1] ?? '');
-      if (generic) for (const p of generic[1]!.split(',')) names.add(p.trim().replace(/^\*/, ''));
-    }
+    for (const decl of typesNamed(q, context)) for (const p of typeRecord(decl, context).parameters) names.add(p);
   }
   memo.set(qn, names);
   return names;
@@ -220,7 +216,9 @@ function ivarType(name: string, ref: UnresolvedRef, context: ResolutionContext):
  * The typed declarations `owner` makes of `@name` that a file `from` runs
  * with: a field `@name : T`, a getter or property `name : T`, an
  * `initialize` parameter `@name : T`. A spec's counts only where production
- * code makes none.
+ * code makes none. An `initialize` the parser could not read may type any
+ * variable: where nothing else here does, `@name` has a type no one can
+ * name, which an ancestor's declaration says nothing of.
  */
 function ivarDeclarations(owner: string, name: string, from: string, context: ResolutionContext): Declared[] {
   const out: Declared[] = [];
@@ -234,11 +232,16 @@ function ivarDeclarations(owner: string, name: string, from: string, context: Re
     const declared = declaredType(n);
     if (declared !== undefined) out.push({ type: declared, filePath: n.filePath });
   }
-  for (const init of context.getNodesByQualifiedName(`${owner}::initialize`)) {
-    if (init.language !== 'crystal' || init.kind !== 'method' || init.isStatic === true || !isRubyDeclarationVisible(init, from)) continue;
-    for (const p of defParameters(init, context) ?? []) if (p.ivar && p.name === name && p.typed) out.push({ type: p.type, filePath: init.filePath });
+  const unread: Declared[] = [];
+  for (const decl of typesNamed(owner, context)) {
+    if (!isRubyDeclarationVisible(decl, from)) continue;
+    const record = typeRecord(decl, context);
+    for (const type of record.initialized.get(name) ?? []) {
+      out.push({ type: type === null ? null : writtenPath(type, decl.filePath, decl.startLine), filePath: decl.filePath });
+    }
+    if (record.unreadInitialize) unread.push({ type: null, filePath: decl.filePath });
   }
-  return productionFirst(out);
+  return productionFirst(out.length > 0 ? out : unread);
 }
 
 /**
@@ -301,79 +304,6 @@ function instanceOwner(ref: UnresolvedRef, context: ResolutionContext): Node | n
   return innermostNamespace(ref, context) ?? null;
 }
 
-/** The parameter `name` of the def `caller`: its type (null when none, or not a plain path); undefined when it has no such parameter. */
-function parameterOf(caller: Node, name: string, context: ResolutionContext): WrittenType | null | undefined {
-  if (caller.kind !== 'method' && caller.kind !== 'function') return undefined;
-  const p = defParameters(caller, context)?.find((q) => !q.ivar && q.name === name);
-  return p ? p.type : undefined;
-}
-
-/**
- * A def's parameters, read from its signature, which the extractor writes as
- * the def's whole header on one line; null for a signature that is no def's.
- */
-function defParameters(def: Node, context: ResolutionContext): Parameter[] | null {
-  let memo = DEF_PARAMETERS.get(context);
-  if (!memo) DEF_PARAMETERS.set(context, (memo = new Map()));
-  const hit = memo.get(def.id);
-  if (hit !== undefined) return hit;
-  const params = readParameters(def);
-  memo.set(def.id, params);
-  return params;
-}
-
-function readParameters(def: Node): Parameter[] | null {
-  const header = withoutLiterals(def.signature ?? '');
-  const head = /^(?:(?:private|protected|abstract)\s+)*def\s+[^\s(]+/.exec(header);
-  if (!head) return null;
-  const params: Parameter[] = [];
-  const open = /^\s*\(/.exec(header.slice(head[0].length));
-  if (!open) return params;
-  const start = head[0].length + open[0].length - 1;
-  const close = closingParen(header, start);
-  if (close < 0) return null;
-  const forall = /\bforall\s+([A-Z]\w*(?:\s*,\s*[A-Z]\w*)*)\s*$/.exec(header.slice(close));
-  const free = forall ? new Set(forall[1]!.split(',').map((s) => s.trim())) : undefined;
-  for (const raw of splitTopLevel(header.slice(start + 1, close - 1))) {
-    const p = raw.replace(/\s+/g, ' ').trim();
-    if (/^[*&]/.test(p)) {
-      const splat = /^[*&]{1,2}([a-z_]\w*)/.exec(p);
-      if (splat) params.push({ name: splat[1]!, ivar: false, typed: false, type: null });
-      continue;
-    }
-    // `external internal : T`: the internal name is the one bound.
-    const named = /^(?:[a-z_]\w* )?(@{1,2})?([a-z_]\w*)/.exec(p);
-    if (!named) continue;
-    const rest = p.slice(named[0].length);
-    const typed = /^ ?: /.test(rest);
-    params.push({
-      name: named[2]!,
-      ivar: named[1] === '@',
-      typed,
-      type: typed ? writtenType(rest.replace(/^ ?: /, ''), def.filePath, def.startLine, free) : null,
-    });
-  }
-  return params;
-}
-
-/** The parts of a parameter list between its top-level commas. */
-function splitTopLevel(s: string): string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c === '(' || c === '[' || c === '{') depth++;
-    else if (c === ')' || c === ']' || c === '}') depth--;
-    else if (c === ',' && depth === 0) {
-      parts.push(s.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(s.slice(start));
-  return parts.filter((p) => p.trim() !== '');
-}
-
 /** The index past the group opening at `open`, -1 when it doesn't close. */
 function closingParen(s: string, open: number): number {
   let depth = 0;
@@ -384,14 +314,20 @@ function closingParen(s: string, open: number): number {
   return -1;
 }
 
+/** A path the extractor recorded, `A::Store` or `::A::Store`, where it is written. */
+function writtenPath(path: string, filePath: string, line: number): WrittenType {
+  const absolute = path.startsWith('::');
+  return { path: absolute ? path.slice(2) : path, absolute, filePath, line };
+}
+
 /**
  * The type a type expression names when it is a plain constant path, with
  * type arguments (`Box(Int32)`) or nilable (`Logger?`), and nothing after it
  * but a default value: null for anything else (`Logger.class`, `Logger ->`,
  * `A | B`, `Pointer(A)*`).
  */
-function writtenType(text: string, filePath: string, line: number, free?: ReadonlySet<string>): WrittenType | null {
-  const m = /^\s*(::)?([A-Z]\w*(?:::[A-Z]\w*)*)/.exec(text);
+function writtenType(text: string, filePath: string, line: number): WrittenType | null {
+  const m = /^\s*((?:::)?[A-Z]\w*(?:::[A-Z]\w*)*)/.exec(text);
   if (!m) return null;
   let i = m[0].length;
   if (text[i] === '(') {
@@ -399,11 +335,5 @@ function writtenType(text: string, filePath: string, line: number, free?: Readon
     if (i < 0) return null;
   }
   if (text[i] === '?') i++;
-  return /^\s*(?:=(?![=~>])[\s\S]*)?$/.test(text.slice(i)) ? { path: m[2]!, absolute: m[1] !== undefined, filePath, line, free } : null;
-}
-
-/** A header with its string and char literals emptied, so a `,` or `(` in a default value splits nothing. */
-function withoutLiterals(text: string): string {
-  if (!text.includes('"') && !text.includes("'")) return text;
-  return text.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, (s) => `${s[0]}${s[0]}`);
+  return /^\s*(?:=(?![=~>])[\s\S]*)?$/.test(text.slice(i)) ? writtenPath(m[1]!, filePath, line) : null;
 }
