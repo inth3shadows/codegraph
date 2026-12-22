@@ -119,13 +119,42 @@ interface ScopeTable {
 /** Per parse tree, what each scope node binds, by node id; null for a node that binds nothing. */
 const SCOPE_TABLES = new WeakMap<Tree, Map<number, ScopeTable | null>>();
 
-/** Per parse tree, each node's parent, by node id: the runtime finds a parent by descending from the root, every time. */
+/**
+ * Per parse tree, each node's parent, by node id. The runtime finds a parent by
+ * descending from the root and scanning each level's children, every time: in a
+ * flat module that is the whole file's declarations before the node, so the
+ * parents are read once per tree, top down, in one walk.
+ */
 const PARENTS = new WeakMap<Tree, Map<number, SyntaxNode | null>>();
 
-/** `node`'s parent, read once per node. */
+/** Every node's parent in `tree`, by one walk of a cursor. */
+function readParents(tree: Tree): Map<number, SyntaxNode | null> {
+  const parents = new Map<number, SyntaxNode | null>();
+  const cursor = tree.walk();
+  const ancestors: SyntaxNode[] = [];
+  let node = cursor.currentNode;
+  parents.set(node.id, null);
+  for (;;) {
+    if (cursor.gotoFirstChild()) {
+      ancestors.push(node);
+    } else {
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) {
+          cursor.delete();
+          return parents;
+        }
+        ancestors.pop();
+      }
+    }
+    node = cursor.currentNode;
+    parents.set(node.id, ancestors[ancestors.length - 1] ?? null);
+  }
+}
+
+/** `node`'s parent, from its tree's walk (`readParents`). */
 export function parentOf(node: SyntaxNode): SyntaxNode | null {
   let perTree = PARENTS.get(node.tree);
-  if (!perTree) PARENTS.set(node.tree, (perTree = new Map()));
+  if (!perTree) PARENTS.set(node.tree, (perTree = readParents(node.tree)));
   let parent = perTree.get(node.id);
   if (parent === undefined) perTree.set(node.id, (parent = node.parent));
   return parent;
@@ -264,7 +293,7 @@ function readScopeTable(p: SyntaxNode, source: string): ScopeTable | null {
 
 /** Whether a `let` is local to an expression, rather than a module's or a class's declaration. */
 function isLocalDefn(defn: SyntaxNode): boolean {
-  const decl = defn.parent;
+  const decl = parentOf(defn);
   return decl?.type === 'declaration_expression' && decl.childForFieldName('in') !== null;
 }
 
@@ -283,7 +312,7 @@ function isTypeDefinition(node: SyntaxNode): boolean {
 
 /** The name of the type a member is declared in. */
 function enclosingTypeName(at: SyntaxNode, source: string): string | null {
-  for (let p = at.parent; p; p = p.parent) if (isTypeDefinition(p)) return ownTypeName(p, source);
+  for (let p = parentOf(at); p; p = parentOf(p)) if (isTypeDefinition(p)) return ownTypeName(p, source);
   return null;
 }
 

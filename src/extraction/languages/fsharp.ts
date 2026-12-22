@@ -226,7 +226,7 @@ function codeChildren(node: SyntaxNode): SyntaxNode[] {
  * it: the body walker visits every node, and the nested ones are the same call.
  */
 function callOf(node: SyntaxNode, source: string): { written: Written; args: FsharpArgument[] } | null {
-  const parent = node.parent;
+  const parent = parentOf(node);
   if (parent && parent.type === 'application_expression' && codeChildren(parent)[0]?.equals(node)) return null;
   let current = node;
   for (let first = codeChildren(current)[0]; first?.type === 'application_expression'; first = codeChildren(current)[0]) current = first;
@@ -404,7 +404,7 @@ function valueName(node: SyntaxNode, source: string): { written: Written; positi
   }
   // `Lib.Cases2.Done` reads as a `dot_expression` of a path and a field.
   if (node.type !== 'long_identifier' && node.type !== 'long_identifier_or_op' && node.type !== 'dot_expression') return null;
-  const parent = node.parent;
+  const parent = parentOf(node);
   if (!parent || parent.type === 'long_identifier_or_op') return null;
   const isValue =
     (VALUE_PARENTS.has(parent.type) &&
@@ -430,14 +430,14 @@ function valueName(node: SyntaxNode, source: string): { written: Written; positi
 function labelledCall(infix: SyntaxNode, source: string): { line: number; column: number; name: string } | null {
   let arg: SyntaxNode = infix;
   // The grammar reads `Name = Name.unwrap n` as `(Name = Name.unwrap) n`: the application is the argument.
-  while (arg.parent?.type === 'application_expression' && codeChildren(arg.parent)[0]?.equals(arg)) arg = arg.parent;
+  for (let up = parentOf(arg); up?.type === 'application_expression' && codeChildren(up)[0]?.equals(arg); up = parentOf(arg)) arg = up;
   if (!namedArgumentLabel(arg, source)) return null;
-  while (arg.parent?.type === 'tuple_expression') arg = arg.parent;
-  if (arg.parent?.type === 'paren_expression') arg = arg.parent;
-  const app = arg.parent;
+  for (let up = parentOf(arg); up?.type === 'tuple_expression'; up = parentOf(arg)) arg = up;
+  if (parentOf(arg)?.type === 'paren_expression') arg = parentOf(arg)!;
+  const app = parentOf(arg);
   if (app?.type !== 'application_expression' || codeChildren(app)[0]?.equals(arg)) return null;
   let outer = app;
-  while (outer.parent?.type === 'application_expression' && codeChildren(outer.parent)[0]?.equals(outer)) outer = outer.parent;
+  for (let up = parentOf(outer); up?.type === 'application_expression' && codeChildren(up)[0]?.equals(outer); up = parentOf(outer)) outer = up;
   const call = callOf(outer, source);
   return call ? { line: call.written.at.startPosition.row + 1, column: call.written.at.startPosition.column, name: call.written.path.join('.') } : null;
 }
@@ -1019,8 +1019,8 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext): void {
 
 /** Whether the type body around an `abstract` member also has a `default` of that name. */
 function hasDefaultBeside(memberDefn: SyntaxNode, name: string, source: string): boolean {
-  let body = memberDefn.parent;
-  while (body && body.type === 'type_extension_elements') body = body.parent;
+  let body = parentOf(memberDefn);
+  while (body && body.type === 'type_extension_elements') body = parentOf(body);
   if (!body) return false;
   return body.descendantsOfType('member_defn').some((m) => {
     if (m.equals(memberDefn)) return false;
@@ -1283,7 +1283,8 @@ function handleBinding(
   const decorators: string[] = classLocal ? ['let', ...keywords] : [...keywords];
   // A binding joined by `and` is in scope where its group starts when the group is `let rec`.
   if (!first) decorators.push('and');
-  const attrs = first && defn.parent ? childOfTypes(defn.parent, 'attributes') : null;
+  const defnParent = first ? parentOf(defn) : null;
+  const attrs = defnParent ? childOfTypes(defnParent, 'attributes') : null;
   decorators.push(...attributeNames(attrs, source), ...attributeNames(patternHolder ? childOfTypes(patternHolder, 'attributes') : null, source));
 
   const extra: Record<string, unknown> = {
@@ -1597,7 +1598,8 @@ export const fsharpExtractor: LanguageExtractor = {
 
     // --- Code written straight in a file, namespace or module: it runs there ---
 
-    if (TOP_LEVEL_EXPRESSIONS.has(node.type) && node.parent !== null && TOP_LEVEL_SCOPES.has(node.parent.type)) {
+    const parent = TOP_LEVEL_EXPRESSIONS.has(node.type) ? parentOf(node) : null;
+    if (parent && TOP_LEVEL_SCOPES.has(parent.type)) {
       visitBody(ctx, node, topScopeId(ctx));
       return true;
     }

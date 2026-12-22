@@ -12,6 +12,7 @@
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
 import { getParser, isGrammarLoaded, loadGrammarsForLanguages } from '../extraction/grammars';
 import { blankCsharpPreprocessorDirectives } from '../extraction/languages/csharp';
+import { indexParseBudgetMs, parseWithinBudget } from '../extraction/parse-budget';
 import { razorRootNamespace } from './dotnet-projects';
 import { razorAsCsharp, type RazorCsharp } from './razor-csharp';
 import type { ResolutionContext } from './types';
@@ -59,12 +60,12 @@ function isRazorFile(file: string): boolean {
   return /\.(razor|cshtml)$/i.test(file);
 }
 
-function parseCsharp(text: string): Tree {
+/** The tree of C# `text`, or null when its parse runs past indexing's budget for a source that long (#3274): then the file is not read. */
+function parseCsharp(text: string): Tree | null {
   const parser = getParser('csharp');
   if (!parser) throw new Error('The C# grammar is not loaded: ReferenceResolver.prepare() runs before a C# or Razor name is looked up in F#.');
-  const tree = parser.parse(blankCsharpPreprocessorDirectives(text));
-  if (!tree) throw new Error('The C# parser returned no tree.');
-  return tree;
+  const source = blankCsharpPreprocessorDirectives(text);
+  return parseWithinBudget(parser, source, 'csharp', indexParseBudgetMs(source.length));
 }
 
 function csharpFileUnit(file: string, tree: Tree): CsharpUnit {
@@ -119,13 +120,13 @@ export function csharpUnitOf(file: string, context: ResolutionContext): CsharpUn
     if (context.readFile(file) !== null) {
       const razor = razorAsCsharp(file, (p) => context.readFile(p), (dir) => razorRootNamespace(dir, context));
       const tree = parseCsharp(razor.text);
-      made = { tree, unit: razorUnit(file, tree, razor) };
+      made = tree ? { tree, unit: razorUnit(file, tree, razor) } : null;
     }
   } else {
     const text = context.readFile(file);
     if (text !== null) {
       const tree = parseCsharp(text);
-      made = { tree, unit: csharpFileUnit(file, tree) };
+      made = tree ? { tree, unit: csharpFileUnit(file, tree) } : null;
     }
   }
   units.set(file, made);

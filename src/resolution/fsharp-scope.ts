@@ -154,6 +154,53 @@ function containerOfNode(node: Node): string {
   return fsharpContainerOf(node.qualifiedName) || implicitModule(node.filePath);
 }
 
+/** A file's nodes by qualified name, built once per list the context hands out for the file. */
+interface FileNodeIndex {
+  byQualifiedName: Map<string, Node[]>;
+  /** Per container (`containerOfNode`), its `let` and type declarations in source order, with the latest one not joined by `and` at or before each. */
+  groups?: Map<string, { declarations: Node[]; heads: (Node | null)[] }>;
+  /** Whether the file compiles its top level into a module of its own (`hasImplicitModule`). */
+  implicitModule?: boolean;
+  fileNode?: Node | null;
+}
+
+const FILE_NODE_INDEXES = new WeakMap<readonly Node[], FileNodeIndex>();
+
+function fileNodeIndex(nodes: readonly Node[]): FileNodeIndex {
+  let index = FILE_NODE_INDEXES.get(nodes);
+  if (!index) {
+    const byQualifiedName = new Map<string, Node[]>();
+    for (const n of nodes) {
+      const same = byQualifiedName.get(n.qualifiedName);
+      if (same) same.push(n);
+      else byQualifiedName.set(n.qualifiedName, [n]);
+    }
+    FILE_NODE_INDEXES.set(nodes, (index = { byQualifiedName }));
+  }
+  return index;
+}
+
+/** The nodes of `nodes` named `qualifiedName`. */
+function nodesNamedIn(nodes: readonly Node[], qualifiedName: string): readonly Node[] {
+  return fileNodeIndex(nodes).byQualifiedName.get(qualifiedName) ?? [];
+}
+
+/**
+ * The nodes of `node`'s file that may hold it: those whose qualified name is
+ * `node`'s or a leading part of it (a scope's declarations are named under
+ * it). A caller still checks the position.
+ */
+function possibleHoldersOf(node: Node, nodes: readonly Node[]): Node[] {
+  const segments = node.qualifiedName.split('::');
+  const out: Node[] = [];
+  for (let i = 1; i <= segments.length; i++) pushAll(out, nodesNamedIn(nodes, segments.slice(0, i).join('::')));
+  return out;
+}
+
+function pushAll(into: Node[], from: readonly Node[]): void {
+  for (const n of from) into.push(n);
+}
+
 function isPathPrefix(prefix: string, path: string): boolean {
   return path === prefix || path.startsWith(`${prefix}.`);
 }
@@ -780,7 +827,16 @@ function dotnetNameOf(node: Node, nodesInFile: readonly Node[]): string {
  * part of an assembly.
  */
 function hasImplicitModule(filePath: string, nodesInFile: readonly Node[]): boolean {
-  return !/\.fsx$/i.test(filePath) && nodesInFile.some((n) => DOTNET_KINDS.has(n.kind) && n.kind !== 'module' && !n.qualifiedName.includes('::'));
+  if (/\.fsx$/i.test(filePath)) return false;
+  const index = fileNodeIndex(nodesInFile);
+  return (index.implicitModule ??= nodesInFile.some((n) => DOTNET_KINDS.has(n.kind) && n.kind !== 'module' && !n.qualifiedName.includes('::')));
+}
+
+/** The file node among a file's nodes. */
+function fileNodeOf(nodesInFile: readonly Node[]): Node | null {
+  const index = fileNodeIndex(nodesInFile);
+  if (index.fileNode === undefined) index.fileNode = nodesInFile.find((n) => n.kind === 'file') ?? null;
+  return index.fileNode;
 }
 
 const DOTNET_DECLARATIONS = new WeakMap<ResolutionContext, Map<string, DotnetDeclaration | null>>();
@@ -818,7 +874,7 @@ function readDotnetDeclaration(node: Node, context: ResolutionContext): DotnetDe
     if (node.kind === 'module') namespace.push(...node.name.split('.').slice(0, -1));
     else {
       // Outside any namespace or module: in the module the file's top level compiles into.
-      owner = hasImplicitModule(node.filePath, nodes) ? (nodes.find((n) => n.kind === 'file') ?? null) : null;
+      owner = hasImplicitModule(node.filePath, nodes) ? fileNodeOf(nodes) : null;
       if (!owner) return null;
     }
   }
@@ -826,7 +882,7 @@ function readDotnetDeclaration(node: Node, context: ResolutionContext): DotnetDe
   for (const segment of segments) {
     qualified = qualified === '' ? segment : `${qualified}::${segment}`;
     // A type and a module of one name share a qualified name: the one around the declaration is meant.
-    const around = nodes.filter((n) => n.qualifiedName === qualified && n.id !== node.id && containsLine(n, node.startLine));
+    const around = nodesNamedIn(nodes, qualified).filter((n) => n.id !== node.id && containsLine(n, node.startLine));
     const scope = around.find((n) => n.kind === 'namespace' || n.kind === 'module') ?? around[0];
     if (!scope) return null;
     if (scope.kind === 'namespace') {
@@ -837,7 +893,7 @@ function readDotnetDeclaration(node: Node, context: ResolutionContext): DotnetDe
       owner = scope;
     } else if (isTypeExtension(scope)) {
       // What an extension in the type's own file adds is the type's; what one elsewhere adds, no other language can name.
-      const extended = nodes.find((n) => n.qualifiedName === qualified && TYPE_DEFINITION_KINDS.has(n.kind) && !isTypeExtension(n));
+      const extended = nodesNamedIn(nodes, qualified).find((n) => TYPE_DEFINITION_KINDS.has(n.kind) && !isTypeExtension(n));
       if (!extended) return null;
       owner = extended;
     } else {
@@ -946,7 +1002,7 @@ export function fsharpResultTypes(value: Node, context: ResolutionContext): Node
 function unionCaseDotnetName(candidate: Node, nodesInFile: readonly Node[]): string | null {
   if (candidate.kind !== 'enum_member') return null;
   const owner = candidate.qualifiedName.slice(0, candidate.qualifiedName.lastIndexOf('::'));
-  if (!nodesInFile.some((n) => n.qualifiedName === owner && n.kind === 'union')) return null;
+  if (!nodesNamedIn(nodesInFile, owner).some((n) => n.kind === 'union')) return null;
   return candidate.signature ? `New${candidate.name}` : candidate.name;
 }
 
@@ -960,7 +1016,7 @@ function hasModuleSuffix(module: Node, nodesInFile: readonly Node[]): boolean {
     const { name, args } = attributeOf(d);
     return isAttribute(name, 'CompilationRepresentation') && args.some((a) => lastSegmentOf(a) === 'ModuleSuffix');
   }) === true ||
-    nodesInFile.some((n) => n.qualifiedName === module.qualifiedName && TYPE_DEFINITION_KINDS.has(n.kind));
+    nodesNamedIn(nodesInFile, module.qualifiedName).some((n) => TYPE_DEFINITION_KINDS.has(n.kind));
 }
 
 function containsLine(node: Node, line: number): boolean {
@@ -1024,7 +1080,7 @@ function isAssemblyInternal(candidate: Node, context: ResolutionContext): boolea
   if (cached !== undefined) return cached;
   const closed = (n: Node): boolean => n.visibility === 'private' || n.visibility === 'internal';
   const internal = closed(candidate) || candidate.decorators?.[0] === 'let' ||
-    context.getNodesInFile(candidate.filePath).some((n) =>
+    possibleHoldersOf(candidate, context.getNodesInFile(candidate.filePath)).some((n) =>
       n.id !== candidate.id && closed(n) && TYPE_KINDS.has(n.kind) && containsPosition(n, candidate.startLine, candidate.startColumn));
   perContext.set(candidate.id, internal);
   return internal;
@@ -1371,7 +1427,7 @@ function isPrivateAccessible(candidate: Node, ref: UnresolvedRef, refContainer: 
   if (!limits) {
     const nodes = context.getNodesInFile(candidate.filePath);
     const scopes = fileScopeOf(candidate.filePath, context);
-    limits = [candidate, ...nodes.filter((n) => n.id !== candidate.id && TYPE_KINDS.has(n.kind) && containsPosition(n, candidate.startLine, candidate.startColumn))]
+    limits = [candidate, ...possibleHoldersOf(candidate, nodes).filter((n) => n.id !== candidate.id && TYPE_KINDS.has(n.kind) && containsPosition(n, candidate.startLine, candidate.startColumn))]
       // A class's `let` is the classLet rule's (isFsharpCandidateReachable).
       .filter((n) => n.visibility === 'private' && n.decorators?.[0] !== 'let')
       .map((n) => {
@@ -1403,7 +1459,7 @@ function isNotYetInScope(candidate: Node, ref: UnresolvedRef, context: Resolutio
   if (!below && !ownBody) return false;
   const nodes = context.getNodesInFile(candidate.filePath);
   const recursive = (n: Node): boolean => (n.kind === 'module' || n.kind === 'namespace') && n.decorators?.includes('rec') === true;
-  if (nodes.some((n) => recursive(n) && containsPosition(n, candidate.startLine, candidate.startColumn) && containsPosition(n, ref.line, ref.column))) {
+  if (possibleHoldersOf(candidate, nodes).some((n) => recursive(n) && containsPosition(n, candidate.startLine, candidate.startColumn) && containsPosition(n, ref.line, ref.column))) {
     return false;
   }
   if (ownBody && candidate.decorators?.includes('rec')) return false;
@@ -1420,16 +1476,46 @@ function isNotYetInScope(candidate: Node, ref: UnresolvedRef, context: Resolutio
  */
 function recursiveGroupStart(candidate: Node, context: ResolutionContext): number | null {
   if (!candidate.decorators?.includes('and')) return null;
-  const container = containerOfNode(candidate);
-  const declaration = (n: Node): boolean =>
-    LET_BOUND_KINDS.has(n.kind) || n.decorators?.[0] === 'let' || (TYPE_KINDS.has(n.kind) && n.kind !== 'module');
-  const earlier = context.getNodesInFile(candidate.filePath)
-    .filter((n) => declaration(n) && containerOfNode(n) === container &&
-      (n.startLine < candidate.startLine || (n.startLine === candidate.startLine && n.startColumn < candidate.startColumn)))
-    .sort((a, b) => b.startLine - a.startLine || b.startColumn - a.startColumn);
-  const head = earlier.find((n) => !n.decorators?.includes('and'));
+  const group = declarationGroupsOf(context.getNodesInFile(candidate.filePath)).get(containerOfNode(candidate));
+  if (!group) return null;
+  // The last declaration of the container before the candidate, by binary search.
+  const before = (n: Node): boolean => n.startLine < candidate.startLine || (n.startLine === candidate.startLine && n.startColumn < candidate.startColumn);
+  let lo = 0;
+  let hi = group.declarations.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (before(group.declarations[mid]!)) lo = mid + 1;
+    else hi = mid;
+  }
+  const head = lo > 0 ? group.heads[lo - 1] : null;
   if (!head) return null;
   return TYPE_KINDS.has(head.kind) || head.decorators?.includes('rec') ? head.startLine : null;
+}
+
+/** A file's `let` and type declarations per container, in source order, each with the nearest one at or before it not joined by `and`. */
+function declarationGroupsOf(nodes: readonly Node[]): Map<string, { declarations: Node[]; heads: (Node | null)[] }> {
+  const index = fileNodeIndex(nodes);
+  if (index.groups) return index.groups;
+  const declaration = (n: Node): boolean =>
+    LET_BOUND_KINDS.has(n.kind) || n.decorators?.[0] === 'let' || (TYPE_KINDS.has(n.kind) && n.kind !== 'module');
+  const groups = new Map<string, { declarations: Node[]; heads: (Node | null)[] }>();
+  for (const n of nodes) {
+    if (!declaration(n)) continue;
+    const container = containerOfNode(n);
+    let group = groups.get(container);
+    if (!group) groups.set(container, (group = { declarations: [], heads: [] }));
+    group.declarations.push(n);
+  }
+  for (const group of groups.values()) {
+    group.declarations.sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
+    let head: Node | null = null;
+    for (const n of group.declarations) {
+      if (!n.decorators?.includes('and')) head = n;
+      group.heads.push(head);
+    }
+  }
+  index.groups = groups;
+  return groups;
 }
 
 /**

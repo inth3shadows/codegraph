@@ -19,6 +19,8 @@ const ATTRIBUTE = /([\w.:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 export function msbuildElements(xml: string, names: ReadonlySet<string>): MsbuildElement[] {
   const text = xml.replace(/<!--[\s\S]*?-->/g, '').replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '');
   const found: MsbuildElement[] = [];
+  // Lower-cased once: an element's closing tag is found in it, case aside.
+  const lower = text.toLowerCase();
   for (const tag of text.matchAll(START_TAG)) {
     const name = tag[1]!;
     if (!names.has(name.toLowerCase())) continue;
@@ -27,7 +29,7 @@ export function msbuildElements(xml: string, names: ReadonlySet<string>): Msbuil
     let inner = '';
     if (tag[3] !== '/') {
       const start = tag.index! + tag[0].length;
-      const end = text.toLowerCase().indexOf(`</${name.toLowerCase()}`, start);
+      const end = lower.indexOf(`</${name.toLowerCase()}`, start);
       inner = end < 0 ? '' : text.slice(start, end);
     }
     found.push({ name, attributes, text: inner });

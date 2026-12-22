@@ -275,6 +275,15 @@ interface TreeMemo {
   typeParameters: Map<number, string[]>;
   /** Null while being read: a base list that names its own type through itself reads as none. */
   baseTypes: Map<number, Node[] | null>;
+  /** Per scope node, what its children bind (`Lookup.bindersOf`). */
+  binders: Map<number, Map<string, ChildBinder[]>>;
+}
+
+/** The first node in one child of a scope, in source order, that binds a name for code after it. */
+interface ChildBinder {
+  childStart: number;
+  childId: number;
+  binder: SyntaxNode;
 }
 
 const TREE_MEMOS = new WeakMap<object, TreeMemo>();
@@ -289,6 +298,7 @@ function treeMemoOf(node: SyntaxNode): TreeMemo {
       levels: new Map(),
       typeParameters: new Map(),
       baseTypes: new Map(),
+      binders: new Map(),
     };
     TREE_MEMOS.set(node.tree, memo);
   }
@@ -740,10 +750,16 @@ class Lookup {
 
   /** Whether `node` binds the local name `name`. */
   private binds(node: SyntaxNode, name: string): boolean {
+    return this.boundNames(node).includes(name);
+  }
+
+  /** The local names `node` binds. */
+  private boundNames(node: SyntaxNode): string[] {
+    const named = (n: SyntaxNode | null | undefined): string[] => (n ? [n.text] : []);
     switch (node.type) {
       case 'variable_declarator':
         // A field's declarator is a member, found as one.
-        return fieldOf(node, 'name')?.text === name && node.parent?.parent?.type !== 'field_declaration' && node.parent?.parent?.type !== 'event_field_declaration';
+        return node.parent?.parent?.type !== 'field_declaration' && node.parent?.parent?.type !== 'event_field_declaration' ? named(fieldOf(node, 'name')) : [];
       case 'parameter':
       case 'declaration_pattern':
       case 'recursive_pattern':
@@ -751,37 +767,62 @@ class Lookup {
       case 'catch_declaration':
       case 'local_function_statement':
       case 'from_clause':
-        return fieldOf(node, 'name')?.text === name;
+        return named(fieldOf(node, 'name'));
       case 'foreach_statement':
-        return fieldOf(node, 'left')?.text === name;
+        return named(fieldOf(node, 'left'));
       case 'implicit_parameter':
-        return node.text === name;
+        return [node.text];
       case 'var_pattern':
       case 'tuple_pattern':
       case 'parenthesized_variable_designation':
-        return node.childrenForFieldName('name').some((c) => c?.text === name);
+        return node.childrenForFieldName('name').flatMap((c) => named(c));
       case 'let_clause':
       case 'join_clause':
       case 'join_into_clause': {
         // The range variable is the first name the clause writes.
         const first = namedChildrenOf(node)[0];
-        return first?.type === 'identifier' && first.text === name;
+        return first?.type === 'identifier' ? [first.text] : [];
       }
       default:
-        return false;
+        return [];
     }
   }
 
-  /** The node that binds `name` in `node` for code written after it: nothing inside what closes its own scope. */
-  private binderIn(node: SyntaxNode, name: string): SyntaxNode | null {
-    // A local function is named in the scope around it; what it declares stays inside.
-    if (CLOSED_SCOPES.has(node.type)) return node.type === 'local_function_statement' && this.binds(node, name) ? node : null;
-    if (this.binds(node, name)) return node;
-    for (const child of namedChildrenOf(node)) {
-      const found = this.binderIn(child, name);
-      if (found) return found;
+  /**
+   * What the children of scope `scope` bind for code written after them, read
+   * once per scope: per name, each child's first binder of it in source order —
+   * nothing inside what closes its own scope, but a local function's own name.
+   */
+  private bindersOf(scope: SyntaxNode): Map<string, ChildBinder[]> {
+    const memo = treeMemoOf(scope).binders;
+    const cached = memo.get(scope.id);
+    if (cached) return cached;
+    const table = new Map<string, ChildBinder[]>();
+    for (const child of namedChildrenOf(scope)) {
+      const seen = new Set<string>();
+      const add = (binder: SyntaxNode): void => {
+        for (const name of this.boundNames(binder)) {
+          if (seen.has(name)) continue;
+          seen.add(name);
+          let list = table.get(name);
+          if (!list) table.set(name, (list = []));
+          list.push({ childStart: child.startIndex, childId: child.id, binder });
+        }
+      };
+      const stack: SyntaxNode[] = [child];
+      while (stack.length > 0) {
+        const node = stack.pop()!;
+        if (CLOSED_SCOPES.has(node.type)) {
+          if (node.type === 'local_function_statement') add(node);
+          continue;
+        }
+        add(node);
+        const children = namedChildrenOf(node);
+        for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]!);
+      }
     }
-    return null;
+    memo.set(scope.id, table);
+    return table;
   }
 
   /**
@@ -793,11 +834,10 @@ class Lookup {
     // A type's members are found as members, in any order.
     if (scope.type === 'declaration_list') return null;
     if (this.binds(scope, name)) return scope;
-    for (const child of namedChildrenOf(scope)) {
-      if (child.startIndex > at.startIndex) break;
-      if (child.id === below.id) continue;
-      const found = this.binderIn(child, name);
-      if (found) return found;
+    for (const entry of this.bindersOf(scope).get(name) ?? []) {
+      if (entry.childStart > at.startIndex) break;
+      if (entry.childId === below.id) continue;
+      return entry.binder;
     }
     return null;
   }
