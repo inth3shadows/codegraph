@@ -8242,7 +8242,8 @@ function stdMethodNames(language: string): ReadonlySet<string> | null {
     case 'python': return PYTHON_STD_METHODS;
     case 'scala': return SCALA_STD_METHODS;
     case 'java': return JAVA_STD_METHODS;
-    case 'ruby': return RUBY_STD_METHODS;
+    // Crystal's core classes answer the same `?` and `!` names.
+    case 'ruby': case 'crystal': return RUBY_STD_METHODS;
     default: return null;
   }
 }
@@ -10412,10 +10413,19 @@ function rubyRunOf(filePath: string): string {
  * (`::ApplicationController`, or `Outer::::Foo` inside a namespace), and is
  * the top-level constant all the same.
  */
-function rubyNamespacesNamed(qn: string, context: ResolutionContext): Node[] {
-  const found = context.getNodesByQualifiedName(qn).filter(isRubyNamespace);
-  return qn.includes('::') ? found : [...found, ...context.getNodesByName(`::${qn}`).filter(isRubyNamespace)];
+function rubyNamespacesNamed(qn: string, context: ResolutionContext, language = 'ruby'): Node[] {
+  const of = language === 'ruby' ? isRubyNamespace : (n: Node): boolean => isCrystalNamespace(n);
+  const found = context.getNodesByQualifiedName(qn).filter(of);
+  return qn.includes('::') ? found : [...found, ...context.getNodesByName(`::${qn}`).filter(of)];
 }
+
+/** A Crystal class, struct, enum or module: what Crystal's constant lookup and ancestry read. */
+function isCrystalNamespace(n: Node): boolean {
+  return n.language === 'crystal' && (n.kind === 'class' || n.kind === 'module' || n.kind === 'struct' || n.kind === 'enum');
+}
+
+/** `abstract class Box(T) < Base(T)`, `private struct P < Value`: group 2 is the superclass. */
+const CRYSTAL_SUPERCLASS = /^\s*(?:(?:private|abstract)\s+)*(?:class|struct)\s+[\w:]+(?:\([^)]*\))?\s*<\s*(::)?([A-Z][\w:]*)/;
 
 /**
  * Whether a bare Ruby call written inside a class body can mean `method`: a
@@ -10432,9 +10442,18 @@ function isRubyMethodInScope(method: Node, ref: UnresolvedRef, context: Resoluti
   const cut = method.qualifiedName.lastIndexOf('::');
   if (cut < 0) return true;
   const here = rubyInnermostScope(ref, context);
-  if (!here || here.kind !== 'class') return true;
+  if (!here || !isRubyInstanceScope(here)) return true;
   return isRubyDeclarationVisible(method, ref.filePath) &&
-    rubyAncestry(here.qualifiedName, context, false, ref.filePath).has(method.qualifiedName.slice(0, cut));
+    rubyAncestry(here.qualifiedName, context, false, ref.filePath, here.language).has(method.qualifiedName.slice(0, cut));
+}
+
+/**
+ * Whether a bare call written in this class-like scope is a call on an
+ * instance of it: a Ruby class, and a Crystal class, struct or enum (Crystal
+ * types carry methods in all three).
+ */
+function isRubyInstanceScope(scope: Node): boolean {
+  return scope.kind === 'class' || (scope.language === 'crystal' && (scope.kind === 'struct' || scope.kind === 'enum'));
 }
 
 /**
@@ -10453,23 +10472,23 @@ function isRubyMethodInScope(method: Node, ref: UnresolvedRef, context: Resoluti
 function rubyFirstInAncestry(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node | null {
   if (candidates.length < 2) return null;
   const caller = context.getNodeById?.(ref.fromNodeId);
-  if (!caller || caller.kind !== 'method' || caller.language !== 'ruby' || caller.isStatic === true) return null;
+  if (!caller || caller.kind !== 'method' || caller.language !== ref.language || caller.isStatic === true) return null;
   const here = rubyInnermostScope(ref, context);
-  if (!here || here.kind !== 'class') return null;
+  if (!here || !isRubyInstanceScope(here)) return null;
   // One the reference may not link to (production code to a test helper's
   // `test_case.rb`, a test to another suite's) is out of the running.
   const byOwner = new Map<string, Node[]>();
   for (const c of candidates) {
     const cut = c.qualifiedName.lastIndexOf('::');
-    if (c.kind !== 'method' || c.isStatic === true || cut < 0) return null;
+    if (!definesMethod(c) || c.isStatic === true || cut < 0) return null;
     if (!isVisibleAcrossFiles(c, ref, context) || !isRubyDeclarationVisible(c, ref.filePath)) continue;
     const owner = c.qualifiedName.slice(0, cut);
     byOwner.set(owner, [...(byOwner.get(owner) ?? []), c]);
   }
-  for (const owner of rubyAncestry(here.qualifiedName, context, true, ref.filePath)) {
+  for (const owner of rubyAncestry(here.qualifiedName, context, true, ref.filePath, ref.language)) {
     const methods = byOwner.get(owner);
     if (!methods) continue;
-    const below = rubyAncestry(owner, context, true, ref.filePath);
+    const below = rubyAncestry(owner, context, true, ref.filePath, ref.language);
     return [...byOwner.keys()].every((other) => below.has(other))
       ? methods.find((m) => m.filePath === ref.filePath) ?? methods[0]!
       : null;
@@ -10491,9 +10510,9 @@ function rubyFirstInAncestry(candidates: Node[], ref: UnresolvedRef, context: Re
 function rubyMethodsOfCallerKind(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
   if (candidates.length < 2) return candidates;
   const caller = context.getNodeById?.(ref.fromNodeId);
-  if (!caller || caller.kind !== 'method' || caller.language !== 'ruby') return candidates;
+  if (!caller || caller.kind !== 'method' || caller.language !== ref.language) return candidates;
   const wantClass = caller.isStatic === true;
-  const isRubyMethod = (n: Node): boolean => n.kind === 'method' && n.language === 'ruby';
+  const isRubyMethod = (n: Node): boolean => n.kind === 'method' && n.language === ref.language;
   // Per qualified name, which kinds the candidates declare: 1 class, 2 instance.
   const kinds = new Map<string, number>();
   for (const n of candidates) {
@@ -10530,9 +10549,11 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
   const q = decl.qualifiedName;
   const found: RubyMixins = { prepended: [], included: [], extended: [], extendedWhenIncluded: [], superclass: null };
   const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
-  const sup = /^\s*class\s+[\w:]+\s*<\s*(::)?([A-Z][\w:]*)/.exec(lines[decl.startLine - 1] ?? '');
-  if (sup) found.superclass = rubyConstantQn(sup[2]!, sup[1] || !q.includes('::') ? '' : q.slice(0, q.lastIndexOf('::')), context);
-  const nested = context.getNodesInFile(decl.filePath).filter((n) => (n.kind === 'class' || n.kind === 'module') && n.id !== decl.id &&
+  const crystal = decl.language === 'crystal';
+  // Crystal writes `abstract class Box(T) < Base(T)` and `struct P < Value`.
+  const sup = (crystal ? CRYSTAL_SUPERCLASS : /^\s*class\s+[\w:]+\s*<\s*(::)?([A-Z][\w:]*)/).exec(lines[decl.startLine - 1] ?? '');
+  if (sup) found.superclass = rubyConstantQn(sup[2]!, sup[1] || !q.includes('::') ? '' : q.slice(0, q.lastIndexOf('::')), context, decl.language);
+  const nested = context.getNodesInFile(decl.filePath).filter((n) => (n.kind === 'class' || n.kind === 'module' || (crystal && (n.kind === 'struct' || n.kind === 'enum'))) && n.id !== decl.id &&
     n.startLine > decl.startLine && n.endLine < decl.endLine);
   const inNested = (i: number): boolean => nested.some((n) => n.startLine <= i + 1 && n.endLine >= i + 1);
   // The `end` of the `included do` block the loop is in, -1 outside one: a
@@ -10555,9 +10576,11 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
     }
     // A module a call returns (`include RouteSet.new.tap { … }.url_helpers`,
     // actionpack's tests) is no mixin of the constant the call starts at.
-    const mix = /^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/.exec(lines[i]!);
+    // Crystal mixes a generic module in with its arguments, `include Enumerable(T)`.
+    const line = crystal ? lines[i]!.replace(/(?<=[A-Z]\w*)\([^()]*\)/g, '') : lines[i]!;
+    const mix = /^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/.exec(line);
     if (!mix || inNested(i)) continue;
-    const names = mix[2]!.split(/\s*,\s*/).map((name) => name.startsWith('::') ? rubyConstantQn(name.slice(2), '', context) : rubyConstantQn(name, q, context));
+    const names = mix[2]!.split(/\s*,\s*/).map((name) => name.startsWith('::') ? rubyConstantQn(name.slice(2), '', context, decl.language) : rubyConstantQn(name, q, context, decl.language));
     const list = mix[1] === 'include' ? found.included : mix[1] === 'prepend' ? found.prepended : found.extended;
     list.unshift(...names);
     if (mix[1] === 'extend' && includedEnd > i) found.extendedWhenIncluded.unshift(...names);
@@ -10573,10 +10596,11 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
  * left out: its methods are the class's own. Read `from` a file, only the
  * declarations that file runs with count (isRubyDeclarationVisible).
  */
-export function rubyAncestry(qn: string, context: ResolutionContext, instance = false, from?: string): Set<string> {
+export function rubyAncestry(qn: string, context: ResolutionContext, instance = false, from?: string, language = 'ruby'): Set<string> {
   let memo = RUBY_ANCESTRY.get(context);
   if (!memo) RUBY_ANCESTRY.set(context, (memo = new Map()));
-  const key = `${instance ? 'instance ' : ''}${from === undefined ? '' : `${rubyRunOf(from)}\0`}${qn}`;
+  // Crystal reads its own declarations: a Ruby class of one name is no Crystal one's ancestor.
+  const key = `${language === 'ruby' ? '' : `${language}\0`}${instance ? 'instance ' : ''}${from === undefined ? '' : `${rubyRunOf(from)}\0`}${qn}`;
   const hit = memo.get(key);
   if (hit) return hit;
   const seen = new Set<string>();
@@ -10584,7 +10608,7 @@ export function rubyAncestry(qn: string, context: ResolutionContext, instance = 
   const visit = (q: string): void => {
     if (seen.has(q) || seen.size >= 250) return;
     seen.add(q);
-    const mixins = rubyNamespacesNamed(q, context)
+    const mixins = rubyNamespacesNamed(q, context, language)
       .filter((decl) => from === undefined || isRubyDeclarationVisible(decl, from))
       .map((decl) => rubyMixinsOf(decl, context));
     for (const m of mixins) m.prepended.forEach(visit);
@@ -10666,7 +10690,8 @@ function rubyFileScopes(ref: UnresolvedRef, context: ResolutionContext): Node[] 
   if (!memo) RUBY_FILE_SCOPES.set(context, (memo = new Map()));
   let scopes = memo.get(ref.filePath);
   if (!scopes) {
-    scopes = context.getNodesInFile(ref.filePath).filter((n) => n.kind === 'class' || n.kind === 'module')
+    scopes = context.getNodesInFile(ref.filePath).filter((n) => n.kind === 'class' || n.kind === 'module' ||
+      (n.language === 'crystal' && (n.kind === 'struct' || n.kind === 'enum')))
       .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine));
     memo.set(ref.filePath, scopes);
   }
@@ -10774,10 +10799,11 @@ function rubyAncestorMethod(qn: string, name: string, context: ResolutionContext
 }
 
 /** The class or module a constant written inside `scope` names: the nearest enclosing namespace that has it, else the name itself. */
-export function rubyConstantQn(name: string, scope: string, context: ResolutionContext): string {
+export function rubyConstantQn(name: string, scope: string, context: ResolutionContext, language = 'ruby'): string {
+  const of = language === 'ruby' ? (n: Node): boolean => n.language === 'ruby' && (n.kind === 'class' || n.kind === 'module') : isCrystalNamespace;
   for (let prefix = scope; ; prefix = prefix.includes('::') ? prefix.slice(0, prefix.lastIndexOf('::')) : '') {
     const qn = prefix ? `${prefix}::${name}` : name;
-    if (context.getNodesByQualifiedName(qn).some((n) => n.language === 'ruby' && (n.kind === 'class' || n.kind === 'module'))) return qn;
+    if (context.getNodesByQualifiedName(qn).some(of)) return qn;
     if (!prefix) return name;
   }
 }
@@ -17475,7 +17501,7 @@ export function matchByExactName(
   const dartPrefix = dartTypeRef ? dartImportPrefixOf(ref, context) : null;
   const kotlinCall = ref.language === 'kotlin' && ref.referenceKind === 'calls' && /^[A-Za-z_$][\w$]*$/.test(ref.referenceName);
   const kotlinBare = kotlinCall && isReceiverLessKotlinCall(ref, context);
-  const rubyBare = ref.language === 'ruby' && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*[?!]?$/.test(ref.referenceName);
+  const rubyBare = (ref.language === 'ruby' || ref.language === 'crystal') && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*[?!]?$/.test(ref.referenceName);
   const cfmlBare = (ref.language === 'cfml' || ref.language === 'cfscript') && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*$/.test(ref.referenceName);
   const vbReceiver = ref.language === 'vbnet' && (ref.referenceKind === 'calls' || ref.referenceKind === 'instantiates') && /^\w+$/.test(ref.referenceName)
     ? vbReceiverOf(ref, context) : null;
@@ -17514,7 +17540,7 @@ export function matchByExactName(
     !(vbReceiver && !/^(?:me|mybase|myclass)$/i.test(vbReceiver) && !isVbTypeQualifiedBy(n, vbReceiver, ref.filePath, context)) &&
     !(vbScoped && !isVbMemberInScope(n, ref, context)) &&
     !(vbUnqualified && !isVbNestedTypeInScope(n, ref, context)) &&
-    !(rubyBare && n.kind === 'method' && !isRubyMethodInScope(n, ref, context)) &&
+    !(rubyBare && definesMethod(n) && !isRubyMethodInScope(n, ref, context)) &&
     !(cfmlBare && n.kind === 'method' && !isCfmlMethodInScope(n, ref, context)) &&
     !(javaBare && n.kind === 'method' && !isJavaMethodInScope(n, ref, context)) &&
     !(kotlinCall && !isKotlinTopLevelVisible(n, ref, context)) &&
@@ -31938,7 +31964,7 @@ function matchMethodCallOn(
     // `options.key?` on a Hash went to `InheritableOptions#key?`, actionpack's
     // `body.respond_to?` to `RackBody#respond_to?`. A constant receiver
     // (`MarshalWithFallback.dumped?`) still names its owner.
-    const rubyBangOrPredicate = ref.language === 'ruby' && /[!?]$/.test(methodName!) && /^[a-z_]/.test(receiverLink(objectOrClass!));
+    const rubyBangOrPredicate = (ref.language === 'ruby' || ref.language === 'crystal') && /[!?]$/.test(methodName!) && /^[a-z_]/.test(receiverLink(objectOrClass!));
     if (!rubyBangOrPredicate && !pythonDefReceiver &&
         (targetMethods.length > 1 || (targetMethods.length === 1 && (scopedOut || pythonChain || rubySuiteNarrowed) && !narrowed))) {
       // What the receiver is named after is its last link: `builder.tokeniser`
@@ -39532,7 +39558,7 @@ function namesExternalType(receiver: string, language: string): boolean {
  * PHP's `$request->has()` is the framework request's, not a settings
  * service's.
  */
-const UNTYPED_RECEIVER_LANGUAGES: ReadonlySet<string> = new Set(['ruby', 'cfml', 'cfscript', 'objc', 'php']);
+const UNTYPED_RECEIVER_LANGUAGES: ReadonlySet<string> = new Set(['ruby', 'crystal', 'cfml', 'cfscript', 'objc', 'php']);
 
 /**
  * Lua's standard and host libraries: a call through one of these tables is
@@ -39896,7 +39922,7 @@ export function matchFuzzy(
   const dartPrefix = dartTypeRef ? dartImportPrefixOf(ref, context) : null;
   const kotlinCall = ref.language === 'kotlin' && ref.referenceKind === 'calls' && /^[A-Za-z_$][\w$]*$/.test(ref.referenceName);
   const kotlinBare = kotlinCall && isReceiverLessKotlinCall(ref, context);
-  const rubyBare = ref.language === 'ruby' && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*[?!]?$/.test(ref.referenceName);
+  const rubyBare = (ref.language === 'ruby' || ref.language === 'crystal') && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*[?!]?$/.test(ref.referenceName);
   const cfmlBare = (ref.language === 'cfml' || ref.language === 'cfscript') && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*$/.test(ref.referenceName);
   const vbReceiver = ref.language === 'vbnet' && (ref.referenceKind === 'calls' || ref.referenceKind === 'instantiates') && /^\w+$/.test(ref.referenceName)
     ? vbReceiverOf(ref, context) : null;
@@ -39939,7 +39965,7 @@ export function matchFuzzy(
     !(kotlinCall && !isKotlinTopLevelVisible(n, ref, context)) &&
     !(kotlinBare && !isKotlinMemberReachable(n, ref, context)) &&
     !isKotlinNumberBitwise(n, ref) &&
-    !(rubyBare && n.kind === 'method' && !isRubyMethodInScope(n, ref, context)) &&
+    !(rubyBare && definesMethod(n) && !isRubyMethodInScope(n, ref, context)) &&
     !(cfmlBare && n.kind === 'method' && !isCfmlMethodInScope(n, ref, context)) &&
     !(vbReceiver !== null && !isVbMemberReachable(n, vbReceiver)) &&
     !(vbReceiver && !/^(?:me|mybase|myclass)$/i.test(vbReceiver) && !isVbTypeQualifiedBy(n, vbReceiver, ref.filePath, context)) &&

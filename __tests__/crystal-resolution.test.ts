@@ -1,0 +1,205 @@
+/**
+ * Crystal shares Ruby's call shapes and, like Ruby, has nothing at the call
+ * site that types most receivers, so a method reached by its name alone must
+ * earn it the way a Ruby one does. Each case beside a "no edge" case keeps a
+ * right edge, so a fix cannot pass by linking nothing.
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { CodeGraph } from '../src';
+import type { Node } from '../src/types';
+
+async function indexFiles(files: Record<string, string>): Promise<{ cg: CodeGraph; root: string }> {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-crystal-res-'));
+  for (const [rel, src] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), src);
+  }
+  const cg = CodeGraph.initSync(root);
+  await cg.indexAll();
+  cg.resolveReferences();
+  return { cg, root };
+}
+
+const SYMBOL_KINDS = ['method', 'function', 'property', 'class', 'struct', 'module', 'file'] as const;
+
+function find(cg: CodeGraph, qualifiedName: string, startLine?: number): Node {
+  const node = SYMBOL_KINDS.flatMap((k) => cg.getNodesByKind(k))
+    .find((n) => (n.qualifiedName === qualifiedName || n.filePath === qualifiedName) && (startLine === undefined || n.startLine === startLine));
+  expect(node, qualifiedName).toBeDefined();
+  return node!;
+}
+
+/** `kind qualifiedName@line` of each edge of `kind` out of the node. */
+function out(cg: CodeGraph, from: Node, kind: string): string[] {
+  return cg.getCallees(from.id).filter((c) => c.edge.kind === kind)
+    .map((c) => `${c.node.qualifiedName}@${c.node.startLine}`).sort();
+}
+
+describe('Crystal bare calls reach only what self answers (C1)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/greet.cr': `module Greetable
+  def greet
+    "hi"
+  end
+end
+`,
+      'src/classes.cr': `abstract class Base
+  def hook
+    1
+  end
+
+  getter label = "base"
+end
+
+class Unrelated
+  def hook
+    2
+  end
+
+  def deliver
+    3
+  end
+
+  def puts(x)
+    x
+  end
+
+  def close
+    4
+  end
+
+  getter name = "n"
+end
+
+class Child < Base
+  include Greetable
+
+  def run
+    hook
+    deliver
+    puts 1
+    close
+    greet
+    label
+    name
+  end
+end
+
+struct Point
+  def norm
+    1
+  end
+
+  def run
+    norm
+    deliver
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links an inherited or mixed-in method, and nothing another class declares', () => {
+    expect(out(cg, find(cg, 'Child::run'), 'calls')).toEqual([
+      'Base::hook@2',
+      'Base::label@6',
+      'Greetable::greet@2',
+    ]);
+  });
+
+  it('judges a bare call in a struct the same way', () => {
+    expect(out(cg, find(cg, 'Point::run'), 'calls')).toEqual(['Point::norm@44']);
+  });
+});
+
+describe('Crystal calls on an untyped receiver (C2)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/app.cr': `class Sizer
+  def size
+    1
+  end
+
+  def includes?(x)
+    true
+  end
+
+  def to_s
+    "s"
+  end
+
+  def empty?
+    true
+  end
+end
+
+class Shelf
+  def empty?
+    false
+  end
+end
+
+class Config
+  getter? verbose = false
+  getter name = "n"
+
+  def reload
+    1
+  end
+end
+
+class User
+  def check(arr, x, s, list)
+    arr.size
+    x.to_s
+    s.includes?(1)
+    list.empty?
+  end
+
+  def inferred
+    sizer = Sizer.new
+    sizer.size
+    sizer.empty?
+  end
+
+  def typed_local
+    c : Config = Config.new
+    c.verbose?
+    c.name
+    c.reload
+  end
+
+  def typed_param(c : Config)
+    c.verbose?
+    c.name
+    c.reload
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links no project method by its name alone on an untyped receiver', () => {
+    expect(out(cg, find(cg, 'User::check'), 'calls')).toEqual([]);
+  });
+
+  it('links a method on a receiver whose class the code gives', () => {
+    expect(out(cg, find(cg, 'User::inferred'), 'calls')).toEqual(['Sizer::empty?@14', 'Sizer::size@2']);
+  });
+});
