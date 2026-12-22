@@ -320,6 +320,112 @@ describe('Tcl braced words', () => {
   });
 });
 
+describe('What the grammar could not read: the words of the command it broke', () => {
+  it('V2-1: a switch whose arm list the grammar closed early (safe.tcl interpConfigure) keeps every arm', () => {
+    // A multi-line `if {…} then {` makes the grammar close the default arm's
+    // braces and then the arm list's early; the words after that are still
+    // in the list, and the rest of each broken command.
+    const code = [
+      'proc ::safe::interpConfigure {args} {',
+      '    switch [llength $args] {',
+      '\t1 {',
+      '\t    set Args [::tcl::OptKeyParse ::safe::interpIC $args]',
+      '\t    CheckInterp $slave',
+      '\t    return [join [list [list -accessPath $state(access_path)]]]',
+      '\t}',
+      '\tdefault {',
+      '\t    if {![::tcl::OptProcArgGiven -accessPath]} {',
+      '\t\tset accessPath $state(access_path)',
+      '\t    }',
+      '\t    if {',
+      '\t\t![::tcl::OptProcArgGiven -statics]',
+      '\t\t&& ![::tcl::OptProcArgGiven -noStatics]',
+      '\t    } then {',
+      '\t\tset statics    $state(staticsok)',
+      '\t    } else {',
+      '\t\tset statics    [InterpStatics]',
+      '\t    }',
+      '\t    if {',
+      '\t\t[::tcl::OptProcArgGiven -nested]',
+      '\t    } then {',
+      '\t\tset nested     [InterpNested]',
+      '\t    } else {',
+      '\t\tset nested     $state(nestedok)',
+      '\t    }',
+      '\t    InterpSetConfig $slave $accessPath',
+      '\t}',
+      '    }',
+      '}',
+      '',
+    ].join('\n');
+    expect(called(code)).toEqual([
+      '::tcl::OptKeyParse', '::tcl::OptProcArgGiven', 'CheckInterp', 'InterpNested', 'InterpSetConfig', 'InterpStatics',
+    ]);
+  });
+
+  it('V2-2: switch patterns named like Tcl commands (`get`, `set`, `if`, `catch`) are patterns, and their arms are read', () => {
+    const code = 'proc r {x} {\n switch $x {\n get {h}\n set {h2}\n del {h3}\n if {h4}\n catch {h5}\n default {h6}\n }\n }\n';
+    expect(called(code)).toEqual(['h', 'h2', 'h3', 'h4', 'h5', 'h6']);
+  });
+
+  it('V2-1: an arm pattern written as an array element keeps the pairs in place', () => {
+    expect(called('proc r {x} {\n switch $x $a(k) {h} $state(y) {h2} other {h3}\n}\n')).toEqual(['h', 'h2', 'h3']);
+  });
+
+  it('V2-3: a multi-line `try … trap` (clock.tcl:728) runs its body and its handler', () => {
+    const code = [
+      'proc ::tcl::clock::ParseClockFormatFormat {format locale} {',
+      '    try {',
+      '\treturn [ParseClockFormatFormat2 $format $locale $procName]',
+      '    } trap CLOCK {result opts} {',
+      '\tdict unset opts -errorinfo',
+      '\tReport $result',
+      '    }',
+      '}',
+      '',
+    ].join('\n');
+    expect(calls(code)).toEqual([
+      '::tcl::clock::ParseClockFormatFormat -> ParseClockFormatFormat2 [::tcl::clock::ParseClockFormatFormat2]',
+      '::tcl::clock::ParseClockFormatFormat -> Report [::tcl::clock::Report]',
+    ]);
+  });
+
+  it('V2-3: `try … on error msg … on return {a b} …` runs every handler, and its variable lists are no calls', () => {
+    const code = 'proc r {} {\n try {\n return [h]\n } on error msg {\n h2\n } on return {a b} {\n h3\n } on ok {} {\n h4\n }\n }\n';
+    expect(called(code)).toEqual(['h', 'h2', 'h3', 'h4']);
+  });
+
+  it('V2-3: an `if` whose then-body the grammar could not place still runs it', () => {
+    expect(called('proc r {} {\n if {1} {h} {h2}\n if {[c]} then {h3}\n }\n')).toEqual(['c', 'h', 'h2', 'h3']);
+  });
+
+  it('V2-3: a namespace eval the grammar wrapped whole (a file cut short mid-edit) still defines its procs there', () => {
+    const code = 'namespace eval ::x {\n    proc f {} { g }\n    proc k {} {\n        f\n';
+    expect(procs(code)).toEqual(['method ::x::f', 'method ::x::k']);
+    expect(calls(code)).toEqual(['::x::f -> g [::x::g]', '::x::k -> f [::x::f]']);
+  });
+
+  it('V2-3: the words a broken command leaves are never read as a command, nor its data as a script', () => {
+    // `catch {…} retval opts` parses as `catch {…} retval` and an ERROR `opts`;
+    // `[list -a $state(x)]` leaves an ERROR `)`.
+    const code = [
+      'proc r {} {',
+      '    if {[catch {SetupTimeZone $tz} retval opts]} { fail }',
+      '    return [list -a $state(x)]',
+      '}',
+      'proc s {} {',
+      '    if {',
+      '        $a',
+      '    } then {',
+      '        configure {helper now}',
+      '    }',
+      '}',
+      '',
+    ].join('\n');
+    expect(called(code)).toEqual(['SetupTimeZone', 'configure', 'fail']);
+  });
+});
+
 describe('Tcl imports', () => {
   it('V6/T9: `package require -exact` and `source -encoding` name the package and the file, not the option', () => {
     expect(imports('package require -exact Tcl 8.6\npackage require Tk\n')).toEqual(['Tcl', 'Tk']);
@@ -352,5 +458,40 @@ describe('Tcl extraction work', () => {
     const large = work(2000);
     expect(large / small).toBeGreaterThan(3.9);
     expect(large / small).toBeLessThan(4.1);
+  });
+
+  it('V2-1/V2-3: reading what the grammar broke takes work in proportion to the file', () => {
+    // The interpConfigure switch, a keyword-named arm and a multi-line `try`,
+    // repeated: each leaves the grammar's braces out of step with the source's.
+    const broken = (i: number): string => [
+      `proc ::safe::c${i} {args} {`,
+      '    switch [llength $args] {',
+      '\t1 { CheckInterp $slave }',
+      '\tdefault {',
+      '\t    if {',
+      '\t\t[::tcl::OptProcArgGiven -nested]',
+      '\t    } then {',
+      `\t\tset nested [InterpNested${i}]`,
+      '\t    } else {',
+      '\t\tset nested $state(nestedok)',
+      '\t    }',
+      '\t}',
+      '    }',
+      '}',
+      `proc k${i} {x} {\n switch $x {\n get {h}\n if {h4}\n default {h6}\n }\n}`,
+      `proc t${i} {} {\n    try {\n\treturn [f${i}]\n    } trap CLOCK {result opts} {\n\tReport $result\n    }\n}`,
+      '',
+    ].join('\n');
+    const work = (n: number): number => {
+      tclWalkWork.visits = 0;
+      const result = extractFromSource('big.tcl', Array.from({ length: n }, (_, i) => broken(i)).join(''));
+      expect(result.nodes.filter((x) => x.kind === 'method' || x.kind === 'function')).toHaveLength(3 * n);
+      expect(result.unresolvedReferences.filter((r) => r.referenceName === `InterpNested${n - 1}`)).toHaveLength(1);
+      return tclWalkWork.visits;
+    };
+    const small = work(100);
+    const large = work(400);
+    expect(large / small).toBeGreaterThan(3.8);
+    expect(large / small).toBeLessThan(4.2);
   });
 });
