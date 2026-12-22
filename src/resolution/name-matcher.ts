@@ -10441,10 +10441,34 @@ const CRYSTAL_SUPERCLASS = /^\s*(?:(?:private|abstract)\s+)*(?:class|struct)\s+[
 function isRubyMethodInScope(method: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   const cut = method.qualifiedName.lastIndexOf('::');
   if (cut < 0) return true;
+  if (ref.language === 'crystal') return isCrystalMethodInScope(method, method.qualifiedName.slice(0, cut), ref, context);
   const here = rubyInnermostScope(ref, context);
   if (!here || !isRubyInstanceScope(here)) return true;
   return isRubyDeclarationVisible(method, ref.filePath) &&
     rubyAncestry(here.qualifiedName, context, false, ref.filePath, here.language).has(method.qualifiedName.slice(0, cut));
+}
+
+/**
+ * Whether a bare Crystal call can mean `method` of `owner`. In an instance
+ * method of a class, struct or enum, self is an instance: the type's
+ * instance methods and its ancestors'. In a `def self.` or the body of a
+ * type, self is the type: its class side (crystalClassSide). Anywhere else
+ * — a top-level def, a block at the top of a file (a Kemal route, a spec's
+ * `it`) — self is the program, which answers only top-level defs, none of a
+ * type's. A module's instance method runs on whatever includes it, and is
+ * not judged.
+ */
+function isCrystalMethodInScope(method: Node, owner: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const here = rubyInnermostScope(ref, context);
+  if (!here) return false;
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  if (caller?.kind === 'method' && caller.isStatic !== true) {
+    if (!isRubyInstanceScope(here)) return true;
+    return method.isStatic !== true && isRubyDeclarationVisible(method, ref.filePath) &&
+      rubyAncestry(here.qualifiedName, context, true, ref.filePath, 'crystal').has(owner);
+  }
+  return isRubyDeclarationVisible(method, ref.filePath) &&
+    crystalClassSide(here.qualifiedName, context, ref.filePath).some((side) => side.owner === owner && side.isStatic === (method.isStatic === true));
 }
 
 /**
@@ -10577,8 +10601,13 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
     // A module a call returns (`include RouteSet.new.tap { … }.url_helpers`,
     // actionpack's tests) is no mixin of the constant the call starts at.
     // Crystal mixes a generic module in with its arguments, `include Enumerable(T)`,
-    // nested as deep as the type is (`include Repo(Array(Hash(String, User)))`).
+    // nested as deep as the type is (`include Repo(Array(Hash(String, User)))`),
+    // and a module `extend self` to answer its own methods on itself.
     const line = crystal ? withoutTypeArguments(lines[i]!) : lines[i]!;
+    if (crystal && /^\s*extend\s+self\s*(?:#.*)?$/.test(line) && !inNested(i)) {
+      found.extended.unshift(q);
+      continue;
+    }
     const mix = /^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/.exec(line);
     if (!mix || inNested(i)) continue;
     const names = mix[2]!.split(/\s*,\s*/).map((name) => name.startsWith('::') ? rubyConstantQn(name.slice(2), '', context, decl.language) : rubyConstantQn(name, q, context, decl.language));
@@ -10614,6 +10643,53 @@ function withoutTypeArguments(line: string): string {
     out += line[i];
   }
   return out;
+}
+
+const CRYSTAL_CLASS_SIDES = new WeakMap<ResolutionContext, Map<string, CrystalClassSide[]>>();
+
+/** One place a Crystal call on a type looks for its method: `owner`'s `def self.` methods, or its instance methods. */
+export interface CrystalClassSide {
+  owner: string;
+  isStatic: boolean;
+}
+
+/**
+ * Where a Crystal call on a type — `Foo.m`, or a bare `m` in a `def self.` of
+ * `Foo` — finds `m`, in the order Crystal looks: for the type and then each
+ * of its superclasses, its own `def self.` methods, then the instance
+ * methods of each module it `extend`s (`extend self` among them) and of
+ * those modules' ancestry. Never an instance method of the type or of a
+ * module it includes. Read `from` a file, only the declarations that file
+ * runs with count (isRubyDeclarationVisible).
+ */
+export function crystalClassSide(qn: string, context: ResolutionContext, from: string): CrystalClassSide[] {
+  let memo = CRYSTAL_CLASS_SIDES.get(context);
+  if (!memo) CRYSTAL_CLASS_SIDES.set(context, (memo = new Map()));
+  const key = `${rubyRunOf(from)}\0${qn}`;
+  const hit = memo.get(key);
+  if (hit) return hit;
+  const sides: CrystalClassSide[] = [];
+  const seen = new Set<string>();
+  const add = (owner: string, isStatic: boolean): void => {
+    const k = `${isStatic ? 'static ' : ''}${owner}`;
+    if (seen.has(k) || seen.size >= 250) return;
+    seen.add(k);
+    sides.push({ owner, isStatic });
+  };
+  const classes = new Set<string>();
+  for (let cls: string | null = qn; cls !== null && !classes.has(cls) && classes.size < 250;) {
+    classes.add(cls);
+    add(cls, true);
+    const decls: Node[] = rubyNamespacesNamed(cls, context, 'crystal').filter((d) => isRubyDeclarationVisible(d, from));
+    for (const decl of decls) {
+      for (const module of rubyMixinsOf(decl, context).extended) {
+        for (const owner of rubyAncestry(module, context, true, from, 'crystal')) add(owner, false);
+      }
+    }
+    cls = decls.map((decl) => rubyMixinsOf(decl, context).superclass).find((up) => up !== null) ?? null;
+  }
+  memo.set(key, sides);
+  return sides;
 }
 
 /**
@@ -26257,6 +26333,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   RUBY_CONSTANT_NAMES.delete(context);
   RUBY_CONSTANTS_ENDING.delete(context);
   RUBY_CLASS_METHODS.delete(context);
+  CRYSTAL_CLASS_SIDES.delete(context);
   RUBY_TEST_SUITES.clear();
   CSHARP_TYPE_ARITY.delete(context);
   CSHARP_EXTENSION_METHODS.delete(context);

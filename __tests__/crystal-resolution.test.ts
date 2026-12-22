@@ -341,6 +341,93 @@ end
   });
 });
 
+describe('Crystal bare calls outside an instance scope (CV2)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/lib.cr': `class Unrelated
+  def close
+    1
+  end
+
+  def hook
+    2
+  end
+end
+
+module Helpers
+  def helper_i
+    3
+  end
+end
+
+module Util
+  extend Helpers
+
+  def self.setup
+    close
+    tidy
+    helper_i
+    top_helper
+  end
+
+  def self.tidy
+    4
+  end
+end
+
+class BaseF
+  def self.build
+    5
+  end
+
+  def inst
+    6
+  end
+end
+
+class Factory < BaseF
+  def self.make
+    build
+    inst
+    hook
+  end
+end
+
+def top_helper
+  7
+end
+
+def main
+  close
+  hook
+  top_helper
+end
+`,
+      'src/routes.cr': `get "/" do
+  close 1
+  top_helper()
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('reaches only top-level defs from a top-level def or a file-scope block', () => {
+    expect(out(cg, find(cg, 'main'), 'calls')).toEqual(['top_helper@50']);
+    expect(out(cg, find(cg, 'src/routes.cr'), 'calls')).toEqual(['top_helper@50']);
+  });
+
+  it('reaches the own and extended self methods from a `def self.`', () => {
+    expect(out(cg, find(cg, 'Util::setup'), 'calls')).toEqual(['Helpers::helper_i@12', 'Util::tidy@27', 'top_helper@50']);
+    expect(out(cg, find(cg, 'Factory::make'), 'calls')).toEqual(['BaseF::build@33']);
+  });
+});
+
 describe('Crystal mixin with nested generic arguments (CV6)', () => {
   let cg: CodeGraph;
   let root: string;
