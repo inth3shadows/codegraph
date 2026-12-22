@@ -4,7 +4,7 @@
  * earn it the way a Ruby one does. Each case beside a "no edge" case keeps a
  * right edge, so a fix cannot pass by linking nothing.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -1759,5 +1759,109 @@ end
       expect(callsOf('src/a.cr')).toEqual([]);
       expect(callsOf('test/c.cr')).toEqual([]);
     });
+  });
+});
+
+describe('Crystal sync equals a full index when an ancestry changes (round 5: CR4-6, V4)', () => {
+  const base: Record<string, string> = {
+    'src/stores.cr': STORES,
+    'src/types.cr': `class Base
+  getter store : Store
+end
+class Alt
+  getter store : Other
+  def ping(x)
+  end
+end
+module Pinger
+  def ping(x)
+  end
+end
+module Maker
+  def kmake(x)
+  end
+end
+module Top
+  def tophelp(x)
+  end
+end
+`,
+    'src/mid.cr': 'class Mid < Base\nend\n',
+    'src/leaf.cr': 'class Leaf < Mid\n  def go\n    store.put 1\n    ping 1\n  end\nend\n',
+    'src/k.cr': 'class K\nend\n',
+    'src/kk.cr': 'K.kmake 1\n',
+    'src/box.cr': 'class Box\n  getter item : Store\nend\n',
+    'src/usebox.cr': 'class Box\n  def m\n    item.put 1\n  end\nend\n',
+    'src/setup.cr': 'x = 1\n',
+    'src/top.cr': 'tophelp 1\n',
+  };
+  const edits: Record<string, Record<string, string | null>> = {
+    superclass: { 'src/mid.cr': 'class Mid < Alt\nend\n' },
+    superclassDropped: { 'src/mid.cr': 'class Mid\nend\n' },
+    include: { 'src/mid.cr': 'class Mid < Base\n  include Pinger\nend\n' },
+    extend: { 'src/k.cr': 'class K\n  extend Maker\nend\n' },
+    typeParameters: { 'src/box.cr': 'class Box(Store)\n  getter item : Store\nend\n' },
+    topInclude: { 'src/setup.cr': 'include Top\nx = 1\n' },
+    topIncludeFile: { 'src/setup2.cr': 'include Top\n' },
+    fileDeleted: { 'src/mid.cr': null },
+  };
+  const write = (root: string, files: Record<string, string | null>): void => {
+    for (const [rel, src] of Object.entries(files)) {
+      if (src === null) fs.rmSync(path.join(root, rel));
+      else fs.writeFileSync(path.join(root, rel), src);
+    }
+  };
+  const graph = (cg: CodeGraph): string[] => SYMBOL_KINDS.flatMap((k) => cg.getNodesByKind(k))
+    .flatMap((n) => cg.getCallees(n.id).map((c) => `${n.filePath} ${n.qualifiedName} ${c.edge.kind} ${c.node.filePath} ${c.node.qualifiedName}@${c.node.startLine}`)).sort();
+  const full = async (files: Record<string, string | null>): Promise<string[]> => {
+    const made = await indexFiles(Object.fromEntries(Object.entries(files).filter((e): e is [string, string] => e[1] !== null)));
+    const g = graph(made.cg);
+    made.cg.close();
+    fs.rmSync(made.root, { recursive: true, force: true });
+    return g;
+  };
+
+  it('for a superclass, a mixin, type parameters and a top-level include, each edit and its revert', async () => {
+    const before = await full(base);
+    for (const [name, edit] of Object.entries(edits)) {
+      const { cg, root } = await indexFiles(base);
+      try {
+        const after = await full({ ...base, ...edit });
+        // The edit moves an edge in a file it doesn't touch, or the case shows nothing.
+        const untouched = (g: string[]): string[] => g.filter((e) => !Object.keys(edit).some((f) => e.startsWith(`${f} `)));
+        expect(untouched(after), name).not.toEqual(untouched(before));
+        write(root, edit);
+        await cg.sync();
+        expect(graph(cg), name).toEqual(after);
+        write(root, Object.fromEntries(Object.keys(edit).map((f) => [f, base[f] ?? null])));
+        await cg.sync();
+        expect(graph(cg), `${name}, reverted`).toEqual(before);
+      } finally {
+        cg.close();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('re-opens nothing for a body-only edit, moved lines, or a new file that declares nothing', async () => {
+    const { cg, root } = await indexFiles(base);
+    const orchestrator = (cg as unknown as { orchestrator: { resurrectResolutionEdgesForLanguage(l: string): number } }).orchestrator;
+    const reopened = vi.spyOn(orchestrator, 'resurrectResolutionEdgesForLanguage');
+    const opened = (): number => reopened.mock.calls.filter((c) => c[0] === 'crystal').length;
+    try {
+      write(root, { 'src/leaf.cr': base['src/leaf.cr']!.replace('ping 1', 'ping 2\n    ping 3') });
+      await cg.sync();
+      write(root, { 'src/mid.cr': `# a note\n\n${base['src/mid.cr']}`, 'src/types.cr': `\n\n${base['src/types.cr']}` });
+      await cg.sync();
+      write(root, { 'src/run.cr': 'tophelp 2\n' });
+      await cg.sync();
+      expect(opened()).toBe(0);
+      write(root, { 'src/mid.cr': 'class Mid < Alt\nend\n' });
+      await cg.sync();
+      expect(opened()).toBe(1);
+    } finally {
+      cg.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
