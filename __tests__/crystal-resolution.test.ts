@@ -23,7 +23,7 @@ async function indexFiles(files: Record<string, string>): Promise<{ cg: CodeGrap
   return { cg, root };
 }
 
-const SYMBOL_KINDS = ['method', 'function', 'property', 'class', 'struct', 'module', 'file'] as const;
+const SYMBOL_KINDS = ['method', 'function', 'property', 'field', 'class', 'struct', 'module', 'file'] as const;
 
 function find(cg: CodeGraph, qualifiedName: string, startLine?: number): Node {
   const node = SYMBOL_KINDS.flatMap((k) => cg.getNodesByKind(k))
@@ -824,5 +824,153 @@ end
     expect(out(cg, find(cg, 'W::str'), 'calls')).toEqual([]);
     expect(out(cg, find(cg, 'W::callback'), 'calls')).toEqual([]);
     expect(out(cg, find(cg, 'W::ok'), 'calls')).toEqual(['Logger::log@2']);
+  });
+});
+
+describe("Crystal class side holds macros and lib funs (round 4: CR3-1, CR3-2)", () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/c.cr': `lib LibFoo
+  fun foo_open(x : Int32) : Int32
+end
+
+class Model
+  macro column(name)
+  end
+
+  def self.build
+    1
+  end
+end
+
+class Unrelated
+  macro column(name)
+  end
+end
+
+class User < Model
+  column :name
+
+  def open
+    LibFoo.foo_open(1)
+  end
+
+  def self.via_class
+    Model.column(:x)
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links a macro call in a type body to the superclass\'s macro, not a namesake\'s', () => {
+    expect(out(cg, find(cg, 'User'), 'calls')).toEqual(['Model::column@6']);
+    expect(out(cg, find(cg, 'User::via_class'), 'calls')).toEqual(['Model::column@6']);
+  });
+
+  it('links a call on a lib to its fun', () => {
+    expect(out(cg, find(cg, 'User::open'), 'calls')).toEqual(['LibFoo::foo_open@2']);
+  });
+});
+
+describe("Crystal getter blocks and field initializers run on an instance (round 4: CR3-3)", () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/i.cr': `class Svc3
+  getter cache : Int32 { compute }
+  @n : Int32 = compute
+
+  def compute
+    1
+  end
+end
+
+class OtherC
+  def compute
+    2
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links a bare call in a getter block or an initializer to the class\'s own method', () => {
+    expect(out(cg, find(cg, 'Svc3::cache'), 'calls')).toEqual(['Svc3::compute@5']);
+    expect(out(cg, find(cg, 'Svc3::@n'), 'calls')).toEqual(['Svc3::compute@5']);
+  });
+});
+
+describe("Crystal top-level include reaches top-level code (round 4: CR3-6)", () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/helpers.cr': `module Helpers
+  def helper
+    1
+  end
+end
+
+module NotIncluded
+  def nope
+    2
+  end
+end
+
+include Helpers
+
+def top
+  helper
+  nope
+end
+`,
+      'src/routes.cr': `get "/" do
+  helper()
+end
+`,
+      'spec/spec_helper.cr': `module SpecOnly
+  def spec_h
+    3
+  end
+end
+
+include SpecOnly
+`,
+      'src/prod.cr': `def prod
+  spec_h
+end
+`,
+      'spec/x_spec.cr': `it "x" do
+  spec_h()
+  helper()
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links a top-level call to a module included at the top level, and nothing else\'s', () => {
+    expect(out(cg, find(cg, 'top'), 'calls')).toEqual(['Helpers::helper@2']);
+    expect(out(cg, find(cg, 'src/routes.cr'), 'calls')).toEqual(['Helpers::helper@2']);
+  });
+
+  it('keeps a spec\'s top-level include to its suite', () => {
+    expect(out(cg, find(cg, 'prod'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'spec/x_spec.cr'), 'calls')).toEqual(['Helpers::helper@2', 'SpecOnly::spec_h@2']);
   });
 });

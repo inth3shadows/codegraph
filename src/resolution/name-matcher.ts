@@ -10459,16 +10459,75 @@ function isRubyMethodInScope(method: Node, ref: UnresolvedRef, context: Resoluti
  * not judged.
  */
 function isCrystalMethodInScope(method: Node, owner: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (!isRubyDeclarationVisible(method, ref.filePath)) return false;
   const here = rubyInnermostScope(ref, context);
-  if (!here) return false;
-  const caller = context.getNodeById?.(ref.fromNodeId);
-  if (caller?.kind === 'method' && caller.isStatic !== true) {
-    if (!isRubyInstanceScope(here)) return true;
-    return method.isStatic !== true && isRubyDeclarationVisible(method, ref.filePath) &&
-      rubyAncestry(here.qualifiedName, context, true, ref.filePath, 'crystal').has(owner);
+  // The top level answers the methods of a module a top-level `include`
+  // mixes into it, wherever that is written in the run.
+  if (!here) {
+    return method.isStatic !== true &&
+      crystalTopLevelMixins(context, ref.filePath).some((module) => rubyAncestry(module, context, true, ref.filePath, 'crystal').has(owner));
   }
-  return isRubyDeclarationVisible(method, ref.filePath) &&
-    crystalClassSide(here.qualifiedName, context, ref.filePath).some((side) => side.owner === owner && side.isStatic === (method.isStatic === true));
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  // An instance method, a getter's block and an instance variable's
+  // initializer all run on an instance.
+  if (caller && caller.isStatic !== true && (caller.kind === 'method' || caller.kind === 'property' || caller.kind === 'field')) {
+    if (!isRubyInstanceScope(here)) return true;
+    return method.isStatic !== true && rubyAncestry(here.qualifiedName, context, true, ref.filePath, 'crystal').has(owner);
+  }
+  return crystalClassSide(here.qualifiedName, context, ref.filePath).some((side) => side.owner === owner &&
+    (side.isStatic === (method.isStatic === true) || (side.isStatic && isCrystalClassCallable(method))));
+}
+
+/**
+ * A macro (`macro column(name)`) or a lib's `fun`: called on the type that
+ * declares it, `column :name` in its body or a subclass's, `LibC.open(…)`,
+ * though the extractor records neither as a `def self.`.
+ */
+function isCrystalClassCallable(method: Node): boolean {
+  return method.kind === 'method' && /^(?:macro|fun)\s/.test(method.signature ?? '');
+}
+
+const CRYSTAL_TOP_LEVEL_MIXINS = new WeakMap<ResolutionContext, { module: string; filePath: string }[]>();
+
+/**
+ * The modules a top-level `include` mixes into the program, for code in a
+ * file `from` (a test suite's include is its own): read once, from the
+ * Crystal files that write `include`, at lines no type or def of theirs
+ * holds.
+ */
+function crystalTopLevelMixins(context: ResolutionContext, from: string): string[] {
+  let all = CRYSTAL_TOP_LEVEL_MIXINS.get(context);
+  if (!all) {
+    all = [];
+    CRYSTAL_TOP_LEVEL_MIXINS.set(context, all);
+    for (const filePath of context.getAllFiles()) {
+      if (!filePath.endsWith('.cr') || context.fileContains?.(filePath, 'include') === false) continue;
+      const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
+      const held = context.getNodesInFile(filePath).filter((n) => n.kind !== 'file' && n.endLine > n.startLine)
+        .map((n): [number, number] => [n.startLine, n.endLine]).sort((a, b) => a[0] - b[0]);
+      // Lines held by a type or a def, merged, in order.
+      const ranges: [number, number][] = [];
+      for (const r of held) {
+        const last = ranges[ranges.length - 1];
+        if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+        else ranges.push([r[0], r[1]]);
+      }
+      let next = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const mix = /^\s*include\s+(::)?([A-Z][\w:]*)/.exec(withoutTypeArguments(lines[i]!));
+        if (!mix) continue;
+        while (next < ranges.length && ranges[next]![1] < i + 1) next++;
+        if (next < ranges.length && ranges[next]![0] <= i + 1) continue;
+        all.push({ module: rubyConstantQn(mix[2]!, '', context, 'crystal'), filePath });
+      }
+    }
+  }
+  return all.filter((m) => rubyTestSuite(m.filePath) === null || rubyTestSuite(m.filePath) === rubyTestSuite(from)).map((m) => m.module);
+}
+
+/** Whether a file is a test suite's (`spec/`, `test/`): what it declares, only that suite runs with. */
+export function isRubySuiteFile(filePath: string): boolean {
+  return rubyTestSuite(filePath) !== null;
 }
 
 /**
@@ -10701,7 +10760,7 @@ export function crystalClassMethodOf(qn: string, name: string, context: Resoluti
   for (const side of crystalClassSide(qn, context, from)) {
     // A `class_getter` is a class-side method as a `def self.` is.
     const methods = rubyMethodsOf(side.owner, name, context, from, 'crystal')
-      .filter((n) => (n.isStatic === true) === side.isStatic);
+      .filter((n) => (n.isStatic === true) === side.isStatic || (side.isStatic && isCrystalClassCallable(n)));
     if (methods.length > 0) return { node: methods.find((n) => n.filePath === from) ?? methods[0]!, own: side.owner === qn };
   }
   return null;
@@ -26351,6 +26410,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   RUBY_CONSTANTS_ENDING.delete(context);
   RUBY_CLASS_METHODS.delete(context);
   CRYSTAL_CLASS_SIDES.delete(context);
+  CRYSTAL_TOP_LEVEL_MIXINS.delete(context);
   RUBY_TEST_SUITES.clear();
   CSHARP_TYPE_ARITY.delete(context);
   CSHARP_EXTENSION_METHODS.delete(context);
