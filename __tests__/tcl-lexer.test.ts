@@ -83,6 +83,11 @@ describe('Round 0 adversarial inputs: procs and their extents as tclsh reads the
 });
 
 describe('Round 3 verify shapes (V3-4 to V3-9), read by the splitter', () => {
+  it('X1: brackets and braces inside a braced word (http.tcl:362 regsub) are characters; the body still closes', () => {
+    expect(read('proc q {s} {\n    regsub -all {[][{})\\\\]\\)} $s {\\\\&} s\n    return [h $s]\n}\nproc r {} { k }\n'))
+      .toEqual(['q 1:0-4', 'r 5:0-5', 'q -> h 3:12', 'r -> k 5:12']);
+  });
+
   it('V3-4: a namespace eval left open at the end of the file keeps its procs in the namespace', () => {
     expect(read('namespace eval ::x {\n proc f {} { h0 }\n')).toEqual(['::x::f 2:1-2', '::x::f -> h0 2:13']);
   });
