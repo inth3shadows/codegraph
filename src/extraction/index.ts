@@ -3996,10 +3996,10 @@ export class ExtractionOrchestrator {
    */
   resurrectResolutionEdgesTouching(
     language: Language,
-    scope: { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] }
+    scope: { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[]; targetNodeIds?: string[] }
   ): string[] {
     const files = new Set<string>();
-    const edges = this.queries.getResolutionEdgesTouchingFiles(language, scope.targetFiles, scope.sourceDirs, scope.moduleLeaves);
+    const edges = this.queries.getResolutionEdgesTouchingFiles(language, scope.targetFiles, scope.sourceDirs, scope.moduleLeaves, scope.targetNodeIds);
     for (const e of edges) files.add(e.sourceFilePath);
     this.reopenEdges(edges);
     this.queries.requeueFailedReferencesByLanguage(language, scope.moduleLeaves, files);

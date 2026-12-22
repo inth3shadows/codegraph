@@ -1429,14 +1429,36 @@ export class CodeGraph {
             // An F# signature decides only what its own `.fs` shows: re-open the edges into that file, from
             // F# and C#, and the parked references naming what it declares — not every reference.
             const signatures = changed.filter((rel) => /\.fsi$/i.test(rel));
-            for (const language of moduleConfigLanguages(changed.filter((rel) => !/\.fsi$/i.test(rel)))) {
+            const configured = moduleConfigLanguages(changed.filter((rel) => !/\.fsi$/i.test(rel)));
+            for (const language of configured) {
+              // A .NET project file decides only which F# a C# or Razor file sees: below.
+              if (language === 'csharp' || language === 'razor') continue;
               reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
+            }
+            if (configured.has('csharp') || configured.has('razor')) {
+              // What can move is a C# or Razor reference into F#, or one whose name is a name .NET gives an
+              // F# declaration or a `<Using>` alias (it may mean F# now): the edges into F# files and into
+              // such namesakes, and the parked references naming one.
+              const fsharpFiles = this.queries.getFilePathsOfLanguage('fsharp');
+              const names = this.resolver.dotnetReopenNames(changed.filter((rel) => /\.(fsproj|csproj|props)$/i.test(rel)));
+              const namesakes = names.flatMap((name) => this.queries.getNodesByName(name))
+                .filter((n) => n.language === 'fsharp' || n.language === 'csharp' || n.language === 'razor')
+                .map((n) => n.id);
+              for (const language of ['csharp', 'razor'] as const) {
+                if (!configured.has(language)) continue;
+                reopened += this.orchestrator.resurrectResolutionEdgesTouching(language, { targetFiles: fsharpFiles, sourceDirs: [], moduleLeaves: names, targetNodeIds: namesakes }).length;
+              }
             }
             if (signatures.length > 0) {
               const implementations = signatures.map((signature) => signature.slice(0, -1));
               const declared = [...new Set(implementations.flatMap((file) => this.queries.getNodesByFile(file).map((n) => n.name)))];
+              // A name the signature now shows may mean its declaration where a namesake elsewhere was meant:
+              // re-open the edges into every .NET declaration of a name the file declares.
+              const namesakes = declared.flatMap((name) => this.queries.getNodesByName(name))
+                .filter((n) => n.language === 'fsharp' || n.language === 'csharp' || n.language === 'razor')
+                .map((n) => n.id);
               for (const language of ['fsharp', 'csharp'] as const) {
-                reopened += this.orchestrator.resurrectResolutionEdgesTouching(language, { targetFiles: implementations, sourceDirs: [], moduleLeaves: declared }).length;
+                reopened += this.orchestrator.resurrectResolutionEdgesTouching(language, { targetFiles: implementations, sourceDirs: [], moduleLeaves: declared, targetNodeIds: namesakes }).length;
               }
             }
             refreshSynthesis = true;
@@ -1529,8 +1551,13 @@ export class CodeGraph {
             // this is a few indexed lookups.
             const tRetry = Date.now();
             edgesBeforeRetry = this.queries.getMaxEdgeId();
+            const fsharpFiles = new Set(this.queries.getFilePathsOfLanguage('fsharp'));
+            const changedFsharp = fsharpFiles.size === 0 ? [] : result.changedFilePaths.filter((f) => fsharpFiles.has(f));
             const retryable = this.queries.getRetryableFailedReferences([...new Set([
               ...this.queries.getNodeNamesByFiles(result.changedFilePaths),
+              // And an F# declaration's name as .NET gives it, which a C# reference is parked under
+              // (`Apply` for `[<CompiledName("Apply")>] let apply`, `NewCircle` for a case `Circle of …`).
+              ...this.resolver.fsharpRenamedDotnetNamesIn(changedFsharp),
               ...result.changedFilePaths.flatMap(moduleReferenceKeys),
               // And through a whole-file `module.exports = require(...)`
               // forwarder of a changed file, which a member call through the

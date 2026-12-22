@@ -968,6 +968,26 @@ export function isFsharpDotnetName(name: string, context: ResolutionContext): bo
   return dotnetNames(context).names.has(name);
 }
 
+/**
+ * The names .NET gives the F# declarations of `nodesInFile` (one file's nodes)
+ * where F# names them otherwise: a `[<CompiledName>]`, `New<Case>`, `<M>Module`.
+ * A C# reference parked under such a name waits for a sync to add it.
+ */
+export function fsharpRenamedDotnetNames(nodesInFile: readonly Node[]): string[] {
+  const out = new Set<string>();
+  for (const n of nodesInFile) {
+    if (n.language !== 'fsharp' || !DOTNET_KINDS.has(n.kind)) continue;
+    const name = dotnetNameOf(n, nodesInFile);
+    if (name !== n.name) out.add(name);
+  }
+  return [...out];
+}
+
+/** Every name .NET gives an F# declaration, and every part of an F# namespace's path: what a C# or Razor name must be to mean F#. */
+export function fsharpDotnetNameList(context: ResolutionContext): string[] {
+  return [...dotnetNames(context).names];
+}
+
 /** The F# declarations another assembly names `name`. */
 export function fsharpDeclarationsNamed(name: string, context: ResolutionContext): Node[] {
   const written = context.getNodesByName(name).filter((n) => n.language === 'fsharp');

@@ -45,10 +45,10 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
-import { fsharpConfigFiles, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
+import { fsharpConfigFiles, fsharpDotnetNameList, fsharpRenamedDotnetNames, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
 import { isDotnetLookupReady, matchDotnetReferenceInFsharp, prepareDotnetLookup } from './dotnet-lookup';
 import { dotnetProjectFiles } from './dotnet-projects';
-import { msbuildDigestText } from './msbuild';
+import { msbuildDigestText, msbuildUsings } from './msbuild';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -3738,6 +3738,24 @@ export class ReferenceResolver {
     this.clearCaches();
     // Its manifests stay in the snapshot, whatever this sync resolves.
     this.readCargoCrates();
+  }
+
+  /** The names .NET gives the F# declarations of `files` where F# names them otherwise (see ./fsharp-scope). */
+  fsharpRenamedDotnetNamesIn(files: readonly string[]): string[] {
+    return files.flatMap((file) => fsharpRenamedDotnetNames(this.queries.getNodesByFile(file)));
+  }
+
+  /**
+   * The names a C# or Razor reference may mean F# by once project files
+   * `changedProjectFiles` changed: a name .NET gives an F# declaration (see
+   * ./fsharp-scope), or an alias a `<Using>` item of one of them now gives.
+   */
+  dotnetReopenNames(changedProjectFiles: readonly string[]): string[] {
+    const names = new Set(fsharpDotnetNameList(this.context));
+    for (const rel of changedProjectFiles) {
+      for (const using of msbuildUsings(readTextOrEmpty(path.join(this.projectRoot, rel)))) if (using.alias) names.add(using.alias);
+    }
+    return [...names];
   }
 
   /** The fingerprint of the workspace map this resolver resolves by (see `workspaceFingerprint`). */

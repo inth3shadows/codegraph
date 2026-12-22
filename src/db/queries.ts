@@ -5842,7 +5842,8 @@ export class QueryBuilder {
     language: Language,
     targetFiles: string[],
     sourceDirs: string[],
-    importNodeSegments: string[] = []
+    importNodeSegments: string[] = [],
+    targetNodeIds: string[] = []
   ): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
     // Collect candidate edge ids through narrow indexed lookups, then load
     // the full rows edge-first (CROSS JOIN pins the join order; left to
@@ -5887,6 +5888,8 @@ export class QueryBuilder {
         .all(language) as Array<{ id: string; name: string }>;
       idsWhere('target', nodes.filter((n) => n.name.split('.').some((seg) => wanted.has(seg))).map((n) => n.id));
     }
+    // Edges into these nodes, wherever they are declared.
+    if (targetNodeIds.length > 0) idsWhere('target', targetNodeIds);
     return this.loadResolutionEdges(language, [...candidates]);
   }
 
