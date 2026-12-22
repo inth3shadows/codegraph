@@ -199,17 +199,42 @@ function readScopeTable(p: SyntaxNode, source: string): ScopeTable | null {
           names.set(getNodeText(c, source), new Binding((depth) => expressionType(init, source, depth + 1)));
         } else if (c.type === 'function_or_value_defn') {
           collectDefn(c, source, names);
+        } else if (c.type === 'and_bang') {
+          // `and! b = …` beside a `let!`: what its pattern binds, typed by nothing the source states.
+          const pattern = c.namedChildren.find((x) => x.type.endsWith('_pattern'));
+          if (pattern) collectPattern(pattern, source, names);
         }
       });
       return { names, visibleIn: continuation.id };
     }
-    case 'rule':
-    case 'for_expression': {
+    case 'for_expression':
+    case 'short_comp_expression': {
+      // `for i = 0 to n do …` binds a bare identifier; `[ for x in xs -> x ]` a pattern.
+      // Either is in scope in the body only, not in the bounds or the sequence.
+      const body = p.namedChildren[p.namedChildCount - 1];
+      const counter = p.namedChildren[0];
+      if (p.type === 'for_expression' && counter?.type === 'identifier' && body && !body.equals(counter)) {
+        names.set(getNodeText(counter, source), UNTYPED);
+        return { names, visibleIn: body.id };
+      }
+      const pattern = p.namedChildren.find((c) => c.type.endsWith('_pattern'));
+      if (!pattern) return null;
+      collectPattern(pattern, source, names);
+      return p.type === 'short_comp_expression' && body && !body.equals(pattern) ? { names, visibleIn: body.id } : { names, hiddenIn: [pattern.id] };
+    }
+    case 'rule': {
       // `| Some v -> g v`, `for x in xs do g x`: what the pattern binds is in scope past it.
-      const pattern = p.type === 'rule' ? p.childForFieldName('pattern') : p.namedChildren.find((c) => c.type.endsWith('_pattern'));
+      const pattern = p.childForFieldName('pattern');
       if (!pattern) return null;
       collectPattern(pattern, source, names);
       return { names, hiddenIn: [pattern.id] };
+    }
+    case 'additional_constr_defn':
+    case 'property_accessor': {
+      // `new (x: int) = …`, `and set (v: int) = …`: the arguments are in scope in the body.
+      const args = p.namedChildren.filter((c) => c.type === 'argument_patterns' || c.type.endsWith('_pattern'));
+      for (const a of args) collectPattern(a, source, names);
+      return names.size > 0 ? { names, hiddenIn: args.map((a) => a.id) } : null;
     }
     case 'method_or_prop_defn': {
       // `member this.M (r: Repo) = …`: the self identifier is the type the member is declared in.

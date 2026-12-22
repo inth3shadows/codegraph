@@ -1516,8 +1516,9 @@ export function isFsharpCandidateInScope(candidate: Node, ref: UnresolvedRef, co
   if (ref.language !== 'fsharp') return candidate.language !== 'fsharp' || candidate.kind === 'file';
   // A Razor component is not something F# names.
   if (candidate.language === 'razor') return false;
-  if (!SCOPED_LANGUAGES.has(candidate.language)) return true;
   if (!SYMBOL_REFERENCE_KINDS.has(ref.referenceKind) || NON_SYMBOL_KINDS.has(candidate.kind)) return true;
+  // F#'s lookup reads only F# and C# scopes: a VB `Utils.Parse` is not `Int32.Parse`.
+  if (!SCOPED_LANGUAGES.has(candidate.language)) return false;
   // A call invokes something; a module is a scope — in any file, so a `module Order` beside `type Order` is not its constructor.
   if (ref.referenceKind === 'calls' && candidate.kind === 'module') return false;
   // `type System.String with …` adds members; it declares no type a name could mean.
@@ -1533,7 +1534,8 @@ export function isFsharpCandidateInScope(candidate: Node, ref: UnresolvedRef, co
   if (candidate.language === 'fsharp' && !isPrivateAccessible(candidate, ref, refScope.container, context)) return false;
 
   const scope = scopeOfCandidate(candidate, context);
-  // A C# declaration outside every namespace is global.
-  if (candidate.language !== 'fsharp' && scope.container === '') return true;
+  // A C# declaration outside every namespace is global: a bare name reaches it, a path
+  // (`System.Collections.Generic.List`) names something else.
+  if (candidate.language !== 'fsharp' && scope.container === '') return refScope.qualifiers.length === 0;
   return isFsharpCandidateReachable(refScope, scope, sameFile);
 }
