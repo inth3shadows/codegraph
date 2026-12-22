@@ -101,6 +101,58 @@ describe('Tcl isolation', () => {
     expect(imports).toEqual(['file lib/env.sh', 'file scripts/gen.tcl']);
   });
 
+  it('V3-1: a Tcl file is no copybook, module or include of any other language; only Bash runs one', async () => {
+    // A COBOL `COPY UTILS.` read a same-directory utils.tcl as its copybook
+    // (ahead of the utils.py a project without Tcl links), and an import edge
+    // into a Tcl file opened to every language. A Tcl file is a program Bash
+    // runs or sources, and nothing any other language includes.
+    const others: Files = {
+      'cob/prog.cbl': [
+        '       IDENTIFICATION DIVISION.',
+        '       PROGRAM-ID. PROG.',
+        '       DATA DIVISION.',
+        '       WORKING-STORAGE SECTION.',
+        '       COPY UTILS.',
+        '       COPY GEN.',
+        '       COPY RECS.',
+        '       PROCEDURE DIVISION.',
+        '           STOP RUN.',
+        '',
+      ].join('\n'),
+      'lib/utils.py': 'def util():\n    return 1\n',
+      'cpy/recs.cpy': '       01 REC PIC X.\n',
+      'py/app.py': 'import gen\nfrom gen import main\nimport mylib\n',
+      'web/app.js': 'import g from "./gen.tcl";\nconst m = require("./mylib.tcl");\n',
+      'c/app.c': '#include "gen.tcl"\nint main(void) { return 0; }\n',
+      'php/app.php': '<?php\nrequire "gen.tcl";\ninclude_once "./mylib.tcl";\n',
+      'go/app.go': 'package main\nimport _ "./gen.tcl"\nfunc main() {}\n',
+      'lua/app.lua': 'local g = require("gen")\nlocal m = dofile("mylib.tcl")\n',
+      'run.sh': '#!/bin/bash\n./cob/gen.tcl\n',
+    };
+    const tcl: Files = {
+      'cob/utils.tcl': 'proc util {} { return 1 }\n',
+      'cob/gen.tcl': 'proc main {} { return 1 }\n',
+      'py/gen.tcl': 'proc main {} { return 1 }\n',
+      'py/mylib.tcl': 'proc lib {} { return 1 }\n',
+      'web/gen.tcl': 'proc main {} { return 1 }\n',
+      'web/mylib.tcl': 'proc lib {} { return 1 }\n',
+      'c/gen.tcl': 'proc main {} { return 1 }\n',
+      'php/gen.tcl': 'proc main {} { return 1 }\n',
+      'php/mylib.tcl': 'proc lib {} { return 1 }\n',
+      'go/gen.tcl': 'proc main {} { return 1 }\n',
+      'lua/gen.tcl': 'proc main {} { return 1 }\n',
+      'lua/mylib.tcl': 'proc lib {} { return 1 }\n',
+    };
+    const graph = await index({ ...others, ...tcl });
+    const all = nonTclEdges(graph);
+    // The one edge into a Tcl file another language makes: Bash running it.
+    expect(all.filter((e) => e.includes(' -> TCL '))).toEqual(['imports file run.sh:run.sh -> TCL cob/gen.tcl']);
+    const without = nonTclEdges(await index({ ...others, 'cob/gen.tcl': tcl['cob/gen.tcl']! }));
+    expect(all).toEqual(without);
+    // Not vacuous: COBOL's copybooks still resolve.
+    expect(all.some((e) => e.startsWith('imports module cob/prog.cbl') && e.endsWith('cpy/recs.cpy:cpy/recs.cpy'))).toBe(true);
+  });
+
   it('a Tcl namesake leaves every non-Tcl edge as it was without the Tcl file', async () => {
     const others: Files = {
       'pkg/a.py': 'def run():\n    build()\n    helper()\n',

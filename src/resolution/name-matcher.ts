@@ -232,9 +232,10 @@ export function crossesCodeBoundary(a: string, b: string): boolean {
  * not merely a native caller. ABI evidence is scoped to the named free function.
  */
 function hasBridgeEvidence(candidate: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  // A script that runs or sources a Tcl file names the file, which is no Tcl
-  // symbol: `./scripts/gen.tcl` from Bash links it (#3568).
-  if (ref.referenceKind === 'imports' && candidate.kind === 'file' && candidate.language === 'tcl') return true;
+  // A Bash script that runs or sources a Tcl file names the file, which is no
+  // Tcl symbol: `./scripts/gen.tcl` links it (#3568). No other language's
+  // import reaches a Tcl file (the resolver hides them: tclFreeContextFor).
+  if (ref.language === 'bash' && ref.referenceKind === 'imports' && candidate.kind === 'file' && candidate.language === 'tcl') return true;
   if (ref.referenceKind !== 'calls') return false;
   // Expo's extractor creates explicit JS exports, resolved by the ordinary
   // name matcher rather than a framework resolve() branch.

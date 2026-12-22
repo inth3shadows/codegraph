@@ -890,6 +890,7 @@ export class ReferenceResolver {
     this.classExpressionFreeViews = new WeakMap();
     this.classExpressionFreeBases = new WeakMap();
     this.tclFreeViews = new WeakMap();
+    this.tclFreeFileViews = new WeakMap();
     this.tclFreeBases = new WeakMap();
     this.tclNames = undefined;
     this.classExpressionIndex = undefined;
@@ -5042,30 +5043,36 @@ export class ReferenceResolver {
    * JavaScript or Ruby name means, and a Tcl symbol left in another
    * language's candidates still counts: a lone Python `build` would stop
    * being the only one. So another language's code means what it would were
-   * the Tcl files not there, and adding one changes none of its edges. Null
-   * for a Tcl reference and in a project without Tcl.
+   * the Tcl files not there, and adding one changes none of its edges. The
+   * Tcl files go too: a COBOL `COPY UTILS.` read a `utils.tcl` beside it as
+   * its copybook, and a C `#include` or a JavaScript `import` of one linked
+   * it. Bash alone keeps them, for an `imports` reference: a script that runs
+   * or sources `gen.tcl` names the file. Null for a Tcl reference and in a
+   * project without Tcl.
    */
   private tclFreeContextFor(ref: UnresolvedRef, base: ResolutionContext): ResolutionContext | null {
     if (ref.language === 'tcl') return null;
     const names = this.tclNodeNames();
     if (!names) return null;
-    let view = this.tclFreeViews.get(base);
+    const keepFiles = ref.language === 'bash' && ref.referenceKind === 'imports';
+    const views = keepFiles ? this.tclFreeFileViews : this.tclFreeViews;
+    let view = views.get(base);
     if (!view) {
-      view = this.tclFreeView(base, names);
+      view = this.tclFreeView(base, names, keepFiles);
       if (this.kernelSession) bindKernelContext(view, this.kernelSession);
-      this.tclFreeViews.set(base, view);
+      views.set(base, view);
       this.tclFreeBases.set(view, base);
     }
     return view;
   }
 
   /**
-   * `base` without its Tcl symbols. Only a name some Tcl node carries can lose
-   * one; those answers are kept. A Tcl file's own node stays: a script that
-   * runs or sources `gen.tcl` names the file, which is no Tcl symbol.
+   * `base` without its Tcl nodes, the Tcl files' own nodes kept when
+   * `keepFiles`. Only a name some Tcl node carries can lose one; those answers
+   * are kept.
    */
-  private tclFreeView(base: ResolutionContext, names: Set<string>): ResolutionContext {
-    const isTcl = (n: Node): boolean => n.language === 'tcl' && n.kind !== 'file';
+  private tclFreeView(base: ResolutionContext, names: Set<string>, keepFiles: boolean): ResolutionContext {
+    const isTcl = (n: Node): boolean => n.language === 'tcl' && (!keepFiles || n.kind !== 'file');
     const keep = (nodes: Node[]): Node[] => (nodes.some(isTcl) ? nodes.filter((n) => !isTcl(n)) : nodes);
     // A file's nodes are all of its language: a Tcl file's symbols go, any other's stay.
     const inFile = (nodes: Node[]): Node[] => (nodes.length > 0 && nodes[0]!.language === 'tcl' ? keep(nodes) : nodes);
@@ -5116,8 +5123,9 @@ export class ReferenceResolver {
     return this.tclNames;
   }
 
-  /** tclFreeContextFor's views by the context each hides from, and each view's context; clearCaches drops both. */
+  /** tclFreeContextFor's views by the context each hides from (with and without the Tcl files' nodes), and each view's context; clearCaches drops them. */
   private tclFreeViews = new WeakMap<ResolutionContext, ResolutionContext>();
+  private tclFreeFileViews = new WeakMap<ResolutionContext, ResolutionContext>();
   private tclFreeBases = new WeakMap<ResolutionContext, ResolutionContext>();
   private tclNames: Set<string> | null | undefined;
 
