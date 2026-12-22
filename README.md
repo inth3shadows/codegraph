@@ -17,6 +17,11 @@
 >   from its later commits). Fork-only on top: a library function reaches a sibling library
 >   when every script that sources it sees the same function, and a Bats `load` inside a `.bash`
 >   helper is read against the directory of the test that loads it.
+> - **Crystal (`.cr`) is indexed.** A call links to the method Crystal's own lookup picks: the
+>   nearest one through superclasses and mixins that the arguments fit, checked against the real
+>   compiler. A receiver whose type the code doesn't show gets no edge (upstream
+>   [#3376](https://github.com/colbymchenry/codegraph/pull/3376) by n-rodriguez, with the
+>   resolution fixed on the fork).
 > - **A member a CommonJS module doesn't export links nowhere.** `utils.missing()` on a
 >   `require('./utils')` that has no `missing` no longer links to an unrelated class's method of
 >   that name, while a module whose `module.exports` is an instance or class keeps its members
