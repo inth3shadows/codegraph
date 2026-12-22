@@ -11,7 +11,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { TCL_CHAIN_MARK } from '../src/extraction/tcl-chain';
-import { tclWalkWork } from '../src/extraction/languages/tcl';
+import { tclWalkWork, TCL_PATTERN_IMPORT_CAP } from '../src/extraction/languages/tcl';
 
 type Extracted = ReturnType<typeof extractFromSource>;
 
@@ -515,5 +515,31 @@ describe('Tcl extraction work', () => {
     const large = work(1000);
     expect(small).toBeGreaterThan(0);
     expect(large / small).toBeLessThan(4.5);
+  });
+  it('V3-2: P pattern imports and N names called take work in proportion to the file, and each call records a bounded list', () => {
+    // Every pattern was matched against every name, and every match stored on
+    // each call: P*N work, P+1 names per call.
+    const file = (n: number): string => {
+      const parts = ['namespace eval ::app {'];
+      for (let i = 0; i < n; i++) parts.push(`    namespace import ::lib${i}::*`);
+      parts.push('    proc r {} {');
+      for (let i = 0; i < n; i++) parts.push(`        c${i}`);
+      parts.push('    }', '}', '');
+      return parts.join('\n');
+    };
+    const work = (n: number): { checks: number; longest: number } => {
+      tclWalkWork.importChecks = 0;
+      const result = extractFromSource('patterns.tcl', file(n));
+      const chains = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls');
+      expect(chains).toHaveLength(n);
+      // The first patterns are followed, in file order.
+      expect(chains.find((r) => r.referenceName === 'c0')?.candidates?.slice(1, 3)).toEqual(['::app::c0', '::lib0::c0']);
+      return { checks: tclWalkWork.importChecks, longest: Math.max(...chains.map((r) => r.candidates!.length)) };
+    };
+    const small = work(250);
+    const large = work(1000);
+    expect(large.checks / small.checks).toBeLessThan(4.5);
+    expect(large.longest).toBe(small.longest);
+    expect(large.longest).toBeLessThanOrEqual(2 + TCL_PATTERN_IMPORT_CAP);
   });
 });

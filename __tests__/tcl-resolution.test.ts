@@ -13,6 +13,10 @@ import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
+import type { Node } from '../src/types';
+import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
+import { resolveTclCall, clearTclResolutionMemos } from '../src/resolution/tcl-resolution';
+import { TCL_CHAIN_MARK } from '../src/extraction/tcl-chain';
 
 type Files = Record<string, string>;
 
@@ -341,5 +345,47 @@ describe('U1: a Tcl sync leaves what a full index builds', () => {
     );
     expect(r.synced).toEqual(r.full);
     expect(r.synced.some((e) => e.includes('-> method lib.tcl:::lib2::helper'))).toBe(true);
+  });
+});
+
+describe('V3-3: a call among K same-file definitions of its name', () => {
+  /** K definitions of `p` in one file, each called at file scope on the line after it, and once from a proc body. */
+  function run(k: number): { returned: number; lookups: number; targets: number[]; fromBody: number } {
+    const defs: Node[] = Array.from({ length: k }, (_, i) => ({
+      id: `function:p${i}`, kind: 'function', name: 'p', qualifiedName: 'p', filePath: 't.tcl', language: 'tcl',
+      startLine: 3 * i + 1, endLine: 3 * i + 1, startColumn: 0, endColumn: 10, updatedAt: 0,
+    }));
+    const file: Node = { id: 'file:t.tcl', kind: 'file', name: 't.tcl', qualifiedName: 't.tcl', filePath: 't.tcl', language: 'tcl', startLine: 1, endLine: 3 * k, startColumn: 0, endColumn: 0, updatedAt: 0 };
+    const body: Node = { ...file, id: 'function:r', kind: 'function', name: 'r', qualifiedName: 'r', startLine: 3 * k + 1 };
+    let returned = 0;
+    let lookups = 0;
+    const context = {
+      getNodesByQualifiedName: (key: string) => {
+        lookups++;
+        const nodes = key === 'p' ? defs : [];
+        returned += nodes.length;
+        return nodes;
+      },
+      getNodeById: (id: string) => (id === file.id ? file : id === body.id ? body : defs.find((d) => d.id === id)),
+    } as unknown as ResolutionContext;
+    const ref = (line: number, from: string): UnresolvedRef => ({
+      fromNodeId: from, referenceName: 'p', referenceKind: 'calls', line, column: 0, filePath: 't.tcl', language: 'tcl', candidates: [TCL_CHAIN_MARK, 'p'],
+    });
+    clearTclResolutionMemos(context);
+    const targets = defs.map((_, i) => defs.findIndex((d) => d.id === resolveTclCall(ref(3 * i + 2, file.id), context)?.targetNodeId));
+    const last = resolveTclCall(ref(3 * k + 2, body.id), context)?.targetNodeId;
+    return { returned, lookups, targets, fromBody: defs.findIndex((d) => d.id === last) };
+  }
+
+  it('links the definition in force, looking the name up once', () => {
+    // Each file-scope call links the definition just above it; a proc body the last one.
+    const small = run(125);
+    expect(small.targets).toEqual(Array.from({ length: 125 }, (_, i) => i));
+    expect(small.fromBody).toBe(124);
+    const large = run(500);
+    expect(large.targets).toEqual(Array.from({ length: 500 }, (_, i) => i));
+    // Was K lookups each handing back K nodes: K*K.
+    expect(large.lookups).toBe(1);
+    expect(large.returned / small.returned).toBe(4);
   });
 });

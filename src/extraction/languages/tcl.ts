@@ -2,6 +2,7 @@ import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { getNodeText, getChildByField, getPrecedingDocstring } from '../tree-sitter-helpers';
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
 import { TCL_CHAIN_MARK } from '../tcl-chain';
+import { logDebug } from '../../errors';
 
 // Node names follow the tree-sitter-grammars/tree-sitter-tcl grammar. The
 // vendored wasm (`src/extraction/wasm/tree-sitter-tcl.wasm`) is built from
@@ -81,6 +82,16 @@ interface Scope {
   /** In a proc body or a callback: code that runs later, whose `set` is no file symbol. */
   deferred: boolean;
 }
+
+/**
+ * How many pattern imports (`namespace import ::lib::*`) of one namespace a
+ * call is looked up through, in file order. Each is matched against each name
+ * the namespace calls and each match recorded on the call, so without a
+ * bound P patterns and N names cost P*N (V3-2). The Tcl 8.6 library and Tk 9
+ * write at most four import lines in a file; a pattern past the bound is not
+ * followed (its calls link nothing through it) and is logged.
+ */
+export const TCL_PATTERN_IMPORT_CAP = 8;
 
 /** Tokens and nodes the walker visits, and imports it looks at, for the tests that it reads a file once per pass. */
 export const tclWalkWork = { visits: 0, importChecks: 0 };
@@ -928,13 +939,21 @@ class TclWalker {
     let index = this.importIndexes.get(ns);
     if (!index) {
       index = { exact: new Map(), patterns: [] };
+      let dropped = 0;
       (this.facts!.imports.get(ns) ?? []).forEach((key, at) => {
         tclWalkWork.importChecks++;
         const q = qualify('', key);
         if (!q) return;
-        if (/[*?[\\]/.test(q.name)) index!.patterns.push({ at, entry: { ns: q.ns, exact: null, pattern: globRegExp(q.name) } });
-        else if (!index!.exact.has(q.name)) index!.exact.set(q.name, { at, entry: { ns: q.ns, exact: q.name, pattern: null } });
+        if (/[*?[\\]/.test(q.name)) {
+          if (index!.patterns.length < TCL_PATTERN_IMPORT_CAP) index!.patterns.push({ at, entry: { ns: q.ns, exact: null, pattern: globRegExp(q.name) } });
+          else dropped++;
+        } else if (!index!.exact.has(q.name)) index!.exact.set(q.name, { at, entry: { ns: q.ns, exact: q.name, pattern: null } });
       });
+      if (dropped > 0) {
+        logDebug('Tcl: pattern imports past the per-namespace bound are not followed', {
+          filePath: this.ctx.filePath, namespace: ns || '::', followed: TCL_PATTERN_IMPORT_CAP, dropped,
+        });
+      }
       this.importIndexes.set(ns, index);
     }
     return index;
