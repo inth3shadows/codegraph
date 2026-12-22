@@ -36,6 +36,7 @@ import {
   csharpUnitOf,
   fieldOf,
   hasToken,
+  isCsharpGrammarLoaded,
   loadCsharpGrammar,
   namedChildrenOf,
   releaseCsharpUnits,
@@ -337,8 +338,23 @@ export function clearDotnetLookupCaches(context: ResolutionContext): void {
  * beside C# or Razor.
  */
 export async function prepareDotnetLookup(context: ResolutionContext): Promise<void> {
+  if (needsDotnetLookup(context)) await loadCsharpGrammar();
+}
+
+function needsDotnetLookup(context: ResolutionContext): boolean {
   const has = (language: 'fsharp' | 'csharp' | 'razor'): boolean => (context.getFilePathsOfLanguage?.(language).length ?? 0) > 0;
-  if (has('fsharp') && (has('csharp') || has('razor'))) await loadCsharpGrammar();
+  return has('fsharp') && (has('csharp') || has('razor'));
+}
+
+/**
+ * Whether a C# or Razor reference can be resolved now: false only in a
+ * project with F# beside C# or Razor whose C# grammar this process has not
+ * loaded (`prepareDotnetLookup` has not run — the synchronous public
+ * `resolveReferences()`). Such a reference is left as it is for the next pass
+ * that prepares, rather than resolved without the lookup or failed.
+ */
+export function isDotnetLookupReady(context: ResolutionContext): boolean {
+  return isCsharpGrammarLoaded() || !needsDotnetLookup(context);
 }
 
 class Lookup {

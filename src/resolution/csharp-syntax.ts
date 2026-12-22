@@ -10,7 +10,7 @@
  */
 
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
-import { getParser, loadGrammarsForLanguages } from '../extraction/grammars';
+import { getParser, isGrammarLoaded, loadGrammarsForLanguages } from '../extraction/grammars';
 import { blankCsharpPreprocessorDirectives } from '../extraction/languages/csharp';
 import { razorRootNamespace } from './dotnet-projects';
 import { razorAsCsharp, type RazorCsharp } from './razor-csharp';
@@ -38,6 +38,11 @@ export interface CsharpUnit {
 /** Loads the C# grammar: asynchronous, so it runs before resolution starts reading C#. */
 export async function loadCsharpGrammar(): Promise<void> {
   await loadGrammarsForLanguages(['csharp']);
+}
+
+/** Whether the C# grammar is loaded in this process (see `loadCsharpGrammar`). */
+export function isCsharpGrammarLoaded(): boolean {
+  return isGrammarLoaded('csharp');
 }
 
 interface HeldUnit {

@@ -46,7 +46,7 @@ import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { fsharpConfigFiles, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
-import { matchDotnetReferenceInFsharp, prepareDotnetLookup } from './dotnet-lookup';
+import { isDotnetLookupReady, matchDotnetReferenceInFsharp, prepareDotnetLookup } from './dotnet-lookup';
 import { dotnetProjectFiles } from './dotnet-projects';
 import { msbuildDigestText } from './msbuild';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
@@ -2636,6 +2636,11 @@ export class ReferenceResolver {
     unresolvedRefs: UnresolvedReference[],
     onProgress?: (current: number, total: number) => void
   ): ResolutionResult {
+    // Called without `prepare()` (the synchronous public `resolveReferences()`), a C# or Razor
+    // reference in a project with F# cannot be looked up yet: it stays as it is for the next pass that can.
+    if (!isDotnetLookupReady(this.context)) {
+      unresolvedRefs = unresolvedRefs.filter((ref) => ref.language !== 'csharp' && ref.language !== 'razor');
+    }
     const prerequisites = unresolvedRefs.filter(ReferenceResolver.isPrerequisite);
     if (prerequisites.length > 0 && prerequisites.length < unresolvedRefs.length) {
       const first = this.resolveAndPersist(prerequisites, (current) => onProgress?.(current, unresolvedRefs.length));
