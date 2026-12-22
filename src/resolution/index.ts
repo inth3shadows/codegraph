@@ -6,7 +6,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { Language, Node, UnresolvedReference, Edge } from '../types';
+import { Language, Node, UnresolvedReference, Edge, NODE_KINDS } from '../types';
 import { QueryBuilder } from '../db/queries';
 import { SynthesisStage } from '../db/synthesis-stage';
 import {
@@ -887,6 +887,9 @@ export class ReferenceResolver {
     this.manualMocks = undefined;
     this.classExpressionFreeViews = new WeakMap();
     this.classExpressionFreeBases = new WeakMap();
+    this.tclFreeViews = new WeakMap();
+    this.tclFreeBases = new WeakMap();
+    this.tclNames = undefined;
     this.classExpressionIndex = undefined;
     this.classExpressionOnlyNameSet = null;
     this.nodeCache.clear();
@@ -1591,7 +1594,7 @@ export class ReferenceResolver {
     if (!this.knownNames) return true; // no pre-filter available
     // In the view outside the class expressions, names only their classes
     // and members carry name nothing (classExpressionFreeContextFor).
-    const only = this.classExpressionFreeBases.has(this.context) ? this.classExpressionOnlyNames() : null;
+    const only = this.classExpressionFreeBases.has(this.tclFreeBases.get(this.context) ?? this.context) ? this.classExpressionOnlyNames() : null;
     const known = (n: string): boolean => this.knownNames!.has(n) && !(only?.has(n) ?? false);
 
     // Direct name match
@@ -1781,11 +1784,14 @@ export class ReferenceResolver {
     // expressions as if their classes were not (classExpressionFreeContextFor);
     // every strategy below reads the graph through this.context, so it
     // answers for that view.
-    const outer = this.context;
+    // Any other language's reference is resolved as if the project's Tcl
+    // were not indexed (tclFreeContextFor).
+    const outer = this.tclFreeBases.get(this.context) ?? this.context;
     const unviewed = this.classExpressionFreeBases.get(outer) ?? outer;
     const base = unviewed === this.mocklessContext && this.mocklessBase ? this.mocklessBase : unviewed;
     const mockless = this.mocklessContextFor(ref, base) ?? base;
-    const context = this.classExpressionFreeContextFor(ref, mockless) ?? mockless;
+    const viewed = this.classExpressionFreeContextFor(ref, mockless) ?? mockless;
+    const context = this.tclFreeContextFor(ref, viewed) ?? viewed;
     this.lastResolved = { ref, context };
     // The native route's switches are read once for the whole reference.
     return withRouteMode(() => this.resolveOneWith(context, ref));
@@ -5036,6 +5042,88 @@ export class ReferenceResolver {
         : undefined,
     };
   }
+
+  /**
+   * The context a reference of any language but Tcl is resolved in when the
+   * project has Tcl: the graph without the Tcl symbols (#3568). A Tcl command
+   * name is a proc, a builtin or an extension's command, which no Python,
+   * JavaScript or Ruby name means, and a Tcl symbol left in another
+   * language's candidates still counts: a lone Python `build` would stop
+   * being the only one. So another language's code means what it would were
+   * the Tcl files not there, and adding one changes none of its edges. Null
+   * for a Tcl reference and in a project without Tcl.
+   */
+  private tclFreeContextFor(ref: UnresolvedRef, base: ResolutionContext): ResolutionContext | null {
+    if (ref.language === 'tcl') return null;
+    const names = this.tclNodeNames();
+    if (!names) return null;
+    let view = this.tclFreeViews.get(base);
+    if (!view) {
+      view = this.tclFreeView(base, names);
+      if (this.kernelSession) bindKernelContext(view, this.kernelSession);
+      this.tclFreeViews.set(base, view);
+      this.tclFreeBases.set(view, base);
+    }
+    return view;
+  }
+
+  /** `base` without its Tcl nodes. Only a name some Tcl node carries can lose one; those answers are kept. */
+  private tclFreeView(base: ResolutionContext, names: Set<string>): ResolutionContext {
+    const isTcl = (n: Node): boolean => n.language === 'tcl';
+    const keep = (nodes: Node[]): Node[] => (nodes.some(isTcl) ? nodes.filter((n) => !isTcl(n)) : nodes);
+    // A file's nodes are all of its language: a Tcl file's go, any other's stay.
+    const inFile = (nodes: Node[]): Node[] => (nodes.length > 0 && isTcl(nodes[0]!) ? keep(nodes) : nodes);
+    const byName = new Map<string, Node[]>();
+    const byLowerName = new Map<string, Node[]>();
+    const byKind = new Map<Node['kind'], Node[]>();
+    const lowerNames = new Set([...names].map((n) => n.toLowerCase()));
+    const { getMethodMatches, iterateNodesByKind, getExportedNodesInFile, getNodesInFileNamed } = base;
+    return {
+      ...base,
+      getNodesByName: (name) => {
+        if (!names.has(name)) return base.getNodesByName(name);
+        let nodes = byName.get(name);
+        if (!nodes) byName.set(name, (nodes = keep(base.getNodesByName(name))));
+        return nodes;
+      },
+      getNodesByLowerName: (lowerName) => {
+        if (!lowerNames.has(lowerName)) return base.getNodesByLowerName(lowerName);
+        let nodes = byLowerName.get(lowerName);
+        if (!nodes) byLowerName.set(lowerName, (nodes = keep(base.getNodesByLowerName(lowerName))));
+        return nodes;
+      },
+      getNodesByQualifiedName: (qualifiedName) => keep(base.getNodesByQualifiedName(qualifiedName)),
+      getNodesInFile: (filePath) => inFile(base.getNodesInFile(filePath)),
+      getExportedNodesInFile: getExportedNodesInFile ? (filePath) => inFile(getExportedNodesInFile(filePath)) : undefined,
+      getNodesInFileNamed: getNodesInFileNamed ? (filePath, name) => inFile(getNodesInFileNamed(filePath, name)) : undefined,
+      getNodesByKind: (kind) => {
+        let nodes = byKind.get(kind);
+        if (!nodes) byKind.set(kind, (nodes = keep(base.getNodesByKind(kind))));
+        return nodes;
+      },
+      getMethodMatches: getMethodMatches
+        ? (typeName, methodName, language) => keep(getMethodMatches(typeName, methodName, language))
+        : undefined,
+      iterateNodesByKind: iterateNodesByKind
+        ? function* (kind) {
+          for (const n of iterateNodesByKind(kind)) if (!isTcl(n)) yield n;
+        }
+        : undefined,
+    };
+  }
+
+  /** The names the project's Tcl nodes carry, null when it has none; read once per cache window. */
+  private tclNodeNames(): Set<string> | null {
+    if (this.tclNames !== undefined) return this.tclNames;
+    const names = new Set(this.queries.getNodeNamesOfLanguageKinds('tcl', NODE_KINDS));
+    this.tclNames = names.size > 0 ? names : null;
+    return this.tclNames;
+  }
+
+  /** tclFreeContextFor's views by the context each hides from, and each view's context; clearCaches drops both. */
+  private tclFreeViews = new WeakMap<ResolutionContext, ResolutionContext>();
+  private tclFreeBases = new WeakMap<ResolutionContext, ResolutionContext>();
+  private tclNames: Set<string> | null | undefined;
 
   /** classExpressionFreeContextFor's views, by the context each hides from and what it hides, and each view's context; clearCaches drops both. */
   private classExpressionFreeViews = new WeakMap<ResolutionContext, ResolutionContext>();

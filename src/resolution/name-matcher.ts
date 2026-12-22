@@ -217,6 +217,9 @@ const CODE_FAMILY: Record<string, string> = {
   // A shell command name is a program on PATH as often as a function — a
   // script's `build` or `install` must not bind to a Python or Go `build()`.
   bash: 'bash',
+  // So is a Tcl command name: a proc, a builtin or an extension's command,
+  // never a Python `build()` or a Ruby `helper` (#3568).
+  tcl: 'tcl',
 };
 
 export function crossesCodeBoundary(a: string, b: string): boolean {
