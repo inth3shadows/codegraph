@@ -82,6 +82,37 @@ describe('Round 0 adversarial inputs: procs and their extents as tclsh reads the
   });
 });
 
+describe('Round 3 verify shapes (V3-4 to V3-9), read by the splitter', () => {
+  it('V3-4: a namespace eval left open at the end of the file keeps its procs in the namespace', () => {
+    expect(read('namespace eval ::x {\n proc f {} { h0 }\n')).toEqual(['::x::f 2:1-2', '::x::f -> h0 2:13']);
+  });
+
+  it('V3-5: switch arms whose patterns are command names (`expr`, `while`, `regexp`) run their bodies', () => {
+    expect(read('proc p {x} {\n switch $x {\n  expr {h1}\n  while {h2}\n  regexp {h3}\n }\n}\n'))
+      .toEqual(['p 1:0-7', 'p -> h1 3:8', 'p -> h2 4:9', 'p -> h3 5:10']);
+  });
+
+  it('V3-6: `;` after a bracketed array read separates commands (tkfbox.tcl)', () => {
+    expect(read('proc p {} {\n set x [lindex $d(sel) 0]; if {$x} {h1} else {h2}; h3\n}\n'))
+      .toEqual(['p 1:0-3', 'p -> h1 2:36', 'p -> h2 2:46', 'p -> h3 2:51']);
+  });
+
+  it('V3-7: `{ ;# x }` is a braced word, and its `}` closes it (ttk/utils.tcl)', () => {
+    expect(read('namespace eval ttk {\n proc a {} {\n  bind x <y> { ;# x }\n  h1\n }\n proc b {} { h3 }\n}\n'))
+      .toEqual(['::ttk::a 2:1-5', '::ttk::b 6:1-6', '::ttk::a -> h1 4:2', '::ttk::b -> h3 6:13']);
+  });
+
+  it('V3-8: a substitution inside a word and `$data(-x)` in an expression leave the proc its own extent (xmfbox.tcl)', () => {
+    expect(read('proc ::tk::F {w} {\n upvar ::tk::dialog::file::[winfo name $w] data\n if {$data(-filetypes) eq ""} {\n  h1\n }\n}\nproc ::tk::G {} { h2 }\n'))
+      .toEqual(['::tk::F 1:0-6', '::tk::G 7:0-7', '::tk::F -> winfo 2:28', '::tk::F -> h1 4:2', '::tk::G -> h2 7:18']);
+  });
+
+  it('V3-9: a multi-line `try … on` and a switch arm with a `;#` comment: no call `on` or `default` (package.tcl:352)', () => {
+    expect(read('proc p {} {\n try {\n  h0\n } on error msg {\n  h1\n } on ok {} {\n  h2\n }\n switch $k {\n  s { h3 ; # Shift }\n  default {h4}\n }\n}\nproc default {} {}\nproc on {} {}\n'))
+      .toEqual(['p 1:0-13', 'default 14:0-14', 'on 15:0-15', 'p -> h0 3:2', 'p -> h1 5:2', 'p -> h2 7:2', 'p -> h3 10:6', 'p -> h4 11:11']);
+  });
+});
+
 describe('Tcl splitter work', () => {
   /** The splitter's and the walker's work for a text. */
   const work = (code: string): { scanned: number; visits: number } => {
