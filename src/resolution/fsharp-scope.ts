@@ -106,6 +106,11 @@ export interface FsharpRefScope {
   /** The name is written through a path whose head the project does not declare: `System.Threading.Tasks.Task.Run`. */
   externalQualifier: boolean;
   /**
+   * The path is written from the global namespace (`global.Shop.Item`, `global.Widget`): its
+   * qualifiers are the rest of it, a full path, and a name written `global.N` alone has none.
+   */
+  rooted?: boolean;
+  /**
    * When the name is a member written on a value (`r.Add`, `this.Step`,
    * `Settings.Current.Save`): the dotted paths of the value's type and of the
    * types it inherits or implements, as F# types it — a self identifier, a
@@ -331,11 +336,14 @@ export function isFsharpCandidateReachable(ref: FsharpRefScope, candidate: Fshar
   // what an `[<AutoOpen>]` module opens in turn (`open Core` brings in `Core.Domain.AgentName`).
   const exposed = (path: string): boolean =>
     path === '' || path === GLOBAL_NAMESPACE || prefixes.includes(path) || opens.has(path) || (candidate.autoOpened.includes(path) && exposed(parentPath(path)));
+  // `global.N` names what the global namespace declares, which is no namespace's or module's.
+  if (ref.rooted && ref.qualifiers.length === 0) return false;
   // A qualifier the tree shows to be a local value names no module or type.
   const viaContainer = ref.onValue ? [] : ref.qualifiers;
   if (viaContainer.length > 0) {
+    // A path written from `global.` is a full path, never one relative to what is around or opened.
     const through = (path: string, q: string): boolean =>
-      path === q || (path.endsWith(`.${q}`) && exposed(path.slice(0, path.length - q.length - 1)));
+      path === q || (!ref.rooted && path.endsWith(`.${q}`) && exposed(path.slice(0, path.length - q.length - 1)));
     // A union case is written through its type (`Shape.Circle`) or through the module or
     // namespace its type is declared in (`Box.Circle`): its holders.
     const paths = candidate.kind === 'enum_member' ? [c, ...candidate.holders] : [c];
@@ -472,16 +480,20 @@ function pathSegments(written: string): string[] {
  * records it, carries before its last segment — its head a module alias
  * expanded to what it names (`module F = Other.Lib.Fn`): `Calc` of
  * `Calc.helper`, `r` of `r.Save`, `_` of a member on an expression (`_.Add`).
- * None for a bare name, an operator or a record expression.
+ * None for a bare name, an operator or a record expression. A path written
+ * from `global.` is rooted, and its qualifier is the rest of it: `Shop` of
+ * `global.Shop.Item`, none of `global.Widget`.
  */
-function writtenQualifiers(ref: UnresolvedRef, aliases: ReadonlyMap<string, string>, context: ResolutionContext): string[] {
+function writtenQualifiers(ref: UnresolvedRef, aliases: ReadonlyMap<string, string>, context: ResolutionContext): { qualifiers: string[]; rooted: boolean } {
   const written = writtenOf(ref, context);
-  if (!written || written.position === 'record') return [];
-  const segments = written.path;
-  if (segments.length < 2) return [];
+  if (!written || written.position === 'record') return { qualifiers: [], rooted: false };
+  let segments = written.path;
+  const rooted = segments.length >= 2 && segments[0] === GLOBAL_NAMESPACE && !written.onValue;
+  if (rooted) segments = segments.slice(1);
+  if (segments.length < 2) return { qualifiers: [], rooted };
   const [head = '', ...rest] = segments.slice(0, -1);
-  const target = aliases.get(head);
-  return [target ? [target, ...rest].join('.') : [head, ...rest].join('.')];
+  const target = rooted ? undefined : aliases.get(head);
+  return { qualifiers: [target ? [target, ...rest].join('.') : [head, ...rest].join('.')], rooted };
 }
 
 const DECLARED_NAMESPACES = new WeakMap<ResolutionContext, Map<string, string>>();
@@ -530,7 +542,7 @@ function scopeOfRef(ref: UnresolvedRef, context: ResolutionContext): FsharpRefSc
       : containerOfNode(from);
   const opens = file.opens.filter((entry) => importApplies(entry, ref));
   const aliases = new Map(file.aliases.filter((entry) => importApplies(entry, ref)).map(({ node }) => [node.name, node.signature!]));
-  const qualifiers = writtenQualifiers(ref, aliases, context);
+  const { qualifiers, rooted } = writtenQualifiers(ref, aliases, context);
   const written = writtenOf(ref, context);
   const onValue = written?.onValue === true;
   const scope: FsharpRefScope = {
@@ -543,6 +555,7 @@ function scopeOfRef(ref: UnresolvedRef, context: ResolutionContext): FsharpRefSc
     qualifiers,
     onValue,
     externalQualifier: qualifiers.length > 0 && qualifiers.every((q) => isExternalPath(q, onValue, context)),
+    ...(rooted ? { rooted } : {}),
   };
   REF_SCOPES.set(ref, scope);
   // What a member written on the qualifier belongs to is read only when a member is among the candidates.
@@ -1612,6 +1625,12 @@ function isHiddenBySignature(candidate: Node, context: ResolutionContext): boole
   return names !== null && !names.has(candidate.name.replace(/^``([\s\S]*)``$/, '$1').replace(/^\((.*)\)$/, (_, op: string) => `(${op.replace(/\s+/g, '')})`));
 }
 
+/** Whether an `open` in effect where `ref` is written opens a path the project does not declare (`open System`). */
+function opensExternalNamespace(ref: FsharpRefScope, context: ResolutionContext): boolean {
+  const declared = declaredScopes(context);
+  return (ref.openedPaths ?? ref.opens.map((path) => ({ path }))).some(({ path }) => !declared.has(path));
+}
+
 /**
  * Is `candidate` something `ref` can mean? For an F# name, by F#'s scope
  * rules. A name of another language never means an F# declaration by its name
@@ -1640,8 +1659,13 @@ export function isFsharpCandidateInScope(candidate: Node, ref: UnresolvedRef, co
   if (candidate.language === 'fsharp' && !isPrivateAccessible(candidate, ref, refScope.container, context)) return false;
 
   const scope = scopeOfCandidate(candidate, context);
-  // A C# declaration outside every namespace is global: a bare name reaches it, a path
-  // (`System.Collections.Generic.List`) names something else.
-  if (candidate.language !== 'fsharp' && scope.container === '') return refScope.qualifiers.length === 0;
+  // A C# declaration outside every namespace is global: a bare name or `global.N` reaches it, a path
+  // (`System.Collections.Generic.List`) names something else. An `open` of a namespace outside the
+  // project, which may hold a type of the name, comes after the global namespace and shadows it
+  // (`List<int>()` under `open System.Collections.Generic`); `global.N` still names it.
+  if (candidate.language !== 'fsharp' && scope.container === '') {
+    if (refScope.qualifiers.length > 0) return false;
+    return refScope.rooted === true || !opensExternalNamespace(refScope, context);
+  }
   return isFsharpCandidateReachable(refScope, scope, sameFile);
 }

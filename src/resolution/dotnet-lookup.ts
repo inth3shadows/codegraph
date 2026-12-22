@@ -44,7 +44,8 @@ import {
   type CsharpUnit,
   type SyntaxNode,
 } from './csharp-syntax';
-import { clearDotnetProjects, dotnetProjectOf, isFsharpFileVisibleFrom } from './dotnet-projects';
+import { clearDotnetProjects, dotnetProjectFiles, dotnetProjectOf, isFsharpFileVisibleFrom } from './dotnet-projects';
+import { msbuildUsings } from './msbuild';
 import {
   fsharpDeclarationsNamed,
   fsharpDotnetDeclaration,
@@ -263,6 +264,7 @@ const CSHARP_DECLARED_NAMESPACES = new WeakMap<ResolutionContext, Set<string>>()
 const PROJECT_USINGS = new WeakMap<ResolutionContext, Map<string, ProjectUsings>>();
 const FILE_ALIASES = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
 const TYPES_IN = new WeakMap<ResolutionContext, Map<string, Meaning[]>>();
+const UNPARSED_ALIASES = new WeakMap<ResolutionContext, ReadonlySet<string>>();
 
 /**
  * What is read from one syntax tree, by the id of the node it was read at:
@@ -338,6 +340,7 @@ export function clearDotnetLookupCaches(context: ResolutionContext): void {
   PROJECT_USINGS.delete(context);
   FILE_ALIASES.delete(context);
   TYPES_IN.delete(context);
+  UNPARSED_ALIASES.delete(context);
   clearCsharpUnits(context);
   clearDotnetProjects(context);
 }
@@ -365,6 +368,47 @@ function needsDotnetLookup(context: ResolutionContext): boolean {
  */
 export function isDotnetLookupReady(context: ResolutionContext): boolean {
   return isCsharpGrammarLoaded() || !needsDotnetLookup(context);
+}
+
+/** `P` of `using P = …;`, `global using static P = …;`, as text: an alias directive in a C# or Razor source. */
+const ALIAS_DIRECTIVE = /\busing\s+(?:static\s+)?@?([\p{L}_][\p{L}\p{N}_]*)\s*=/gu;
+
+/**
+ * Every name an alias may give in the project, read without the C# grammar:
+ * the alias directives C# and Razor sources write, as text, and the `<Using>`
+ * aliases of the project files that decide what they see. More than the
+ * grammar would find (a directive inside a comment counts), never fewer.
+ */
+function unparsedAliases(context: ResolutionContext): ReadonlySet<string> {
+  let names = UNPARSED_ALIASES.get(context);
+  if (names) return names;
+  const found = new Set<string>();
+  const sources = [...(context.getFilePathsOfLanguage?.('csharp') ?? []), ...(context.getFilePathsOfLanguage?.('razor') ?? [])];
+  for (const file of sources) {
+    if (!(context.fileContains?.(file, 'using') ?? true)) continue;
+    for (const match of (context.readFile(file) ?? '').matchAll(ALIAS_DIRECTIVE)) found.add(match[1]!);
+  }
+  for (const project of dotnetProjectFiles(context)) {
+    for (const using of msbuildUsings(context.readFile(project) ?? '')) if (using.alias) found.add(using.alias);
+  }
+  names = found;
+  UNPARSED_ALIASES.set(context, names);
+  return names;
+}
+
+/**
+ * Whether a C# or Razor reference is one `matchDotnetReferenceInFsharp` would
+ * look up in F#, told without the C# grammar: the last name it chains is a
+ * name .NET gives an F# declaration or namespace, or one an alias may give. Of
+ * a project with F#, only these wait for a pass that has the grammar; every
+ * other reference resolves as it does without F#.
+ */
+export function mayMeanFsharp(ref: Pick<UnresolvedRef, 'language' | 'referenceName'>, context: ResolutionContext): boolean {
+  if (!CSHARP_LANGUAGES.has(ref.language) || !hasFsharpFiles(context)) return false;
+  const names = chainNames(ref.referenceName);
+  const last = names[names.length - 1];
+  if (last === undefined) return false;
+  return isFsharpDotnetName(last, context) || unparsedAliases(context).has(last);
 }
 
 class Lookup {
@@ -1282,6 +1326,8 @@ class Lookup {
  */
 export function matchDotnetReferenceInFsharp(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   if (!CSHARP_LANGUAGES.has(ref.language) || !hasFsharpFiles(context)) return null;
+  // Without the C# grammar, a reference that may mean F# was set aside (`mayMeanFsharp`); the rest mean none.
+  if (!isCsharpGrammarLoaded()) return null;
   // No tree read for an earlier reference is in use now.
   releaseCsharpUnits(context);
   const lookup = new Lookup(context);

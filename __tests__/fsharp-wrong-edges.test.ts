@@ -116,3 +116,61 @@ let local () = Widget()
     expect(out.filter((e) => e.startsWith('external'))).toEqual([]);
   });
 });
+
+describe('FV6: an opened namespace outside the project shadows a C# type outside every namespace', () => {
+  it('links `List<int>()` under `open System.Collections.Generic` to no global `List`; `global.List` and a file without that open still link', async () => {
+    const project = await indexed({
+      'Global.cs': `public class List { }
+public class Widget { }
+public class Box<T> { }
+`,
+      'Use.fs': `module Use
+
+open System.Collections.Generic
+
+let external () = List<int>()
+let rooted () = global.Widget()
+`,
+      'Plain.fs': `module Plain
+
+let local () = Widget()
+let generic () = Box<int>()
+`,
+    });
+    const all = (file: string): string[] =>
+      [...edgesFrom(project, file, 'instantiates'), ...edgesFrom(project, file, 'references'), ...edgesFrom(project, file, 'calls')];
+    expect(all('Use.fs').filter((e) => e.startsWith('external'))).toEqual([]);
+    expect(all('Use.fs')).toContain('rooted -> Widget');
+    expect(all('Plain.fs')).toContain('local -> Widget');
+    expect(all('Plain.fs')).toContain('generic -> Box');
+  });
+});
+
+describe('FV9: `global.` is the global namespace, not a qualifier outside the project', () => {
+  it('links `new global.Widget()`, `inherit global.Base()` and `global.Shop.Item()` to the declarations they name', async () => {
+    const project = await indexed({
+      'Global.cs': `public class Widget { }
+public class Base { }
+`,
+      'Item.fs': `namespace Shop
+
+type Item() = class end
+`,
+      'Use.fs': `module Use
+
+let make () = new global.Widget()
+let item () = global.Shop.Item()
+
+type Derived() =
+    inherit global.Base()
+`,
+    });
+    const out = [...edgesFrom(project, 'Use.fs', 'instantiates'), ...edgesFrom(project, 'Use.fs', 'references'),
+      ...edgesFrom(project, 'Use.fs', 'calls'), ...edgesFrom(project, 'Use.fs', 'extends')];
+    expect(out).toContain('make -> Widget');
+    expect(out).toContain('item -> Shop::Item');
+    expect(out).toContain('Derived -> Base');
+    // `global.Widget` names the global type only: no F# or C# `Widget` inside a namespace.
+    expect(out.filter((e) => e.startsWith('make')).every((e) => e === 'make -> Widget')).toBe(true);
+  });
+});

@@ -46,7 +46,7 @@ import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { fsharpConfigFiles, fsharpDotnetNameList, fsharpRenamedDotnetNames, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
-import { isDotnetLookupReady, matchDotnetReferenceInFsharp, prepareDotnetLookup } from './dotnet-lookup';
+import { isDotnetLookupReady, matchDotnetReferenceInFsharp, mayMeanFsharp, prepareDotnetLookup } from './dotnet-lookup';
 import { dotnetProjectFiles } from './dotnet-projects';
 import { msbuildDigestText, msbuildUsings } from './msbuild';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
@@ -2637,9 +2637,11 @@ export class ReferenceResolver {
     onProgress?: (current: number, total: number) => void
   ): ResolutionResult {
     // Called without `prepare()` (the synchronous public `resolveReferences()`), a C# or Razor
-    // reference in a project with F# cannot be looked up yet: it stays as it is for the next pass that can.
+    // reference that may mean F# cannot be looked up yet: it stays as it is for the next pass
+    // that can. Every other reference resolves as it does in a project without F#.
     if (!isDotnetLookupReady(this.context)) {
-      unresolvedRefs = unresolvedRefs.filter((ref) => ref.language !== 'csharp' && ref.language !== 'razor');
+      unresolvedRefs = unresolvedRefs.filter((ref) => !mayMeanFsharp(
+        { language: ref.language || this.getLanguageFromNodeId(ref.fromNodeId), referenceName: ref.referenceName }, this.context));
     }
     const prerequisites = unresolvedRefs.filter(ReferenceResolver.isPrerequisite);
     if (prerequisites.length > 0 && prerequisites.length < unresolvedRefs.length) {
