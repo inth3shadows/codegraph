@@ -1052,6 +1052,15 @@ export class CodeGraph {
     return new Set(this.queries.getAllFilePaths().filter((f) => f.endsWith('.py')));
   }
 
+  /** A Tcl file's procs as the sync compares them: qualified names, sorted, repeats kept. */
+  private tclProcKeys(filePath: string): string {
+    return this.queries.getNodesByFile(filePath)
+      .filter((n) => n.language === 'tcl' && (n.kind === 'function' || n.kind === 'method'))
+      .map((n) => n.qualifiedName)
+      .sort()
+      .join('\n');
+  }
+
   /** Record the Python package-root digest a later sync compares against. */
   private stampPythonRootFingerprint(fingerprint = this.resolver.getPythonRootFingerprint()): void {
     try {
@@ -1297,9 +1306,13 @@ export class CodeGraph {
         const watchRoutes = this.resolver.hasNavigationRouters();
         let routesBefore = null as Node[] | null;
         const flowChange = this.resolver.trackParameterFlows();
+        // Each changed Tcl file's procs by qualified name, before the sync
+        // replaces them (see the Tcl re-open below).
+        const tclProcsBefore = new Map<string, string>();
         const result = await this.orchestrator.sync(options.onProgress, options.paths, backpressure,
           (filePath, content) => {
             flowChange.before(filePath);
+            if (this.queries.getFileByPath(filePath)?.language === 'tcl') tclProcsBefore.set(filePath, this.tclProcKeys(filePath));
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
             if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
               this.queries.wasSynthesisInput(filePath) ||
@@ -1389,6 +1402,36 @@ export class CodeGraph {
             const reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('bash');
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(`[phase-timing] sync-bash-sources: ${Date.now() - tBash}ms (${reopened} refs re-opened)`);
+            }
+          }
+        }
+
+        // Tcl: a call is looked up by the qualified names its namespace gives
+        // it (resolution/tcl-resolution.ts), and links only a proc that is
+        // the one definition of that name, so a proc added, removed or moved
+        // to another namespace in one file changes what calls in files the
+        // sync never touched link. A move in place keeps the node's id and
+        // its name, which is all the per-name retry and the dropped-edge
+        // rebind follow. When any changed file's set of Tcl procs (by
+        // qualified name, with repeats) moved, re-open every Tcl resolution
+        // for the sweep below, as a fresh index would make them. An edit
+        // that leaves every file's procs alone re-opens nothing.
+        {
+          let moved = false;
+          for (const p of result.changedFilePaths ?? []) {
+            if (!tclProcsBefore.has(p) && this.queries.getFileByPath(p)?.language === 'tcl') tclProcsBefore.set(p, '');
+          }
+          for (const [p, before] of tclProcsBefore) {
+            if (before !== this.tclProcKeys(p)) {
+              moved = true;
+              break;
+            }
+          }
+          if (moved) {
+            const tTcl = Date.now();
+            const reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('tcl');
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+              console.error(`[phase-timing] sync-tcl-procs: ${Date.now() - tTcl}ms (${reopened} refs re-opened)`);
             }
           }
         }

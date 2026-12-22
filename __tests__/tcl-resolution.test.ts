@@ -312,6 +312,28 @@ describe('U1: a Tcl sync leaves what a full index builds', () => {
     expect(r.syncedRefs).toEqual(r.fullRefs);
   });
 
+  it('V2-5: a proc moved to another namespace in place (same name, same line)', async () => {
+    const ns = (n: string): string => `namespace eval ${n} {\n    proc f {} {}\n}\n`;
+    const r = await syncEdit(
+      { 'm.tcl': 'proc r {} { ::u::f }\nproc s {} { ::v::f }\n', 'a.tcl': ns('::u') },
+      { 'a.tcl': ns('::v') },
+    );
+    expect(r.synced).toEqual(r.full);
+    expect(r.syncedRefs).toEqual(r.fullRefs);
+    expect(r.synced.filter((e) => e.startsWith('calls '))).toEqual([
+      'calls function m.tcl:s:2 -> method a.tcl:::v::f:2 @2:12',
+    ]);
+  });
+
+  it('V2-5: a second definition added beside the one a call in another file linked', async () => {
+    const r = await syncEdit(
+      { 'm.tcl': 'proc r {} { h }\n', 'a.tcl': 'proc h {} {}\n' },
+      { 'a.tcl': 'proc h {} {}\nproc h {x} {}\n' },
+    );
+    expect(r.synced).toEqual(r.full);
+    expect(r.syncedRefs).toEqual(r.fullRefs);
+  });
+
   it('an import changed in the calling file', async () => {
     const r = await syncEdit(
       { 'app.tcl': caller, 'lib.tcl': 'namespace eval ::lib { proc helper {} {} }\nnamespace eval ::lib2 { proc helper {} {} }\n' },
