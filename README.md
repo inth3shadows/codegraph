@@ -13,8 +13,8 @@
 >   run there: one the script defines or sources, the last definition read winning, never a
 >   same-named script, variable or unsourced file (upstream
 >   [#3098](https://github.com/colbymchenry/codegraph/pull/3098) by Omar-Elwazeery, with the
->   resolution fixed on the fork; `$(dirname "$0")` in a sourced file and one-line Bats tests
->   from its later commit). Fork-only on top: a library function reaches a sibling library
+>   resolution fixed on the fork; `$(dirname "$0")` in a sourced file, one-line Bats tests and a Windows test-teardown fix
+>   from its later commits). Fork-only on top: a library function reaches a sibling library
 >   when every script that sources it sees the same function, and a Bats `load` inside a `.bash`
 >   helper is read against the directory of the test that loads it.
 > - **A member a CommonJS module doesn't export links nowhere.** `utils.missing()` on a
