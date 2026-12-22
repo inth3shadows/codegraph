@@ -1052,6 +1052,21 @@ export class CodeGraph {
     return new Set(this.queries.getAllFilePaths().filter((f) => f.endsWith('.py')));
   }
 
+  /**
+   * What a Crystal file declares that a call on a receiver elsewhere is typed
+   * by: each type, alias, constant, field, getter and def, by its kind,
+   * qualified name, side and signature (a def's whole header, a field's or
+   * getter's type), in one string a sync compares before and after. Lines
+   * are left out: a declaration moving down a file types nothing new.
+   */
+  private crystalDeclarations(filePath: string): string {
+    return this.queries.getNodesByFile(filePath)
+      .filter((n) => CRYSTAL_DECLARATION_KINDS.has(n.kind))
+      .map((n) => `${n.kind}\0${n.qualifiedName}\0${n.isStatic === true ? 1 : 0}\0${n.signature ?? ''}`)
+      .sort()
+      .join('\n');
+  }
+
   /** Record the Python package-root digest a later sync compares against. */
   private stampPythonRootFingerprint(fingerprint = this.resolver.getPythonRootFingerprint()): void {
     try {
@@ -1297,9 +1312,13 @@ export class CodeGraph {
         const watchRoutes = this.resolver.hasNavigationRouters();
         let routesBefore = null as Node[] | null;
         const flowChange = this.resolver.trackParameterFlows();
+        // What each changed Crystal file declared before this sync replaced it
+        // (see crystalDeclarations, and the re-open below).
+        const crystalBefore = new Map<string, string>();
         const result = await this.orchestrator.sync(options.onProgress, options.paths, backpressure,
           (filePath, content) => {
             flowChange.before(filePath);
+            if (filePath.endsWith('.cr') && !crystalBefore.has(filePath)) crystalBefore.set(filePath, this.crystalDeclarations(filePath));
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
             if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
               this.queries.wasSynthesisInput(filePath) ||
@@ -1389,6 +1408,27 @@ export class CodeGraph {
             const reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('bash');
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(`[phase-timing] sync-bash-sources: ${Date.now() - tBash}ms (${reopened} refs re-opened)`);
+            }
+          }
+        }
+
+        // Crystal: a call on a receiver is typed by declarations in other
+        // files (resolution/crystal-receivers.ts) — a getter's or an instance
+        // variable's type, an `initialize` parameter, a subclass's def of the
+        // getter's name — so a declaration added, removed or retyped changes
+        // what calls in files the sync never touched reach. When a changed or
+        // removed Crystal file's declarations differ, re-open every Crystal
+        // resolution for the sweep below, as Bash does; a body-only edit
+        // re-opens nothing.
+        {
+          const removedCrystal = (result.removedFilePaths ?? []).some((p) => p.endsWith('.cr'));
+          const changedCrystal = (result.changedFilePaths ?? []).some((p) =>
+            p.endsWith('.cr') && this.crystalDeclarations(p) !== (crystalBefore.get(p) ?? ''));
+          if (removedCrystal || changedCrystal) {
+            const tCrystal = Date.now();
+            const reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('crystal');
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+              console.error(`[phase-timing] sync-crystal-declarations: ${Date.now() - tCrystal}ms (${reopened} refs re-opened)`);
             }
           }
         }
@@ -3523,6 +3563,11 @@ export class CodeGraph {
 export default CodeGraph;
 
 /** A removed path that could have held a Bash script: `.sh`, `.bash`, `.bats`, or a name with no extension (a shebang script). */
+/** The kinds of a Crystal declaration a receiver's type is read from (see CodeGraph.crystalDeclarations). */
+const CRYSTAL_DECLARATION_KINDS: ReadonlySet<string> = new Set([
+  'class', 'struct', 'module', 'enum', 'type_alias', 'constant', 'field', 'property', 'method', 'function',
+]);
+
 function isShellScriptPath(filePath: string): boolean {
   const base = filePath.slice(filePath.lastIndexOf('/') + 1);
   return /\.(?:sh|bash|bats)$/i.test(base) || (!base.includes('.') && base.length > 0);

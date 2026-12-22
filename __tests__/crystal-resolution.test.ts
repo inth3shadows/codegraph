@@ -1468,3 +1468,69 @@ end
     expect(out(cg, find(cg, 'PlainK::m'), 'calls')).toEqual(['Config::reload@2']);
   });
 });
+describe('Crystal sync re-resolves receivers when a declaration changes (round 4)', () => {
+  const BASE = `class Config
+  def reload
+    1
+  end
+end
+
+class Other
+  def reload
+    2
+  end
+end
+
+class Base
+  getter conf : Config
+
+  def initialize(@conf : Config)
+  end
+end
+`;
+  const U = `class U < Base
+  def run
+    conf.reload
+  end
+end
+`;
+  const roots: string[] = [];
+  const graphs: CodeGraph[] = [];
+  afterAll(() => {
+    for (const g of graphs) g.close();
+    for (const r of roots) fs.rmSync(r, { recursive: true, force: true });
+  });
+  async function track(files: Record<string, string>): Promise<{ cg: CodeGraph; root: string }> {
+    const made = await indexFiles(files);
+    graphs.push(made.cg);
+    roots.push(made.root);
+    return made;
+  }
+
+  it('re-types a getter call in another file when the getter\'s type changes', async () => {
+    const { cg, root } = await track({ 'src/base.cr': BASE, 'src/u.cr': U });
+    expect(out(cg, find(cg, 'U::run'), 'calls')).toEqual(['Config::reload@2']);
+    const changed = BASE.replace(/: Config$/gm, ': Other').replace('(@conf : Config)', '(@conf : Other)');
+    fs.writeFileSync(path.join(root, 'src/base.cr'), changed);
+    await cg.sync();
+    const full = await track({ 'src/base.cr': changed, 'src/u.cr': U });
+    expect(out(full.cg, find(full.cg, 'U::run'), 'calls')).toEqual(['Other::reload@8']);
+    expect(out(cg, find(cg, 'U::run'), 'calls')).toEqual(['Other::reload@8']);
+  });
+
+  it('types a getter call once another file adds the getter', async () => {
+    const bare = BASE.replace('  getter conf : Config\n\n', '').replace('(@conf : Config)', '(@conf)');
+    const { cg, root } = await track({ 'src/base.cr': bare, 'src/u.cr': U });
+    expect(out(cg, find(cg, 'U::run'), 'calls')).toEqual([]);
+    const extra = `class Base
+  getter conf : Config
+end
+`;
+    fs.writeFileSync(path.join(root, 'src/extra.cr'), extra);
+    await cg.sync();
+    const full = await track({ 'src/base.cr': bare, 'src/u.cr': U, 'src/extra.cr': extra });
+    expect(out(full.cg, find(full.cg, 'U::run'), 'calls')).toEqual(['Config::reload@2']);
+    expect(out(cg, find(cg, 'U::run'), 'calls')).toEqual(['Config::reload@2']);
+  });
+});
+
