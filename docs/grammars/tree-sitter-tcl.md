@@ -75,14 +75,26 @@ honestly (`codegraph status` names such a file) and README lists Tcl as
    final newline leaves a `MISSING "\n"`, and a second command on that line
    becomes an `ERROR`. Files ending in a newline (or in `;`) are unaffected; a
    CRLF terminator is fine.
-3. **TclOO definitions are not extracted.** `oo::class create Foo { method bar
-   … }` is one braced word, so its members are never `command` nodes. The class
-   word and each `method`/`constructor` are claimed as builtins so they mint no
-   call edge (`languages/tcl.ts`), and no class node is produced.
+3. **TclOO, snit and itcl definitions are not extracted.** A class or type
+   body (`oo::class create Foo { method bar … }`, `snit::type T { … }`) is one
+   braced word, and the extractor reads no braced word outside a position
+   where Tcl runs it as a script (`languages/tcl.ts`): no class node, no member,
+   no call from a method body. The class command itself is claimed as a
+   builtin.
 4. **A dynamic namespace name** (`namespace eval $var { … }`) has no static
-   path, so procs inside it stay unqualified at the file root.
+   path, so nothing under it is extracted: no proc, no call.
 5. **A namespace's members are `method` nodes**, whatever the namespace spelling
    (`namespace eval ::x { proc f }` and `proc ::x::f` are both `f` at
-   `::x::f`). Tcl has no classes behind a namespace; the `method` kind is what
-   carries the qualified path through `getReceiverType`, as Lua's table members
-   do.
+   `::x::f`). Tcl has no classes behind a namespace; the `method` kind and the
+   absolute qualified name are what a call is resolved by, as Lua's table
+   members do.
+6. **Calls resolve the way Tcl looks a command up**, from the namespace the call
+   runs in (`resolution/tcl-resolution.ts`), never by name alone. Not followed,
+   so no edge: a call from a namespace to a global proc (the global namespace
+   is looked in only from itself, since another file may import or path into
+   the namespace), `rename`, `interp alias`, `$obj method`, an import or
+   `namespace path` written in another file, and the bodies of `interp eval`,
+   `apply`, `trace`, `dict for/map/with/update` and `namespace code/inscope`.
+   A builtin is claimed unless the calling file defines a proc of that name in
+   the calling namespace, so one redefined only in another file loses its
+   callers.

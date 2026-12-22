@@ -1,3 +1,5 @@
+import { TCL_CHAIN_MARK } from './tcl-chain';
+
 /**
  * A TypeScript import type, `import("./m").A.B`, names `B` in module `./m`'s
  * exports, as `import * as ns from "./m"` then `ns.A.B` would. Both extractors
@@ -58,9 +60,11 @@ export function recordedImportType(ref: { referenceName: string; candidates?: st
 
 /**
  * What of a stored reference's `candidates` the resolver is handed: an import
- * type's record, which it reads, and nothing else (the other lists a
- * reference may carry were never handed to it).
+ * type's record or a Tcl call's lookup chain (tcl-chain.ts), which it reads,
+ * and nothing else (the other lists a reference may carry were never handed
+ * to it).
  */
 export function resolverCandidates(ref: { candidates?: string[] }): { candidates?: string[] } {
-  return ref.candidates?.[0] === IMPORT_TYPE_MARK ? { candidates: ref.candidates } : {};
+  const mark = ref.candidates?.[0];
+  return mark === IMPORT_TYPE_MARK || mark === TCL_CHAIN_MARK ? { candidates: ref.candidates } : {};
 }

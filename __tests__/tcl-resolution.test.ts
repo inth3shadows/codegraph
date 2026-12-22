@@ -1,0 +1,278 @@
+/**
+ * Which proc a Tcl call links to (#3568): the one Tcl's own lookup finds
+ * (namespace(n), NAME RESOLUTION), from the namespace the call runs in, and
+ * nothing when the project can't say which.
+ *
+ * The extractor records the names a call is looked up by; the resolver looks
+ * up those and nothing else, never a guess by name. A sync that adds, removes
+ * or renames a proc elsewhere leaves the graph a full index would build.
+ */
+import { afterEach, describe, expect, it } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { CodeGraph } from '../src';
+import { DatabaseConnection, getDatabasePath } from '../src/db';
+
+type Files = Record<string, string>;
+
+const roots: string[] = [];
+const graphs: CodeGraph[] = [];
+
+afterEach(() => {
+  for (const graph of graphs.splice(0)) graph.close();
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+function tempRoot(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-tcl-resolution-'));
+  roots.push(root);
+  return root;
+}
+
+function write(root: string, files: Files): void {
+  for (const [file, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+}
+
+async function open(root: string): Promise<CodeGraph> {
+  const graph = await CodeGraph.init(root, { index: true });
+  graphs.push(graph);
+  return graph;
+}
+
+async function index(files: Files): Promise<CodeGraph> {
+  const root = tempRoot();
+  write(root, files);
+  return open(root);
+}
+
+/** `calls` targets of the proc or file `name` in `file`, as `file:qualifiedName`. */
+function callees(graph: CodeGraph, file: string, name: string): string[] {
+  const from = graph.getNodesInFile(file).find((n) => (name === '<file>' ? n.kind === 'file' : n.name === name && n.kind !== 'variable'));
+  expect(from, `${name} in ${file}`).toBeDefined();
+  return graph.getCallees(from!.id)
+    .filter((c) => c.edge.kind === 'calls')
+    .map((c) => `${c.node.filePath}:${c.node.qualifiedName}`)
+    .sort();
+}
+
+describe('Tcl calls link the proc Tcl runs', () => {
+  it('V2/T2: a global call never links a namespaced proc of the same name', async () => {
+    const graph = await index({
+      'main.tcl': 'proc run {} { helper }\n',
+      'lib.tcl': 'namespace eval ::lib {\n    proc helper {} { return 1 }\n}\n',
+    });
+    expect(callees(graph, 'main.tcl', 'run')).toEqual([]);
+  });
+
+  it('V3/R-A: a call from a namespace links that namespace\'s proc, never another namespace\'s, and never falls back to a global one', async () => {
+    const graph = await index({
+      'g.tcl': 'proc hi {} { return 0 }\n',
+      'lib.tcl': 'namespace eval ::lib {\n    proc hi {} { return 1 }\n}\n',
+      'app.tcl': 'namespace eval ::app {\n    proc go {} { hi }\n    proc own {} { mine }\n    proc mine {} { return 2 }\n}\n',
+    });
+    expect(callees(graph, 'app.tcl', 'go')).toEqual([]);
+    expect(callees(graph, 'app.tcl', 'own')).toEqual(['app.tcl:::app::mine']);
+  });
+
+  it('T2: a relative qualified name is under the calling namespace only', async () => {
+    const graph = await index({
+      'u.tcl': 'namespace eval ::app::util {\n    proc f {} { return 1 }\n}\nnamespace eval ::util {\n    proc f {} { return 2 }\n}\n',
+      'o.tcl': 'namespace eval ::other {\n    proc away {} { util::f }\n}\nnamespace eval ::app {\n    proc go {} { util::f }\n}\nproc top {} { util::f }\n',
+    });
+    expect(callees(graph, 'o.tcl', 'away')).toEqual([]);
+    expect(callees(graph, 'o.tcl', 'go')).toEqual(['u.tcl:::app::util::f']);
+    expect(callees(graph, 'o.tcl', 'top')).toEqual(['u.tcl:::util::f']);
+  });
+
+  it('T2: a builtin never links a namespaced proc that shares its name', async () => {
+    const graph = await index({
+      'codec.tcl': 'namespace eval ::codec {\n    proc encoding {} { return 1 }\n    proc lreverse {l} { return $l }\n    proc destroy {w} { return $w }\n}\n',
+      'main.tcl': 'proc run {} {\n    encoding system\n    lreverse {1 2}\n    destroy .w\n}\n',
+    });
+    expect(callees(graph, 'main.tcl', 'run')).toEqual([]);
+  });
+
+  it('V8/T8: a call never links a variable', async () => {
+    const graph = await index({ 'v.tcl': 'set helper 1\nproc run {} { helper }\n' });
+    expect(callees(graph, 'v.tcl', 'run')).toEqual([]);
+  });
+
+  it('V7/T6: `proc ::main` is called as `main`', async () => {
+    const graph = await index({ 'z.tcl': 'proc ::main {} { return 1 }\nproc run {} { main }\n' });
+    expect(callees(graph, 'z.tcl', 'run')).toEqual(['z.tcl:main']);
+  });
+
+  it('V4/T7: a user proc named like a TclOO word is called', async () => {
+    const graph = await index({ 'f.tcl': 'proc filter {lst} { return $lst }\nproc run {} { filter {1 2} }\n' });
+    expect(callees(graph, 'f.tcl', 'run')).toEqual(['f.tcl:filter']);
+  });
+
+  it('V5/T4: a call substituted at file scope links from the file', async () => {
+    const graph = await index({ 'm.tcl': 'proc main {argv} { return 0 }\nexit [main $argv]\n' });
+    expect(callees(graph, 'm.tcl', '<file>')).toEqual(['m.tcl:main']);
+  });
+
+  it('Q1: a call in a namespace eval body links that namespace\'s proc, not a global namesake', async () => {
+    const graph = await index({
+      'app.tcl': 'namespace eval ::app {\n    proc Init {} { return 1 }\n    Init\n}\n',
+      'g.tcl': 'proc Init {} { return 0 }\n',
+    });
+    expect(callees(graph, 'app.tcl', '<file>')).toEqual(['app.tcl:::app::Init']);
+  });
+
+  it('Q4/U14: the calling file\'s definitions win; several elsewhere give no edge', async () => {
+    const graph = await index({
+      'a.tcl': 'proc usage {} { return 1 }\n',
+      'b.tcl': 'proc usage {} { return 2 }\n',
+      'c.tcl': 'proc run {} { usage }\n',
+      'd.tcl': 'if {$tk} {\n    proc draw {} { return 1 }\n} else {\n    proc draw {} { return 2 }\n}\nproc run {} { draw ; usage }\nproc usage {} { return 3 }\n',
+    });
+    expect(callees(graph, 'c.tcl', 'run')).toEqual([]);
+    expect(callees(graph, 'd.tcl', 'run')).toEqual(['d.tcl:draw', 'd.tcl:draw', 'd.tcl:usage']);
+  });
+
+  it('Q2/U6: what a namespace imports in the same file follows its own procs', async () => {
+    const graph = await index({
+      'lib.tcl': 'namespace eval ::lib {\n    proc helper {} { return 1 }\n    proc other {} { return 2 }\n}\nnamespace eval ::msgcat {\n    proc mc {s} { return $s }\n}\n',
+      'app.tcl': [
+        'namespace eval ::app {',
+        '    namespace import ::lib::*',
+        '    namespace import ::msgcat::mc',
+        '    proc run {} {',
+        '        helper',
+        '        other',
+        '        mc hi',
+        '    }',
+        '    proc other {} { return 3 }',
+        '}',
+        '',
+      ].join('\n'),
+    });
+    expect(callees(graph, 'app.tcl', 'run')).toEqual(['app.tcl:::app::other', 'lib.tcl:::lib::helper', 'lib.tcl:::msgcat::mc']);
+  });
+
+  it('Q2: `namespace import ::tcltest::*` leaves a global call on its global proc', async () => {
+    const graph = await index({
+      'all.tcl': 'namespace import ::tcltest::*\nproc helper {} { return 1 }\nproc run {} { helper }\n',
+    });
+    expect(callees(graph, 'all.tcl', 'run')).toEqual(['all.tcl:helper']);
+  });
+
+  it('W8: a Tk callback links the global proc it names', async () => {
+    const graph = await index({
+      'cb.tcl': 'proc tick {} { return 1 }\nproc pressed {} { return 2 }\n',
+      'ui.tcl': 'namespace eval ::ui {\n    proc build {} {\n        after 100 tick\n        button .b -command [list pressed 1]\n    }\n}\n',
+    });
+    expect(callees(graph, 'ui.tcl', 'build')).toEqual(['cb.tcl:pressed', 'cb.tcl:tick']);
+  });
+});
+
+/** Every edge by its ends' natural keys. */
+function edgesOf(graph: CodeGraph): string[] {
+  const keys = new Map(
+    graph.getFiles()
+      .flatMap((file) => graph.getNodesInFile(file.path))
+      .map((n) => [n.id, `${n.kind} ${n.filePath}:${n.qualifiedName}:${n.startLine}`] as const)
+  );
+  return graph.getOutgoingEdgesFrom([...keys.keys()])
+    .map((e) => `${e.kind} ${keys.get(e.source)} -> ${keys.get(e.target) ?? e.target} @${e.line}:${e.column}`)
+    .sort();
+}
+
+/** The calls references still waiting, by where they are. */
+function callRefsOf(root: string): string[] {
+  const db = DatabaseConnection.open(getDatabasePath(root));
+  try {
+    return (db.getDb()
+      .prepare("SELECT reference_name, file_path, line, col FROM unresolved_refs WHERE reference_kind = 'calls'")
+      .all() as Array<Record<string, unknown>>)
+      .map((r) => `${r.file_path}:${r.line}:${r.col} ${r.reference_name}`)
+      .sort();
+  } finally {
+    db.close();
+  }
+}
+
+/** Index `before`, write `after` (null deletes a file), sync; that graph's edges, and a full index's of the final tree. */
+async function syncEdit(before: Files, after: Record<string, string | null>): Promise<{ synced: string[]; full: string[]; syncedRefs: string[]; fullRefs: string[] }> {
+  const root = tempRoot();
+  write(root, before);
+  const graph = await open(root);
+  for (const [file, text] of Object.entries(after)) {
+    if (text === null) fs.rmSync(path.join(root, file));
+    else write(root, { [file]: text });
+  }
+  await graph.sync();
+  const finalTree: Files = { ...before };
+  for (const [file, text] of Object.entries(after)) {
+    if (text === null) delete finalTree[file];
+    else finalTree[file] = text;
+  }
+  const fullRoot = tempRoot();
+  write(fullRoot, finalTree);
+  const full = await open(fullRoot);
+  return { synced: edgesOf(graph), full: edgesOf(full), syncedRefs: callRefsOf(root), fullRefs: callRefsOf(fullRoot) };
+}
+
+describe('U1: a Tcl sync leaves what a full index builds', () => {
+  const caller = 'namespace eval ::app {\n    namespace import ::lib::*\n    proc run {} {\n        helper\n        util\n    }\n}\nproc top {} { main ; helper }\n';
+
+  it('a proc added in another file', async () => {
+    const r = await syncEdit(
+      { 'app.tcl': caller, 'lib.tcl': 'namespace eval ::lib { proc helper {} {} }\n' },
+      { 'g.tcl': 'proc main {} {}\nproc helper {} {}\nnamespace eval ::lib { proc util {} {} }\n' },
+    );
+    expect(r.synced).toEqual(r.full);
+    expect(r.synced.filter((e) => e.startsWith('calls ')).length).toBe(4);
+    expect(r.syncedRefs).toEqual(r.fullRefs);
+  });
+
+  it('a proc that comes before the one a call linked to, in another file', async () => {
+    const r = await syncEdit(
+      { 'app.tcl': caller, 'lib.tcl': 'namespace eval ::lib { proc helper {} {} }\n' },
+      { 'own.tcl': 'namespace eval ::app { proc helper {} {} }\n' },
+    );
+    expect(r.synced).toEqual(r.full);
+    expect(r.synced.some((e) => e.includes('-> method own.tcl:::app::helper'))).toBe(true);
+  });
+
+  it('a second definition elsewhere of a proc a call linked to', async () => {
+    const r = await syncEdit(
+      { 'app.tcl': caller, 'm1.tcl': 'proc main {} {}\n' },
+      { 'm2.tcl': 'proc main {} {}\n' },
+    );
+    expect(r.synced).toEqual(r.full);
+    expect(r.synced.some((e) => e.startsWith('calls ') && e.includes(':main:'))).toBe(false);
+  });
+
+  it('a proc removed from another file', async () => {
+    const r = await syncEdit(
+      { 'app.tcl': caller, 'lib.tcl': 'namespace eval ::lib { proc helper {} {} }\n', 'g.tcl': 'proc main {} {}\nproc helper {} {}\n' },
+      { 'g.tcl': 'proc helper {} {}\n', 'lib.tcl': null },
+    );
+    expect(r.synced).toEqual(r.full);
+    expect(r.syncedRefs).toEqual(r.fullRefs);
+  });
+
+  it('a proc renamed in another file', async () => {
+    const r = await syncEdit(
+      { 'app.tcl': caller, 'g.tcl': 'proc main {} {}\n', 'lib.tcl': 'namespace eval ::lib { proc helper {} {} }\n' },
+      { 'g.tcl': 'proc helper {} {}\n', 'lib.tcl': 'namespace eval ::lib { proc util {} {} }\n' },
+    );
+    expect(r.synced).toEqual(r.full);
+    expect(r.syncedRefs).toEqual(r.fullRefs);
+  });
+
+  it('an import changed in the calling file', async () => {
+    const r = await syncEdit(
+      { 'app.tcl': caller, 'lib.tcl': 'namespace eval ::lib { proc helper {} {} }\nnamespace eval ::lib2 { proc helper {} {} }\n' },
+      { 'app.tcl': caller.replace('::lib::*', '::lib2::helper') },
+    );
+    expect(r.synced).toEqual(r.full);
+    expect(r.synced.some((e) => e.includes('-> method lib.tcl:::lib2::helper'))).toBe(true);
+  });
+});

@@ -54,6 +54,8 @@ import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-con
 import { importsBoundTo, importsReadBy } from './import-lookup';
 import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { isBashRef, resolveBashRef, clearBashResolutionMemos } from './bash-resolution';
+import { isTclCallRef, resolveTclCall } from './tcl-resolution';
+import { tclChain } from '../extraction/tcl-chain';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
@@ -1619,12 +1621,6 @@ export class ReferenceResolver {
       }
     }
     const colonIdx = name.indexOf('::');
-    // `> 0`, not `>= 0`: a name that STARTS with `::` names the global scope
-    // (`::ns::proc`), and the languages that write one (`tcl`, C/C++) reach the
-    // filter with the separator already stripped — see the `existenceName`
-    // gate in `resolveOneInner`. Widening this to `>= 0` instead would let a
-    // root-qualified name past the pre-filter for EVERY language (Ruby's
-    // `::Foo` included), which nothing here measures.
     if (colonIdx > 0) {
       const receiver = name.substring(0, colonIdx);
       const member = name.substring(colonIdx + 2);
@@ -1939,6 +1935,9 @@ export class ReferenceResolver {
     // sourced path is that exact file: never a project-wide name match (see
     // ./bash-resolution).
     if (isBashRef(ref)) return resolveBashRef(ref, this.context);
+    // A Tcl call is the command Tcl's lookup finds, by the names the extractor
+    // recorded on the reference: never a guess by name (see ./tcl-resolution).
+    if (isTclCallRef(ref)) return resolveTclCall(ref, this.context);
     // A local C++ object construction (`T obj(args)`, ref `ns::T::T/1`)
     // resolves ONLY to a constructor of the lexically nearest `T` (#1839).
     if (isCppConstructorRef(ref)) return matchCppConstructor(ref, this.context);
@@ -2133,15 +2132,7 @@ export class ReferenceResolver {
     if (ref.language === 'erlang') existenceName = existenceName.replace(/\/\d{1,3}$/, '');
     // A C or C++ name written from the global scope (`::_pbi::PrivateAccess::
     // GenerateParseTable`, `::memset`) exists when the name under the `::` does.
-    // Tcl's absolute command names are written the same way (`::utils::log`,
-    // `::close`), and every Tcl proc is registered at the root of its
-    // namespace, so the same strip answers both. Gated to those three
-    // languages: the ref keeps its `::` for the matcher, and no other language
-    // gains a way past the pre-filter it did not have (#2445 for C/C++).
-    if (
-      (ref.language === 'cpp' || ref.language === 'c' || ref.language === 'tcl') &&
-      existenceName.startsWith('::')
-    ) {
+    if ((ref.language === 'cpp' || ref.language === 'c') && existenceName.startsWith('::')) {
       existenceName = existenceName.slice(2);
     }
     // `import("./module").default` names an export, whose declaration may
@@ -2518,8 +2509,9 @@ export class ReferenceResolver {
           ...(ref.original.referenceKind !== kind ? { refKind: ref.original.referenceKind } : {}),
           // An import type's record (import-type-record.ts) is part of the
           // reference too: resurrected without it, `import("./m").A.B` would
-          // be read as a name alone.
-          ...(recordedImportType(ref.original) ? { refCandidates: ref.original.candidates } : {}),
+          // be read as a name alone. So is a Tcl call's lookup chain
+          // (extraction/tcl-chain.ts): without it the call links nothing.
+          ...(recordedImportType(ref.original) || tclChain(ref.original) ? { refCandidates: ref.original.candidates } : {}),
           // Uniform marker for function-as-value edges (#756), regardless of
           // which strategy resolved them (import vs matchFunctionRef) — lets
           // tooling label "callback registration" and lets validation diff
