@@ -87,6 +87,20 @@ describe('Tcl isolation', () => {
     expect(calleesOf(graph, 'main.tcl', 'run')).toEqual([]);
   });
 
+  it('V2-6: a Bash script that runs a Tcl script still links its file', async () => {
+    const graph = await index({
+      'run.sh': '#!/bin/bash\nbuild() {\n  ./scripts/gen.tcl --all\n  source ./lib/env.sh\n}\n',
+      'scripts/gen.tcl': '#!/usr/bin/env tclsh\nproc main {} { return 1 }\nmain\n',
+      'lib/env.sh': 'X=1\n',
+    });
+    const build = graph.getNodesInFile('run.sh').find((n) => n.name === 'build')!;
+    const imports = graph.getOutgoingEdges(build.id)
+      .filter((e) => e.kind === 'imports')
+      .map((e) => `${graph.getNode(e.target)?.kind} ${graph.getNode(e.target)?.filePath}`)
+      .sort();
+    expect(imports).toEqual(['file lib/env.sh', 'file scripts/gen.tcl']);
+  });
+
   it('a Tcl namesake leaves every non-Tcl edge as it was without the Tcl file', async () => {
     const others: Files = {
       'pkg/a.py': 'def run():\n    build()\n    helper()\n',

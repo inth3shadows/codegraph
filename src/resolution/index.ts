@@ -5059,12 +5059,16 @@ export class ReferenceResolver {
     return view;
   }
 
-  /** `base` without its Tcl nodes. Only a name some Tcl node carries can lose one; those answers are kept. */
+  /**
+   * `base` without its Tcl symbols. Only a name some Tcl node carries can lose
+   * one; those answers are kept. A Tcl file's own node stays: a script that
+   * runs or sources `gen.tcl` names the file, which is no Tcl symbol.
+   */
   private tclFreeView(base: ResolutionContext, names: Set<string>): ResolutionContext {
-    const isTcl = (n: Node): boolean => n.language === 'tcl';
+    const isTcl = (n: Node): boolean => n.language === 'tcl' && n.kind !== 'file';
     const keep = (nodes: Node[]): Node[] => (nodes.some(isTcl) ? nodes.filter((n) => !isTcl(n)) : nodes);
-    // A file's nodes are all of its language: a Tcl file's go, any other's stay.
-    const inFile = (nodes: Node[]): Node[] => (nodes.length > 0 && isTcl(nodes[0]!) ? keep(nodes) : nodes);
+    // A file's nodes are all of its language: a Tcl file's symbols go, any other's stay.
+    const inFile = (nodes: Node[]): Node[] => (nodes.length > 0 && nodes[0]!.language === 'tcl' ? keep(nodes) : nodes);
     const byName = new Map<string, Node[]>();
     const byLowerName = new Map<string, Node[]>();
     const byKind = new Map<Node['kind'], Node[]>();
