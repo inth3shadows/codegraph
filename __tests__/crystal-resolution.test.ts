@@ -1857,6 +1857,129 @@ end
   });
 });
 
+describe('Crystal bare call takes what self answers over a top-level def of the name (round 5)', () => {
+  // The top-level defs sit in the caller's file: file proximity picks them.
+  const files = {
+    'src/a/leaf.cr': `def hook(x)
+end
+def build(x)
+end
+def shared(x)
+end
+def only_top(x)
+end
+class Leaf < Mid
+  include One
+  include Two
+  getter lazy : Int32 { hook 1 }
+  def method
+    hook 1
+  end
+  def mixed
+    shared 1
+  end
+  def top
+    only_top 1
+  end
+  def self.make
+    build 1
+  end
+end
+module Outer
+  include Inner
+  def within
+    hook 1
+  end
+  def top
+    only_top 1
+  end
+end
+def program
+  hook 1
+end
+`,
+    'lib2/b/mid.cr': `class Mid
+  def hook(x)
+  end
+  def self.build(x)
+  end
+end
+module Inner
+  def hook(x)
+  end
+end
+module One
+  def shared(x)
+  end
+end
+module Two
+  def shared(x)
+  end
+end
+`,
+  };
+
+  it('in an instance method, as in a getter block and a `def self.`', async () => {
+    await calls(files, (callsOf) => {
+      expect(callsOf('Leaf::method')).toEqual(['Mid::hook@2']);
+      expect(callsOf('Leaf::lazy')).toEqual(['Mid::hook@2']);
+      expect(callsOf('Leaf::make')).toEqual(['Mid::build@4']);
+    });
+  });
+
+  it("in a module's instance method, from the modules it includes", async () => {
+    await calls(files, (callsOf) => {
+      expect(callsOf('Outer::within')).toEqual(['Inner::hook@8']);
+    });
+  });
+
+  it('where two mixed-in modules both answer: never the top-level def', async () => {
+    await calls(files, (callsOf) => {
+      const [target, ...rest] = callsOf('Leaf::mixed');
+      expect(rest).toEqual([]);
+      expect(['One::shared@12', 'Two::shared@16']).toContain(target);
+    });
+  });
+
+  it("in a class with a mixin and a superclass that both answer, the mixin's: Crystal asks it first", async () => {
+    const io = {
+      'src/a/io.cr': `class Stream
+  def flush(x)
+  end
+end
+class Pipe < Stream
+  include Buffered
+  def drain
+    flush 1
+  end
+end
+class Sock < Pipe
+  def drain_far
+    flush 1
+  end
+end
+`,
+      'lib2/b/buffered.cr': 'module Buffered\n  def flush(x)\n  end\nend\n',
+    };
+    await calls(io, (callsOf) => {
+      expect(callsOf('Pipe::drain')).toEqual(['Buffered::flush@2']);
+      expect(callsOf('Sock::drain_far')).toEqual(['Buffered::flush@2']);
+    });
+    // Mixed into the superclass instead, it comes after what the class itself defines.
+    await calls({ ...io, 'src/a/io.cr': io['src/a/io.cr'].replace('  include Buffered\n', '').replace('class Stream\n', 'class Stream\n  include Buffered\n') }, (callsOf) => {
+      expect(callsOf('Pipe::drain')).toEqual(['Stream::flush@3']);
+    });
+  });
+
+  it('and the top-level def where self answers none, or is the program', async () => {
+    await calls(files, (callsOf) => {
+      expect(callsOf('Leaf::top')).toEqual(['only_top@7']);
+      expect(callsOf('Outer::top')).toEqual(['only_top@7']);
+      expect(callsOf('program')).toEqual(['hook@1']);
+    });
+  });
+});
+
 describe('Crystal sync equals a full index when an ancestry changes (round 5: CR4-6, V4)', () => {
   const base: Record<string, string> = {
     'src/stores.cr': STORES,
@@ -1916,25 +2039,23 @@ end
     return g;
   };
 
-  it('for a superclass, a mixin, type parameters and a top-level include, each edit and its revert', async () => {
-    const before = await full(base);
-    for (const [name, edit] of Object.entries(edits)) {
-      const { cg, root } = await indexFiles(base);
-      try {
-        const after = await full({ ...base, ...edit });
-        // The edit moves an edge in a file it doesn't touch, or the case shows nothing.
-        const untouched = (g: string[]): string[] => g.filter((e) => !Object.keys(edit).some((f) => e.startsWith(`${f} `)));
-        expect(untouched(after), name).not.toEqual(untouched(before));
-        write(root, edit);
-        await cg.sync();
-        expect(graph(cg), name).toEqual(after);
-        write(root, Object.fromEntries(Object.keys(edit).map((f) => [f, base[f] ?? null])));
-        await cg.sync();
-        expect(graph(cg), `${name}, reverted`).toEqual(before);
-      } finally {
-        cg.close();
-        fs.rmSync(root, { recursive: true, force: true });
-      }
+  // One case an edit: each indexes three projects, and all in one ran past the timeout on a busy machine.
+  it.each(Object.entries(edits))('for an edit and its revert: %s', async (_name, edit) => {
+    const [before, after] = [await full(base), await full({ ...base, ...edit })];
+    // The edit moves an edge in a file it doesn't touch, or the case shows nothing.
+    const untouched = (g: string[]): string[] => g.filter((e) => !Object.keys(edit).some((f) => e.startsWith(`${f} `)));
+    expect(untouched(after)).not.toEqual(untouched(before));
+    const { cg, root } = await indexFiles(base);
+    try {
+      write(root, edit);
+      await cg.sync();
+      expect(graph(cg)).toEqual(after);
+      write(root, Object.fromEntries(Object.keys(edit).map((f) => [f, base[f] ?? null])));
+      await cg.sync();
+      expect(graph(cg), 'reverted').toEqual(before);
+    } finally {
+      cg.close();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
