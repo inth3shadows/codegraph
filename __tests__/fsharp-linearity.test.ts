@@ -250,3 +250,158 @@ describe('FS12: a C# name looked up in F# finds its local binder without walking
     expect(large / small).toBeLessThan(6);
   }, 300_000);
 });
+
+/**
+ * What walking syntax trees cost while `run` ran, in the units the runtime
+ * spends: children listed (`namedChildren`, `children`), nodes a
+ * `descendantsOfType` returned, and native `parent` reads, which descend from
+ * the root and scan each level's children.
+ */
+function countTreeWork(): { work: () => number; restore: () => void } {
+  const proto = Object.getPrototypeOf(getParser('csharp')!.parse('class A {}')!.rootNode) as Record<string, unknown>;
+  const saved = new Map<string, PropertyDescriptor>();
+  let work = 0;
+  for (const key of ['namedChildren', 'children']) {
+    const original = Object.getOwnPropertyDescriptor(proto, key)!;
+    saved.set(key, original);
+    Object.defineProperty(proto, key, {
+      configurable: true,
+      get(this: unknown) {
+        const children = original.get!.call(this) as unknown[];
+        work += children.length;
+        return children;
+      },
+    });
+  }
+  const parent = Object.getOwnPropertyDescriptor(proto, 'parent')!;
+  saved.set('parent', parent);
+  Object.defineProperty(proto, 'parent', {
+    configurable: true,
+    get(this: unknown) {
+      work++;
+      return parent.get!.call(this);
+    },
+  });
+  const descendants = Object.getOwnPropertyDescriptor(proto, 'descendantsOfType')!;
+  saved.set('descendantsOfType', descendants);
+  Object.defineProperty(proto, 'descendantsOfType', {
+    configurable: true,
+    writable: true,
+    value(this: unknown, ...args: unknown[]) {
+      const found = (descendants.value as (...a: unknown[]) => unknown[]).apply(this, args);
+      work += found.length;
+      return found;
+    },
+  });
+  return { work: () => work, restore: () => { for (const [key, descriptor] of saved) Object.defineProperty(proto, key, descriptor); } };
+}
+
+async function treeWorkDuring(run: () => Promise<void>): Promise<number> {
+  const counting = countTreeWork();
+  try {
+    await run();
+  } finally {
+    counting.restore();
+  }
+  return counting.work();
+}
+
+function treeWorkDuringSync(run: () => void): number {
+  const counting = countTreeWork();
+  try {
+    run();
+  } finally {
+    counting.restore();
+  }
+  return counting.work();
+}
+
+/** Index `files` in a project of its own, run `check` on it, and return the tree work indexing took. */
+async function indexedWork(files: Record<string, string>, check: (project: CodeGraph) => void): Promise<number> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-fsharp-work-'));
+  for (const [rel, content] of Object.entries(files)) fs.writeFileSync(path.join(dir, rel), content);
+  let project: CodeGraph | null = null;
+  try {
+    const work = await treeWorkDuring(async () => {
+      project = await CodeGraph.init(dir, { index: true });
+    });
+    check(project! as CodeGraph);
+    return work;
+  } finally {
+    (project as CodeGraph | null)?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function callsInto(project: CodeGraph, file: string, qualifiedName: string): number {
+  return project.getOutgoingEdgesFrom(project.getNodesInFile(file).map((n) => n.id))
+    .filter((e) => e.kind === 'calls' && project.getNode(e.target)!.qualifiedName === qualifiedName).length;
+}
+
+const PRICING = 'namespace Shop\n\nmodule Pricing =\n    let discount x = x\n';
+
+describe('FV1: a C# name in one of many methods of a class is looked up without listing the class\'s members', () => {
+  const manyMethods = (methods: number): string => {
+    let source = 'using Shop;\nclass Use {\n';
+    for (let i = 0; i < methods; i++) source += `  int M${i}(int p) { return Pricing.discount(p + ${i}); }\n`;
+    return `${source}}\n`;
+  };
+  it('resolves four times the methods with about four times the tree work, linking each', async () => {
+    const work = (methods: number): Promise<number> => indexedWork({ 'Lib.fs': PRICING, 'Use.cs': manyMethods(methods) },
+      (p) => expect(callsInto(p, 'Use.cs', 'Shop::Pricing::discount')).toBe(methods));
+    const small = await work(250);
+    const large = await work(1_000);
+    expect(large / small).toBeLessThan(6);
+  }, 300_000);
+});
+
+describe('FV2: an F# abstract member finds a `default` beside it without scanning the type\'s members', () => {
+  const manyAbstract = (members: number): string => {
+    let source = 'module Bindings\n\ntype IApi =\n';
+    for (let i = 0; i < members; i++) source += `    abstract M${i} : int -> int\n`;
+    return source;
+  };
+  const withDefault = 'module Base\n\n[<AbstractClass>]\ntype Shape() =\n    abstract Area : unit -> float\n    default _.Area() = 0.0\n    abstract Name : string\n';
+  it('extracts four times the abstract members with about four times the tree work, and keeps the `default` rule', async () => {
+    const work = (members: number): number => treeWorkDuringSync(() => {
+      const result = extractFromSource('Bindings.fs', manyAbstract(members), 'fsharp');
+      expect(result.nodes.filter((n) => n.isAbstract).length).toBe(members);
+    });
+    const shape = extractFromSource('Base.fs', withDefault, 'fsharp').nodes.filter((n) => n.name === 'Area' || n.name === 'Name');
+    // `abstract Area` with `default Area` beside it is one member, the default's; `Name` has none.
+    expect(shape.filter((n) => n.name === 'Area').length).toBe(1);
+    expect(shape.filter((n) => n.name === 'Area')[0]!.isAbstract).toBeFalsy();
+    expect(shape.filter((n) => n.name === 'Name' && n.isAbstract).length).toBe(1);
+    const small = work(1_000);
+    const large = work(4_000);
+    expect(large / small).toBeLessThan(6);
+  });
+});
+
+describe('FV8: a C# name deep in nested code is looked up without walking every scope above it', () => {
+  const elseIfChain = (branches: number): string => {
+    let source = 'using Shop;\nclass Use {\n  int M(int p) {\n    int r = 0;\n    ';
+    for (let i = 0; i < branches; i++) source += `if (p == ${i}) r = Pricing.discount(${i});\n    else `;
+    return `${source}r = 1;\n    return r;\n  }\n}\n`;
+  };
+  const BUILDER = 'namespace Shop\n\ntype Builder() =\n    member this.Then(x: int) = this\n';
+  const fluentChain = (calls: number): string => {
+    let source = 'using Shop;\nclass Use {\n  object M() {\n    return new Builder()';
+    for (let i = 0; i < calls; i++) source += `\n      .Then(${i})`;
+    return `${source};\n  }\n}\n`;
+  };
+  it('resolves an else-if chain four times as long with about four times the tree work, linking each', async () => {
+    const work = (branches: number): Promise<number> => indexedWork({ 'Lib.fs': PRICING, 'Use.cs': elseIfChain(branches) },
+      (p) => expect(callsInto(p, 'Use.cs', 'Shop::Pricing::discount')).toBe(branches));
+    const small = await work(150);
+    const large = await work(600);
+    expect(large / small).toBeLessThan(6);
+  }, 300_000);
+  it('resolves a fluent chain four times as long with about four times the tree work, linking its first calls', async () => {
+    const work = (calls: number): Promise<number> => indexedWork({ 'Lib.fs': BUILDER, 'Use.cs': fluentChain(calls) },
+      (p) => expect(callsInto(p, 'Use.cs', 'Shop::Builder::Then')).toBeGreaterThanOrEqual(1));
+    const small = await work(150);
+    const large = await work(600);
+    expect(large / small).toBeLessThan(6);
+  }, 300_000);
+});

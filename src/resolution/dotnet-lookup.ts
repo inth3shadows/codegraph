@@ -41,6 +41,8 @@ import {
   namedChildrenOf,
   releaseCsharpUnits,
   samePosition,
+  syntaxIndexOf,
+  TYPE_DECLARATIONS,
   type CsharpUnit,
   type SyntaxNode,
 } from './csharp-syntax';
@@ -62,18 +64,6 @@ const CSHARP_LANGUAGES: ReadonlySet<string> = new Set(['csharp', 'razor']);
 
 /** C# declarations that are types. */
 const CSHARP_TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'interface', 'enum', 'component']);
-
-/** Syntax that declares a C# type. */
-const TYPE_DECLARATIONS: ReadonlySet<string> = new Set([
-  'class_declaration', 'struct_declaration', 'interface_declaration', 'record_declaration', 'enum_declaration',
-]);
-
-/** Syntax whose names are not in scope after it: a search for what is declared before a name does not enter it. */
-const CLOSED_SCOPES: ReadonlySet<string> = new Set([
-  'block', 'lambda_expression', 'anonymous_method_expression', 'local_function_statement', 'for_statement', 'foreach_statement',
-  'using_statement', 'fixed_statement', 'catch_clause', 'switch_section', 'switch_expression_arm', 'query_expression',
-  ...TYPE_DECLARATIONS,
-]);
 
 /** Syntax that binds a local name and states its type in its `type` field. */
 const TYPED_BINDERS: ReadonlySet<string> = new Set([
@@ -193,7 +183,7 @@ function chainNames(referenceName: string): string[] {
 
 /** Whether a node stands where C# reads a type rather than an expression. */
 function isTypePosition(node: SyntaxNode): boolean {
-  const parent = node.parent;
+  const parent = syntaxIndexOf(node).parentOf(node);
   if (!parent) return false;
   if (fieldOf(parent, 'type')?.id === node.id || fieldOf(parent, 'returns')?.id === node.id) return true;
   switch (parent.type) {
@@ -218,9 +208,10 @@ function isTypePosition(node: SyntaxNode): boolean {
 
 /** How the name written at `node` is used (see `Use`). */
 function useOf(node: SyntaxNode): Use {
-  const parent = node.parent;
+  const index = syntaxIndexOf(node);
+  const parent = index.parentOf(node);
   if (!parent) return 'expression';
-  for (let n: SyntaxNode | null = parent; n; n = n.parent) {
+  for (let n: SyntaxNode | null = parent; n; n = index.parentOf(n)) {
     if (n.type === 'using_directive') return 'using';
     if (n.type !== 'qualified_name' && n.type !== 'generic_name' && n.type !== 'type_argument_list' && n.type !== 'alias_qualified_name') break;
   }
@@ -277,15 +268,24 @@ interface TreeMemo {
   typeParameters: Map<number, string[]>;
   /** Null while being read: a base list that names its own type through itself reads as none. */
   baseTypes: Map<number, Node[] | null>;
-  /** Per scope node, what its children bind (`Lookup.bindersOf`). */
-  binders: Map<number, Map<string, ChildBinder[]>>;
+  /** Per type declaration, its members by name, in source order (`memberTable`). */
+  members: Map<number, Map<string, SyntaxNode[]>>;
+  /** Per position a reference starts at, the calls written from there (`callsFrom`). */
+  calls: Map<number, CallsFrom>;
+  /** The nodes from a position up through those that start where it does, innermost first. */
+  samePosition: Map<number, SyntaxNode[]>;
+  /** The class a Razor file compiles to; undefined until read. */
+  razorClass?: SyntaxNode | null;
 }
 
-/** The first node in one child of a scope, in source order, that binds a name for code after it. */
-interface ChildBinder {
-  childStart: number;
-  childId: number;
-  binder: SyntaxNode;
+/**
+ * The calls a chain written from one position makes (`a.Then(x).Then(y)`),
+ * by the name each calls, then by how many names of that one its callee
+ * chains (2 for the second `Then`).
+ */
+interface CallsFrom {
+  byName: Map<string, SyntaxNode[]>;
+  byNameAndCount: Map<string, Map<number, SyntaxNode[]>>;
 }
 
 const TREE_MEMOS = new WeakMap<object, TreeMemo>();
@@ -300,12 +300,18 @@ function treeMemoOf(node: SyntaxNode): TreeMemo {
       levels: new Map(),
       typeParameters: new Map(),
       baseTypes: new Map(),
-      binders: new Map(),
+      members: new Map(),
+      calls: new Map(),
+      samePosition: new Map(),
     };
     TREE_MEMOS.set(node.tree, memo);
   }
   return memo;
 }
+
+/** The index's C# and Razor types of a file, by name and line: read once per file for every declaration of it. */
+const GRAPH_TYPES = new WeakMap<ResolutionContext, Map<string, Map<string, Node>>>();
+
 const NO_ALIASES: ReadonlySet<string> = new Set();
 
 /** The namespaces C# code declares, and those around them, by dotted path. */
@@ -335,6 +341,7 @@ function csharpDeclaredNamespaces(context: ResolutionContext): Set<string> {
 
 /** Forget what was read from C# files and projects; called when the resolver drops its caches. */
 export function clearDotnetLookupCaches(context: ResolutionContext): void {
+  GRAPH_TYPES.delete(context);
   CSHARP_NAMESPACES.delete(context);
   CSHARP_DECLARED_NAMESPACES.delete(context);
   PROJECT_USINGS.delete(context);
@@ -411,6 +418,18 @@ export function mayMeanFsharp(ref: Pick<UnresolvedRef, 'language' | 'referenceNa
   return isFsharpDotnetName(last, context) || unparsedAliases(context).has(last);
 }
 
+/** The index of the last of `nodes[0..end)` (in source order) starting before `position`; -1 when none does. */
+function lastBefore(nodes: readonly SyntaxNode[], end: number, position: number): number {
+  let lo = 0;
+  let hi = end;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (nodes[mid]!.startIndex < position) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
 class Lookup {
   constructor(private readonly context: ResolutionContext) {}
 
@@ -440,7 +459,8 @@ class Lookup {
       return declaration ? { declaration, unit } : null;
     }
     const start = unit.root.descendantForPosition({ row: node.startLine - 1, column: node.startColumn });
-    for (let n: SyntaxNode | null = start; n; n = n.parent) {
+    const index = syntaxIndexOf(unit.root);
+    for (let n: SyntaxNode | null = start; n; n = index.parentOf(n)) {
       if (n.startPosition.row !== node.startLine - 1) break;
       const name = fieldOf(n, 'name');
       if (name?.text === node.name && n.type !== 'member_access_expression' && n.type !== 'qualified_name') return { declaration: n, unit };
@@ -450,6 +470,8 @@ class Lookup {
 
   /** The class a Razor file compiles to, in its unit. */
   private razorClassOf(unit: CsharpUnit): SyntaxNode | null {
+    const memo = treeMemoOf(unit.root);
+    if (memo.razorClass !== undefined) return memo.razorClass;
     const find = (node: SyntaxNode): SyntaxNode | null => {
       if (node.type === 'class_declaration') return node;
       for (const child of namedChildrenOf(node)) {
@@ -459,7 +481,7 @@ class Lookup {
       }
       return null;
     };
-    return find(unit.root);
+    return (memo.razorClass = find(unit.root));
   }
 
   private typeParameterCount(declaration: SyntaxNode): number {
@@ -550,8 +572,10 @@ class Lookup {
       case 'local_function_statement':
       case 'delegate_declaration':
         return typed(fieldOf(declaration, 'type'), true);
-      case 'variable_declarator':
-        return typed(declaration.parent ? fieldOf(declaration.parent, 'type') : null, false);
+      case 'variable_declarator': {
+        const holder = syntaxIndexOf(declaration).parentOf(declaration);
+        return typed(holder ? fieldOf(holder, 'type') : null, false);
+      }
       case 'property_declaration':
       case 'indexer_declaration':
       case 'event_declaration':
@@ -653,8 +677,13 @@ class Lookup {
   /** The namespaces around `at`, innermost first, the global one last, each with the `using`s of its declaration. */
   private levelsAt(at: SyntaxNode): NamespaceLevel[] {
     const memo = treeMemoOf(at);
+    const index = syntaxIndexOf(at);
     const declarations: SyntaxNode[] = [];
-    for (let n: SyntaxNode | null = at; n; n = n.parent) if (n.type === 'namespace_declaration') declarations.unshift(n);
+    for (let n = index.enclosingNamespace(at); n; ) {
+      declarations.unshift(n);
+      const parent = index.parentOf(n);
+      n = parent ? index.enclosingNamespace(parent) : null;
+    }
     const fileScoped = memo.fileScoped && memo.fileScoped.startIndex <= at.startIndex ? memo.fileScoped : undefined;
     const key = `${declarations[declarations.length - 1]?.id ?? 0}:${fileScoped ? 1 : 0}`;
     const cached = memo.levels.get(key);
@@ -786,118 +815,122 @@ class Lookup {
       // What follows `=`: a named expression, or the `this` token.
       let initializer: SyntaxNode | null = null;
       for (let i = 0; i < binder.childCount - 1; i++) if (binder.child(i)?.type === '=') initializer = binder.child(i + 1);
-      return stated(binder.parent ? fieldOf(binder.parent, 'type') : null, initializer);
+      const holder = syntaxIndexOf(binder).parentOf(binder);
+      return stated(holder ? fieldOf(holder, 'type') : null, initializer);
     }
     if (TYPED_BINDERS.has(binder.type) || binder.type === 'foreach_statement') return stated(fieldOf(binder, 'type'), null);
     return { is: 'value', type: null };
   }
 
-  /** Whether `node` binds the local name `name`. */
-  private binds(node: SyntaxNode, name: string): boolean {
-    return this.boundNames(node).includes(name);
-  }
-
-  /** The local names `node` binds. */
-  private boundNames(node: SyntaxNode): string[] {
-    const named = (n: SyntaxNode | null | undefined): string[] => (n ? [n.text] : []);
-    switch (node.type) {
-      case 'variable_declarator':
-        // A field's declarator is a member, found as one.
-        return node.parent?.parent?.type !== 'field_declaration' && node.parent?.parent?.type !== 'event_field_declaration' ? named(fieldOf(node, 'name')) : [];
-      case 'parameter':
-      case 'declaration_pattern':
-      case 'recursive_pattern':
-      case 'declaration_expression':
-      case 'catch_declaration':
-      case 'local_function_statement':
-      case 'from_clause':
-        return named(fieldOf(node, 'name'));
-      case 'foreach_statement':
-        return named(fieldOf(node, 'left'));
-      case 'implicit_parameter':
-        return [node.text];
-      case 'var_pattern':
-      case 'tuple_pattern':
-      case 'parenthesized_variable_designation':
-        return node.childrenForFieldName('name').flatMap((c) => named(c));
-      case 'let_clause':
-      case 'join_clause':
-      case 'join_into_clause': {
-        // The range variable is the first name the clause writes.
-        const first = namedChildrenOf(node)[0];
-        return first?.type === 'identifier' ? [first.text] : [];
+  /**
+   * What a simple name `name` written at `at` means among what the code
+   * around it declares — a type parameter, a local or parameter, a member or
+   * nested type of a type around it — innermost first; undefined when nothing
+   * around it declares the name (then the namespaces around it are looked in).
+   *
+   * Read from the tree's index, not by walking up from `at`: the scopes that
+   * could declare the name are found by what declares it. Of the scopes around
+   * a name, the innermost that declares it wins; at one scope a type
+   * parameter, then the scope's own binding (`foreach`, a lambda's parameter,
+   * a local function's name), then a local declared before the name, then the
+   * type's members.
+   */
+  private declaredAround(name: string, typeArguments: number | null, at: SyntaxNode, typesOnly: boolean, unit: CsharpUnit, depth: number): Meaning | null | undefined {
+    const index = syntaxIndexOf(at);
+    type Found = { scope: SyntaxNode; rank: number; meaning: () => Meaning | null };
+    const found: Found[] = [];
+    if (typeArguments === 0) {
+      for (let g = index.enclosingGeneric(at); g; g = index.enclosingGeneric(g)) {
+        if (this.typeParameterNames(g).includes(name)) {
+          found.push({ scope: g, rank: 0, meaning: () => null });
+          break;
+        }
       }
-      default:
-        return [];
+      if (!typesOnly) {
+        for (let b = index.enclosingBinder(at); b; b = index.enclosingBinder(b)) {
+          if (index.namesBoundBy(b).includes(name)) {
+            found.push({ scope: b, rank: 1, meaning: () => this.bindingMeaning(b, unit, depth) });
+            break;
+          }
+        }
+        const local = this.localDeclaredBefore(name, at);
+        if (local) found.push({ scope: local.scope, rank: 2, meaning: () => this.bindingMeaning(local.binder, unit, depth) });
+      }
     }
+    // The innermost; at one scope, the lower rank.
+    let best: Found | null = null;
+    for (const f of found) {
+      if (!best || index.order(f.scope) > index.order(best.scope) || (f.scope.id === best.scope.id && f.rank < best.rank)) best = f;
+    }
+    for (let type = index.enclosingType(at); type; type = index.enclosingType(type)) {
+      // A scope inside the type, or the type itself, declares it first.
+      if (best && index.order(best.scope) >= index.order(type)) break;
+      // Inside a base list the type's own members are not in scope yet.
+      const bases = namedChildrenOf(type).find((c) => c.type === 'base_list');
+      if (bases && (bases.id === at.id || index.encloses(bases, at))) continue;
+      const member = this.memberOfEnclosing(type, unit, name, typeArguments, typesOnly, depth);
+      if (member !== undefined) return member;
+    }
+    return best ? best.meaning() : undefined;
   }
 
   /**
-   * What the children of scope `scope` bind for code written after them, read
-   * once per scope: per name, each child's first binder of it in source order —
-   * nothing inside what closes its own scope, but a local function's own name.
+   * The local `name` declared before `at` in a scope around it, and that
+   * scope: of the declarations C# lets code after them see — those not inside
+   * something that closes its own scope between them and the scope — the one
+   * whose scope is innermost, the first of that scope's. A type's body
+   * declares no locals: its members are found as members.
    */
-  private bindersOf(scope: SyntaxNode): Map<string, ChildBinder[]> {
-    const memo = treeMemoOf(scope).binders;
-    const cached = memo.get(scope.id);
-    if (cached) return cached;
-    const table = new Map<string, ChildBinder[]>();
-    for (const child of namedChildrenOf(scope)) {
-      const seen = new Set<string>();
-      const add = (binder: SyntaxNode): void => {
-        for (const name of this.boundNames(binder)) {
-          if (seen.has(name)) continue;
-          seen.add(name);
-          let list = table.get(name);
-          if (!list) table.set(name, (list = []));
-          list.push({ childStart: child.startIndex, childId: child.id, binder });
-        }
-      };
-      const stack: SyntaxNode[] = [child];
-      while (stack.length > 0) {
-        const node = stack.pop()!;
-        if (CLOSED_SCOPES.has(node.type)) {
-          if (node.type === 'local_function_statement') add(node);
+  private localDeclaredBefore(name: string, at: SyntaxNode): { scope: SyntaxNode; binder: SyntaxNode } | null {
+    const index = syntaxIndexOf(at);
+    // The regions around `at`, innermost first: a local is seen only inside its own.
+    for (let region = index.regionOf(at); ; region = index.regionOf(region)) {
+      const binders = index.bindersIn(region, name);
+      // The scope two nodes share is the innermost around both: around a local written before `at`,
+      // the later the local, the deeper that scope (it starts at or before the local and holds `at`).
+      let bound = binders.length;
+      while (bound > 0) {
+        const last = lastBefore(binders, bound, at.startIndex);
+        if (last < 0) break;
+        const binder = binders[last]!;
+        if (binder.endIndex > at.startIndex) {
+          // It holds `at` (`var x = … x …`): the scope's own binding, not one written before.
+          bound = last;
           continue;
         }
-        add(node);
-        const children = namedChildrenOf(node);
-        for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]!);
+        let scope: SyntaxNode | null = index.parentOf(binder);
+        while (scope && !index.encloses(scope, at)) scope = index.parentOf(scope);
+        if (!scope) break;
+        if (scope.type === 'declaration_list') {
+          bound = lastBefore(binders, last + 1, scope.startIndex) + 1;
+          continue;
+        }
+        // The first of that scope's: the earliest local written from its start that ends before `at`.
+        let first = last;
+        for (let i = last - 1; i >= 0 && binders[i]!.startIndex >= scope.startIndex; i--) if (binders[i]!.endIndex <= at.startIndex) first = i;
+        return { scope, binder: binders[first]! };
       }
+      if (region === null) return null;
     }
-    memo.set(scope.id, table);
-    return table;
   }
 
-  /**
-   * The node that binds local name `name` for code at `at`, looking from
-   * `scope` (an ancestor of `at`) at what it declares itself and at what its
-   * children written before `below` (its child towards `at`) declare.
-   */
-  private localBinder(scope: SyntaxNode, below: SyntaxNode, name: string, at: SyntaxNode): SyntaxNode | null {
-    // A type's members are found as members, in any order.
-    if (scope.type === 'declaration_list') return null;
-    if (this.binds(scope, name)) return scope;
-    for (const entry of this.bindersOf(scope).get(name) ?? []) {
-      if (entry.childStart > at.startIndex) break;
-      if (entry.childId === below.id) continue;
-      return entry.binder;
-    }
-    return null;
-  }
-
-  private enclosingType(at: SyntaxNode): SyntaxNode | null {
-    for (let n: SyntaxNode | null = at.parent; n; n = n.parent) if (TYPE_DECLARATIONS.has(n.type)) return n;
-    return null;
-  }
-
-  /** The index's node for a type a tree declares. */
+  /** The index's node for a type a tree declares. */  /** The index's node for a type a tree declares. */
   private graphTypeOf(declaration: SyntaxNode, unit: CsharpUnit): Node | null {
-    const nodes = this.context.getNodesInFile(unit.file);
-    if (/\.(razor|cshtml)$/i.test(unit.file)) return nodes.find((n) => n.kind === 'component') ?? null;
-    const name = fieldOf(declaration, 'name')?.text;
-    const line = declaration.startPosition.row + 1;
-    return nodes.find((n) => CSHARP_TYPE_KINDS.has(n.kind) && n.name === name && n.startLine === line) ?? null;
+    let perContext = GRAPH_TYPES.get(this.context);
+    if (!perContext) GRAPH_TYPES.set(this.context, (perContext = new Map()));
+    let types = perContext.get(unit.file);
+    if (!types) {
+      types = new Map();
+      const razor = /\.(razor|cshtml)$/i.test(unit.file);
+      for (const n of this.context.getNodesInFile(unit.file)) {
+        if (razor ? n.kind !== 'component' : !CSHARP_TYPE_KINDS.has(n.kind)) continue;
+        const key = razor ? '' : `${n.name}\0${n.startLine}`;
+        if (!types.has(key)) types.set(key, n);
+      }
+      perContext.set(unit.file, types);
+    }
+    if (/\.(razor|cshtml)$/i.test(unit.file)) return types.get('') ?? null;
+    return types.get(`${fieldOf(declaration, 'name')?.text}\0${declaration.startPosition.row + 1}`) ?? null;
   }
 
   /** The types a declaration's base list names. */
@@ -915,6 +948,37 @@ class Lookup {
   }
 
   /**
+   * The members and nested types a type declaration's body holds, by name, in
+   * source order: a field or event declaration under each name it declares.
+   * Read once per declaration.
+   */
+  private memberTable(declaration: SyntaxNode): Map<string, SyntaxNode[]> {
+    const memo = treeMemoOf(declaration).members;
+    let table = memo.get(declaration.id);
+    if (table) return table;
+    table = new Map();
+    const add = (name: string | undefined, member: SyntaxNode): void => {
+      if (name === undefined) return;
+      let list = table!.get(name);
+      if (!list) table!.set(name, (list = []));
+      if (list[list.length - 1]?.id !== member.id) list.push(member);
+    };
+    const body = fieldOf(declaration, 'body');
+    for (const member of body ? namedChildrenOf(body) : []) {
+      if (member.type === 'field_declaration' || member.type === 'event_field_declaration') {
+        const variable = namedChildrenOf(member).find((c) => c.type === 'variable_declaration');
+        for (const declarator of variable ? namedChildrenOf(variable) : []) {
+          if (declarator.type === 'variable_declarator') add(fieldOf(declarator, 'name')?.text, member);
+        }
+      } else {
+        add(fieldOf(member, 'name')?.text, member);
+      }
+    }
+    memo.set(declaration.id, table);
+    return table;
+  }
+
+  /**
    * The member or nested type `name` a type declaration's own syntax holds;
    * undefined when it holds none of that name.
    */
@@ -928,8 +992,7 @@ class Lookup {
     depth: number,
   ): Meaning | null | undefined {
     const onValue = through === 'value';
-    const body = fieldOf(declaration, 'body');
-    for (const member of body ? namedChildrenOf(body) : []) {
+    for (const member of this.memberTable(declaration).get(name) ?? []) {
       if (TYPE_DECLARATIONS.has(member.type)) {
         if (fieldOf(member, 'name')?.text !== name || through === 'value' || !arityFits(this.typeParameterCount(member), typeArguments)) continue;
         const type = this.graphTypeOf(member, unit);
@@ -1001,24 +1064,11 @@ class Lookup {
   private simpleName(name: string, typeArguments: number | null, at: SyntaxNode, unit: CsharpUnit, depth: number): Meaning | null {
     if (depth > MAX_DEPTH) return null;
     const typesOnly = isTypePosition(at);
-    let below = at;
-    for (let scope = at.parent; scope; below = scope, scope = scope.parent) {
-      if (typeArguments === 0 && this.typeParameterNames(scope).includes(name)) return null;
-      if (!typesOnly && typeArguments === 0) {
-        const binder = this.localBinder(scope, below, name, at);
-        if (binder) return this.bindingMeaning(binder, unit, depth);
-      }
-      if (TYPE_DECLARATIONS.has(scope.type)) {
-        // Inside a base list the type's own members are not in scope yet.
-        if (below.type === 'base_list') continue;
-        const member = this.memberOfEnclosing(scope, unit, name, typeArguments, typesOnly, depth);
-        if (member !== undefined) return member;
-      }
-    }
+    const around = this.declaredAround(name, typeArguments, at, typesOnly, unit, depth);
+    if (around !== undefined) return around;
 
     // The directive a name is written in sees none of the `using`s beside it.
-    let within: SyntaxNode | null = null;
-    for (let n: SyntaxNode | null = at; n; n = n.parent) if (n.type === 'using_directive') within = n;
+    const within = syntaxIndexOf(at).usingDirectiveOf(at);
     const levels = this.levelsAt(at);
     for (const level of levels) {
       const types = this.pick(this.typesIn(level.path, name, typeArguments, unit.file));
@@ -1076,7 +1126,7 @@ class Lookup {
     if (!left || !written) return null;
     const typesOnly = at.type === 'qualified_name' || at.type === 'alias_qualified_name';
     if (left.type === 'this' || left.type === 'base') {
-      const enclosing = this.enclosingType(at);
+      const enclosing = syntaxIndexOf(at).enclosingType(at);
       const member = enclosing ? this.memberOfEnclosing(enclosing, unit, written.name, null, false, depth, left.type === 'base') : undefined;
       return member ?? null;
     }
@@ -1130,7 +1180,9 @@ class Lookup {
       }
       case 'implicit_object_creation_expression': {
         // `Order o = new();` builds the type its declaration states.
-        const holder = node.parent?.type === 'variable_declarator' ? node.parent.parent : node.parent;
+        const index = syntaxIndexOf(node);
+        const parent = index.parentOf(node);
+        const holder = parent?.type === 'variable_declarator' ? index.parentOf(parent) : parent;
         const type = holder && (holder.type === 'variable_declaration' || holder.type === 'property_declaration') ? fieldOf(holder, 'type') : null;
         return { is: 'value', type: type ? this.typeOf(this.meaningOf(type, unit, depth + 1)) : null };
       }
@@ -1151,7 +1203,7 @@ class Lookup {
         return inner ? this.meaningOf(inner, unit, depth + 1) : null;
       }
       case 'this': {
-        const enclosing = this.enclosingType(node);
+        const enclosing = syntaxIndexOf(node).enclosingType(node);
         return { is: 'value', type: enclosing ? this.graphTypeOf(enclosing, unit) : null };
       }
       default:
@@ -1177,8 +1229,7 @@ class Lookup {
    * say which of the calls of a chain it is.
    */
   private occurrencesAt(start: SyntaxNode, ref: UnresolvedRef, name: string, chained: number): Occurrence[] {
-    const chain: SyntaxNode[] = [];
-    for (let n: SyntaxNode | null = start; n && samePosition(n, start); n = n.parent) chain.push(n);
+    const chain = this.samePositionChain(start);
 
     if (ref.referenceKind === 'imports') {
       const directive = chain.find((n) => n.type === 'using_directive');
@@ -1187,11 +1238,9 @@ class Lookup {
     }
     if (ref.referenceKind === 'calls') {
       // `a.Then(x).Then(y)` starts two calls of `Then` where it starts: the reference chains as many `Then` as its own callee.
-      const callees = chain
-        .filter((n) => n.type === 'invocation_expression')
-        .map((call) => fieldOf(call, 'function'))
-        .filter((callee): callee is SyntaxNode => callee !== null && finalNameOf(callee) === name);
-      const written = callees.length > 1 ? callees.filter((callee) => this.chained(callee, name) === chained) : callees;
+      const calls = this.callsFrom(start);
+      const callees = calls.byName.get(name) ?? [];
+      const written = callees.length > 1 ? calls.byNameAndCount.get(name)?.get(chained) ?? [] : callees;
       return (written.length > 0 ? written : callees).map((node) => ({ node, use: 'expression' as const }));
     }
     if (ref.referenceKind === 'instantiates') {
@@ -1212,47 +1261,90 @@ class Lookup {
     return found ? [{ node: found, use: useOf(found) }] : [];
   }
 
-  /** How many of the names `callee` chains are `name`: 2 for `a.Then(x).Then`. */
-  private chained(callee: SyntaxNode, name: string): number {
-    let count = 0;
-    for (let n: SyntaxNode | null = callee; n; ) {
+  /** `start` and the nodes around it that start where it does, innermost first: read once per position. */
+  private samePositionChain(start: SyntaxNode): SyntaxNode[] {
+    const memo = treeMemoOf(start).samePosition;
+    let chain = memo.get(start.id);
+    if (chain) return chain;
+    chain = [];
+    const index = syntaxIndexOf(start);
+    for (let n: SyntaxNode | null = start; n && samePosition(n, start); n = index.parentOf(n)) chain.push(n);
+    memo.set(start.id, chain);
+    return chain;
+  }
+
+  /**
+   * The calls of the chain written from `start` (`a.Then(x).Then(y)` makes two
+   * calls of `Then` from where `a` starts), each callee by the name it calls
+   * and by how many names of that one it chains down to the chain's head: 1
+   * for the first `Then`, 2 for the second. Read in one pass up the chain:
+   * the names a callee chains are those below it, counted on the way up, and a
+   * node a chain does not pass through (a parenthesis, an `await`) ends it.
+   */
+  private callsFrom(start: SyntaxNode): CallsFrom {
+    const memo = treeMemoOf(start).calls;
+    const cached = memo.get(start.id);
+    if (cached) return cached;
+    const byName = new Map<string, SyntaxNode[]>();
+    const byNameAndCount = new Map<string, Map<number, SyntaxNode[]>>();
+    const counted = new Map<number, number>();
+    let counts = new Map<string, number>();
+    const bump = (name: string | undefined): void => {
+      if (name !== undefined) counts.set(name, (counts.get(name) ?? 0) + 1);
+    };
+    for (const n of this.samePositionChain(start)) {
       switch (n.type) {
         case 'identifier':
         case 'generic_name':
-          return count + (simpleNameOf(n)?.name === name ? 1 : 0);
+          // The head; a generic name holds the identifier it starts with.
+          counts = new Map();
+          bump(simpleNameOf(n)?.name);
+          break;
         case 'member_access_expression': {
           const member = fieldOf(n, 'name');
-          if (member && simpleNameOf(member)?.name === name) count++;
-          n = fieldOf(n, 'expression');
+          bump(member ? simpleNameOf(member)?.name : undefined);
           break;
         }
         case 'conditional_access_expression': {
           const binding = namedChildrenOf(n).find((c) => c.type === 'member_binding_expression');
           const member = binding ? fieldOf(binding, 'name') : null;
-          if (member && simpleNameOf(member)?.name === name) count++;
-          n = fieldOf(n, 'condition');
+          bump(member ? simpleNameOf(member)?.name : undefined);
           break;
         }
         case 'invocation_expression':
-          n = fieldOf(n, 'function');
-          break;
         case 'element_access_expression':
-          n = fieldOf(n, 'expression');
-          break;
         case 'postfix_unary_expression':
-          n = namedChildrenOf(n)[0] ?? null;
           break;
         default:
-          return count;
+          counts = new Map();
       }
+      const own = finalNameOf(n);
+      if (own !== null) counted.set(n.id, counts.get(own) ?? 0);
+      if (n.type !== 'invocation_expression') continue;
+      const callee = fieldOf(n, 'function');
+      const name = callee ? finalNameOf(callee) : null;
+      if (!callee || name === null) continue;
+      let list = byName.get(name);
+      if (!list) byName.set(name, (list = []));
+      list.push(callee);
+      // A callee chains what it does at its own place in the chain; one the chain does not pass through chains none.
+      const count = counted.get(callee.id) ?? 0;
+      let byCount = byNameAndCount.get(name);
+      if (!byCount) byNameAndCount.set(name, (byCount = new Map()));
+      let same = byCount.get(count);
+      if (!same) byCount.set(count, (same = []));
+      same.push(callee);
     }
-    return count;
+    const calls = { byName, byNameAndCount };
+    memo.set(start.id, calls);
+    return calls;
   }
 
   /** The whole path an identifier ends: `Acme.IService<T>` for its `IService`. */
   private pathEndingAt(identifier: SyntaxNode): SyntaxNode {
+    const index = syntaxIndexOf(identifier);
     let node = identifier;
-    for (let parent = node.parent; parent; parent = node.parent) {
+    for (let parent = index.parentOf(node); parent; parent = index.parentOf(node)) {
       const ends = parent.type === 'generic_name' || ((parent.type === 'qualified_name' || parent.type === 'alias_qualified_name') && fieldOf(parent, 'name')?.id === node.id);
       if (!ends) break;
       node = parent;

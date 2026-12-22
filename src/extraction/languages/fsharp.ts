@@ -1022,14 +1022,30 @@ function hasDefaultBeside(memberDefn: SyntaxNode, name: string, source: string):
   let body = parentOf(memberDefn);
   while (body && body.type === 'type_extension_elements') body = parentOf(body);
   if (!body) return false;
-  return body.descendantsOfType('member_defn').some((m) => {
-    if (m.equals(memberDefn)) return false;
-    const inner = m.namedChildren.find((c) => c.type === 'method_or_prop_defn');
-    if (!inner || !hasToken(m, 'default')) return false;
+  // The member itself is abstract, never one of the `default`s.
+  return defaultsIn(body, source).has(name);
+}
+
+/** Per parse tree, the names of the `default` members under each type body, by the body's id. */
+const DEFAULTS = new WeakMap<Tree, Map<number, Set<string>>>();
+
+/** The names of the `default` members under type body `body`: read once per body, for all of its abstract members. */
+function defaultsIn(body: SyntaxNode, source: string): Set<string> {
+  let perTree = DEFAULTS.get(body.tree);
+  if (!perTree) DEFAULTS.set(body.tree, (perTree = new Map()));
+  let names = perTree.get(body.id);
+  if (names) return names;
+  names = new Set();
+  for (const m of body.descendantsOfType('member_defn')) {
+    if (!m || !hasToken(m, 'default')) continue;
+    const inner = m.namedChildren.find((c) => c?.type === 'method_or_prop_defn');
+    if (!inner) continue;
     const nameNode = inner.childForFieldName('name');
     const own = nameNode?.childForFieldName('method') ?? nameNode?.namedChild(0) ?? null;
-    return (own ? txt(own, source) : nameNode ? lastName(nameNode, source) : '') === name;
-  });
+    names.add(own ? txt(own, source) : nameNode ? lastName(nameNode, source) : '');
+  }
+  perTree.set(body.id, names);
+  return names;
 }
 
 /**
