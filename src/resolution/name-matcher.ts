@@ -10467,13 +10467,19 @@ function isCrystalMethodInScope(method: Node, owner: string, ref: UnresolvedRef,
   }
   const caller = context.getNodeById?.(ref.fromNodeId);
   // An instance method, a getter's block and an instance variable's
-  // initializer all run on an instance.
-  if (caller && caller.isStatic !== true && (caller.kind === 'method' || caller.kind === 'property' || caller.kind === 'field')) {
-    if (!isRubyInstanceScope(here)) return true;
+  // initializer all run on an instance. A module's method does on whatever
+  // includes it; its getter's block and its initializer are held to what the
+  // module's own ancestry answers.
+  if (caller && isCrystalInstanceCaller(caller)) {
+    if (!isRubyInstanceScope(here) && caller.kind === 'method') return true;
     return method.isStatic !== true && rubyAncestry(here.qualifiedName, context, true, ref.filePath, 'crystal').has(owner);
   }
-  return crystalClassSide(here.qualifiedName, context, ref.filePath).some((side) => side.owner === owner &&
-    (side.isStatic === (method.isStatic === true) || (side.isStatic && isCrystalClassCallable(method))));
+  return crystalClassSide(here.qualifiedName, context, ref.filePath).some((side) => side.owner === owner && onCrystalSide(method, side));
+}
+
+/** Whether a method of the side's owner is one that side answers with: a `def self.` or what isCrystalClassCallable names, or an instance method. */
+function onCrystalSide(method: Node, side: CrystalClassSide): boolean {
+  return side.isStatic === (method.isStatic === true) || (side.isStatic && isCrystalClassCallable(method));
 }
 
 /**
@@ -10483,6 +10489,11 @@ function isCrystalMethodInScope(method: Node, owner: string, ref: UnresolvedRef,
  */
 function isCrystalClassCallable(method: Node): boolean {
   return method.kind === 'method' && /^(?:macro|fun)\s/.test(method.signature ?? '');
+}
+
+/** Whether the code of `caller` runs on an instance of its type: a method, a getter's block or an instance variable's initializer. */
+function isCrystalInstanceCaller(caller: Node): boolean {
+  return caller.isStatic !== true && (caller.kind === 'method' || caller.kind === 'property' || caller.kind === 'field');
 }
 
 /** What the top-level `include`s of a project name, by the run they are written in ('' is production code's), and what each run answers through them. */
@@ -10577,6 +10588,44 @@ function rubyFirstInAncestry(candidates: Node[], ref: UnresolvedRef, context: Re
       : null;
   }
   return null;
+}
+
+/**
+ * Of the methods a bare Crystal call can mean where no instance method makes
+ * it — in a getter's block, an instance variable's initializer, a type's body
+ * or a `def self.` — the one Crystal runs: the first that what self is there
+ * finds, up the type's ancestry for an instance, its class side for the type
+ * (crystalClassSide). Only when that order holds whatever order the files
+ * load in, as in rubyFirstInAncestry, which answers for an instance method:
+ * two modules mixed into one type leave the choice to the other rules, and so
+ * null does.
+ */
+function crystalFirstInScope(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  if (ref.language !== 'crystal' || candidates.length < 2) return null;
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  const here = rubyInnermostScope(ref, context);
+  if (!caller || !here) return null;
+  const instance = isCrystalInstanceCaller(caller);
+  if (instance && caller.kind === 'method') return null;
+  // A top-level def is asked for only where self answers no method of the name.
+  const byOwner = new Map<string, Node[]>();
+  for (const c of candidates) {
+    const cut = c.qualifiedName.lastIndexOf('::');
+    if (cut < 0 || !definesMethod(c)) continue;
+    const owner = c.qualifiedName.slice(0, cut);
+    byOwner.set(owner, [...(byOwner.get(owner) ?? []), c]);
+  }
+  const sides: CrystalClassSide[] = instance
+    ? [...rubyAncestry(here.qualifiedName, context, true, ref.filePath, 'crystal')].map((owner) => ({ owner, isStatic: false, depth: 0 }))
+    : crystalClassSide(here.qualifiedName, context, ref.filePath);
+  const found = sides.map((side) => ({
+    side, methods: (byOwner.get(side.owner) ?? []).filter((n) => onCrystalSide(n, side)),
+  })).filter((f) => f.methods.length > 0);
+  const first = found[0];
+  if (!first) return null;
+  const below = first.side.isStatic ? null : rubyAncestry(first.side.owner, context, true, ref.filePath, 'crystal');
+  if (below && !found.every(({ side }) => side.depth > first.side.depth || (!side.isStatic && below.has(side.owner)))) return null;
+  return first.methods.find((m) => m.filePath === ref.filePath) ?? first.methods[0]!;
 }
 
 /**
@@ -10687,6 +10736,8 @@ const CRYSTAL_CLASS_SIDES = new WeakMap<ResolutionContext, Map<string, CrystalCl
 export interface CrystalClassSide {
   owner: string;
   isStatic: boolean;
+  /** How many superclasses up the type it belongs to is: 0 for the type's own and what it extends. */
+  depth: number;
 }
 
 /**
@@ -10710,7 +10761,7 @@ export function crystalClassSide(qn: string, context: ResolutionContext, from: s
     const k = `${isStatic ? 'static ' : ''}${owner}`;
     if (seen.has(k) || seen.size >= 250) return;
     seen.add(k);
-    sides.push({ owner, isStatic });
+    sides.push({ owner, isStatic, depth: classes.size - 1 });
   };
   const classes = new Set<string>();
   for (let cls: string | null = qn; cls !== null && !classes.has(cls) && classes.size < 250;) {
@@ -10737,7 +10788,7 @@ export function crystalClassMethodOf(qn: string, name: string, context: Resoluti
   for (const side of crystalClassSide(qn, context, from)) {
     // A `class_getter` is a class-side method as a `def self.` is.
     const methods = rubyMethodsOf(side.owner, name, context, from, 'crystal')
-      .filter((n) => (n.isStatic === true) === side.isStatic || (side.isStatic && isCrystalClassCallable(n)));
+      .filter((n) => onCrystalSide(n, side));
     if (methods.length > 0) return { node: methods.find((n) => n.filePath === from) ?? methods[0]!, own: side.owner === qn };
   }
   return null;
@@ -17840,7 +17891,7 @@ export function matchByExactName(
   // (js-super-calls declines to place it), and its `super` is that
   // expression's parent, never the enclosing class's (#2497).
   const member = isJsSuperCallSite(ref, context) ? null
-    : (rubyBare ? rubyFirstInAncestry(candidates, ref, context) : null) ?? matchEnclosingScopeMember(ref, candidates, context);
+    : (rubyBare ? rubyFirstInAncestry(candidates, ref, context) ?? crystalFirstInScope(candidates, ref, context) : null) ?? matchEnclosingScopeMember(ref, candidates, context);
   // The scope names the member, not the overload: when the class declares
   // the name more than once, the one the arguments fit, else the nearest, is
   // chosen below — among those overloads only, so a sibling class's namesake

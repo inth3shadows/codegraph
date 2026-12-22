@@ -1762,6 +1762,101 @@ end
   });
 });
 
+describe("Crystal bare call in a module's getter block or initializer (round 5: CR4-3)", () => {
+  it('reaches what the module\'s own ancestry answers, and no other class\'s method', async () => {
+    await calls({
+      'src/m.cr': `module Shared
+  def shared(x)
+  end
+end
+module Mod
+  include Shared
+  def own(x)
+  end
+  getter good : Int32 { own 1 }
+  getter mixed : Int32 { shared 1 }
+  getter bad : Int32 { compute 1 }
+  @ivar : Int32 = compute(1)
+  @fine : Int32 = own(1)
+  def method
+    compute 1
+  end
+end
+`,
+      'src/unrelated.cr': 'class Unrelated\n  def compute(x)\n  end\nend\n',
+    }, (callsOf) => {
+      expect(callsOf('Mod::good')).toEqual(['Mod::own@7']);
+      expect(callsOf('Mod::mixed')).toEqual(['Shared::shared@2']);
+      expect(callsOf('Mod::@fine')).toEqual(['Mod::own@7']);
+      expect(callsOf('Mod::bad')).toEqual([]);
+      expect(callsOf('Mod::@ivar')).toEqual([]);
+      // Its instance method runs on whatever includes it: not judged, as before.
+      expect(callsOf('Mod::method')).toEqual(['Unrelated::compute@2']);
+    });
+  });
+});
+
+describe("Crystal bare call takes the nearest owner's method (round 5: CR4-5)", () => {
+  // The grandparent's file is the caller's: file proximity picks it.
+  const files = {
+    'src/a/leaf.cr': `class Root
+  def hook(x)
+  end
+  def self.build(x)
+  end
+  macro column(x)
+  end
+end
+module Far
+  def ext(x)
+  end
+end
+class Leaf < Mid
+  getter lazy : Int32 { hook 1 }
+  @ivar : Int32 = hook(1)
+  column :a
+  def self.make
+    build 1
+    ext 1
+  end
+  def method
+    hook 1
+  end
+end
+`,
+    'lib2/b/mid.cr': `class Mid < Root
+  extend Far
+  def hook(x)
+  end
+  def self.build(x)
+  end
+  macro column(x)
+  end
+  def self.ext(x)
+  end
+end
+`,
+  };
+
+  it('from a getter block, an initializer, a class body and a `def self.`, as from a method', async () => {
+    await calls(files, (callsOf) => {
+      expect(callsOf('Leaf::method')).toEqual(['Mid::hook@3']);
+      expect(callsOf('Leaf::lazy')).toEqual(['Mid::hook@3']);
+      expect(callsOf('Leaf::@ivar')).toEqual(['Mid::hook@3']);
+      expect(callsOf('Leaf::make')).toEqual(['Mid::build@5', 'Mid::ext@9']);
+      expect(callsOf('Leaf')).toEqual(['Mid::column@7']);
+    });
+  });
+
+  it('takes the ancestor\'s where nothing nearer overrides it', async () => {
+    await calls({ ...files, 'lib2/b/mid.cr': 'class Mid < Root\nend\n' }, (callsOf) => {
+      expect(callsOf('Leaf::lazy')).toEqual(['Root::hook@2']);
+      expect(callsOf('Leaf::make')).toEqual(['Root::build@4']);
+      expect(callsOf('Leaf')).toEqual(['Root::column@6']);
+    });
+  });
+});
+
 describe('Crystal sync equals a full index when an ancestry changes (round 5: CR4-6, V4)', () => {
   const base: Record<string, string> = {
     'src/stores.cr': STORES,
