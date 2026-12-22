@@ -1061,6 +1061,33 @@ export class CodeGraph {
       .join('\n');
   }
 
+  /**
+   * What a Crystal file declares that a call elsewhere is resolved by: each
+   * type, alias, constant, field, getter and def, by its kind, qualified name,
+   * side, visibility, signature and, for a def, what it takes and whether it
+   * yields (extraction/crystal-call-record.ts), in one string a sync compares
+   * before and after. The signature is a def's whole header, a field's or
+   * getter's type, and for a type its type parameters, superclass, mixins and
+   * what its `initialize` types; the file's own is the modules it mixes into the
+   * top level (both extraction/crystal-type-record.ts). Lines are left out: a
+   * declaration moving down a file changes nothing. Of a type opened twice in
+   * the file, which opening comes first counts, as mixins are looked up in that
+   * order.
+   */
+  private crystalDeclarations(filePath: string): string {
+    const openings = new Map<string, number>();
+    return this.queries.getNodesByFile(filePath)
+      .filter((n) => CRYSTAL_DECLARATION_KINDS.has(n.kind) || (n.kind === 'file' && n.signature))
+      .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn)
+      .map((n) => {
+        let opening = 0;
+        if (CRYSTAL_TYPE_KINDS.has(n.kind)) openings.set(n.qualifiedName, (opening = (openings.get(n.qualifiedName) ?? 0) + 1));
+        return `${n.kind}\0${n.qualifiedName}\0${opening}\0${n.isStatic === true ? 1 : 0}\0${n.visibility ?? ''}\0${n.signature ?? ''}\0${n.typeParameters?.join('\0') ?? ''}`;
+      })
+      .sort()
+      .join('\n');
+  }
+
   /** Record the Python package-root digest a later sync compares against. */
   private stampPythonRootFingerprint(fingerprint = this.resolver.getPythonRootFingerprint()): void {
     try {
@@ -1309,9 +1336,13 @@ export class CodeGraph {
         // Each changed Tcl file's procs by qualified name, before the sync
         // replaces them (see the Tcl re-open below).
         const tclProcsBefore = new Map<string, string>();
+        // What each changed Crystal file declared before this sync replaced it
+        // (see crystalDeclarations, and the re-open below).
+        const crystalBefore = new Map<string, string>();
         const result = await this.orchestrator.sync(options.onProgress, options.paths, backpressure,
           (filePath, content) => {
             flowChange.before(filePath);
+            if (filePath.endsWith('.cr') && !crystalBefore.has(filePath)) crystalBefore.set(filePath, this.crystalDeclarations(filePath));
             if (this.queries.getFileByPath(filePath)?.language === 'tcl') tclProcsBefore.set(filePath, this.tclProcKeys(filePath));
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
             if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
@@ -1432,6 +1463,29 @@ export class CodeGraph {
             const reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('tcl');
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(`[phase-timing] sync-tcl-procs: ${Date.now() - tTcl}ms (${reopened} refs re-opened)`);
+            }
+          }
+        }
+
+        // Crystal: a call on a receiver is typed by declarations in other
+        // files (resolution/crystal-receivers.ts) — a getter's or an instance
+        // variable's type, an `initialize` parameter, a subclass's def of the
+        // getter's name — and any call looked up through the superclasses and
+        // mixins they name, or a top-level `include`, for the first def its
+        // arguments fit: so a declaration added, removed or changed moves what
+        // calls in files the sync never touched reach. When a changed or
+        // removed Crystal file's declarations differ, re-open every Crystal
+        // resolution for the sweep below, as Bash does; a body-only edit
+        // re-opens nothing.
+        {
+          const removedCrystal = (result.removedFilePaths ?? []).some((p) => p.endsWith('.cr'));
+          const changedCrystal = (result.changedFilePaths ?? []).some((p) =>
+            p.endsWith('.cr') && this.crystalDeclarations(p) !== (crystalBefore.get(p) ?? ''));
+          if (removedCrystal || changedCrystal) {
+            const tCrystal = Date.now();
+            const reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('crystal');
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+              console.error(`[phase-timing] sync-crystal-declarations: ${Date.now() - tCrystal}ms (${reopened} refs re-opened)`);
             }
           }
         }
@@ -3564,6 +3618,13 @@ export class CodeGraph {
 
 // Default export
 export default CodeGraph;
+
+/** The kinds of a Crystal type: what mixes modules in and is reopened. */
+const CRYSTAL_TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'module', 'enum']);
+/** The kinds of a Crystal declaration a call is resolved by (see CodeGraph.crystalDeclarations). */
+const CRYSTAL_DECLARATION_KINDS: ReadonlySet<string> = new Set([
+  ...CRYSTAL_TYPE_KINDS, 'type_alias', 'constant', 'field', 'property', 'method', 'function',
+]);
 
 /** A removed path that could have held a Bash script: `.sh`, `.bash`, `.bats`, or a name with no extension (a shebang script). */
 function isShellScriptPath(filePath: string): boolean {

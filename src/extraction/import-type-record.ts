@@ -59,12 +59,54 @@ export function recordedImportType(ref: { referenceName: string; candidates?: st
 }
 
 /**
- * What of a stored reference's `candidates` the resolver is handed: an import
- * type's record or a Tcl call's lookup chain (tcl-chain.ts), which it reads,
- * and nothing else (the other lists a reference may carry were never handed
- * to it).
+ * A Crystal call whose receiver is a local (`x.m` where `x` is a block's
+ * parameter or a variable the def assigns): the Crystal extractor records
+ * `[CRYSTAL_LOCAL_RECEIVER_MARK]` as the reference's `candidates`, read from
+ * the syntax tree, and the resolver types no such receiver
+ * (resolution/crystal-receivers.ts).
+ */
+export const CRYSTAL_LOCAL_RECEIVER_MARK = 'crystal:local';
+
+/**
+ * A Crystal call whose receiver is a parameter of the def it is written in
+ * (`x.m` in `def go(x : A::Store)`): this mark and the path of the
+ * parameter's type, read from the syntax tree. The resolver finds the class
+ * the path names from there, as Crystal does. A parameter with no such type
+ * is recorded as a local.
+ */
+export const CRYSTAL_PARAM_RECEIVER_MARK = 'crystal:param';
+
+/**
+ * Any other Crystal call: a bare one, or one on a receiver this file has no
+ * mark for. This and CRYSTAL_PARAM_RECEIVER_MARK's type are followed by what
+ * the call passes (crystal-call-record.ts), which says which def it fits.
+ */
+export const CRYSTAL_CALL_MARK = 'crystal:call';
+
+/** What a Crystal call records of what it passes, for readCrystalShape. */
+export function recordedCrystalShape(ref: { candidates?: string[] }): readonly string[] {
+  const c = ref.candidates;
+  return c?.[0] === CRYSTAL_CALL_MARK ? c.slice(1) : c?.[0] === CRYSTAL_PARAM_RECEIVER_MARK ? c.slice(2) : [];
+}
+
+/** The type's path a Crystal call records for its receiver, a parameter; null when it records none. */
+export function recordedCrystalParamType(ref: { candidates?: string[] }): string | null {
+  return ref.candidates?.[0] === CRYSTAL_PARAM_RECEIVER_MARK ? ref.candidates[1] ?? null : null;
+}
+
+/** The first entry of the `candidates` the resolver reads: an import type's record, a Crystal call's or a Tcl call's lookup chain (tcl-chain.ts). */
+const RECORD_MARKS: ReadonlySet<string> = new Set([IMPORT_TYPE_MARK, CRYSTAL_LOCAL_RECEIVER_MARK, CRYSTAL_PARAM_RECEIVER_MARK, CRYSTAL_CALL_MARK, TCL_CHAIN_MARK]);
+
+/** Whether a reference's `candidates` are a record the resolver reads, which an edge keeps for the reference it may become again. */
+export function isResolverRecord(candidates: readonly unknown[] | undefined): boolean {
+  return RECORD_MARKS.has(candidates?.[0] as string);
+}
+
+/**
+ * What of a stored reference's `candidates` the resolver is handed: a record
+ * it reads (isResolverRecord), and nothing else (the other lists a reference
+ * may carry were never handed to it).
  */
 export function resolverCandidates(ref: { candidates?: string[] }): { candidates?: string[] } {
-  const mark = ref.candidates?.[0];
-  return mark === IMPORT_TYPE_MARK || mark === TCL_CHAIN_MARK ? { candidates: ref.candidates } : {};
+  return isResolverRecord(ref.candidates) ? { candidates: ref.candidates } : {};
 }
