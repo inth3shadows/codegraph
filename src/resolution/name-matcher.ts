@@ -10576,8 +10576,9 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
     }
     // A module a call returns (`include RouteSet.new.tap { … }.url_helpers`,
     // actionpack's tests) is no mixin of the constant the call starts at.
-    // Crystal mixes a generic module in with its arguments, `include Enumerable(T)`.
-    const line = crystal ? lines[i]!.replace(/(?<=[A-Z]\w*)\([^()]*\)/g, '') : lines[i]!;
+    // Crystal mixes a generic module in with its arguments, `include Enumerable(T)`,
+    // nested as deep as the type is (`include Repo(Array(Hash(String, User)))`).
+    const line = crystal ? withoutTypeArguments(lines[i]!) : lines[i]!;
     const mix = /^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/.exec(line);
     if (!mix || inNested(i)) continue;
     const names = mix[2]!.split(/\s*,\s*/).map((name) => name.startsWith('::') ? rubyConstantQn(name.slice(2), '', context, decl.language) : rubyConstantQn(name, q, context, decl.language));
@@ -10587,6 +10588,32 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
   }
   memo.set(decl.id, found);
   return found;
+}
+
+/**
+ * A line with every parenthesized group that follows a constant's name taken
+ * out, nested groups included — `include Repo(Array(User))` read as `include
+ * Repo` — in one pass over the line. A group left open is left as written.
+ */
+function withoutTypeArguments(line: string): string {
+  if (!line.includes('(')) return line;
+  let out = '';
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '(' && /[A-Z]\w*$/.test(out.slice(-64))) {
+      let depth = 0;
+      let j = i;
+      for (; j < line.length; j++) {
+        if (line[j] === '(') depth++;
+        else if (line[j] === ')' && --depth === 0) break;
+      }
+      if (j < line.length) {
+        i = j;
+        continue;
+      }
+    }
+    out += line[i];
+  }
+  return out;
 }
 
 /**

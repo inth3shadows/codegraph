@@ -340,3 +340,45 @@ end
     expect(out(cg, find(cg, 'go'), 'calls')).toEqual(['Foo::build@6', 'Foo::make@10']);
   });
 });
+
+describe('Crystal mixin with nested generic arguments (CV6)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/repo.cr': `module Repo(T)
+  def save
+    1
+  end
+end
+
+module Plain
+  def plain
+    2
+  end
+end
+
+class User
+end
+
+class Users
+  include Repo(Array(Hash(String, User)))
+  include Plain
+
+  def run
+    save
+    plain
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('keeps a module mixed in with nested generic arguments', () => {
+    expect(out(cg, find(cg, 'Users::run'), 'calls')).toEqual(['Plain::plain@8', 'Repo::save@2']);
+  });
+});
