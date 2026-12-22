@@ -51,6 +51,7 @@ import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
+import { clearCrystalReceiverMemos, matchCrystalReceiverCall } from './crystal-receivers';
 import { importsBoundTo, importsReadBy } from './import-lookup';
 import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, resolveCrystalRequire, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { isBashRef, resolveBashRef, clearBashResolutionMemos } from './bash-resolution';
@@ -933,6 +934,7 @@ export class ReferenceResolver {
       clearBashResolutionMemos(this.context);
       clearNameMatcherMemos(this.context);
       clearRubyConstantPathMemos(this.context);
+      clearCrystalReceiverMemos(this.context);
       clearCppMacroVisibility(this.context);
       clearSwiftTypeVisibility(this.context);
       clearDartLibraryMemos(this.context);
@@ -2096,6 +2098,12 @@ export class ReferenceResolver {
     // project declares (see ./ruby-constant-paths). The pre-filter below
     // drops a `::`-rooted name, and the strategies past it would take a
     // namesake by its last name.
+    // A Crystal call on a receiver reaches a method of the type the code
+    // gives the receiver, every type name read by its whole path, or nothing
+    // (see ./crystal-receivers).
+    const crystalCall = matchCrystalReceiverCall(ref, this.context);
+    if (crystalCall !== undefined) return this.gateLanguage(crystalCall, ref);
+
     const rubyPath = matchRubyConstantPathRef(ref, this.context);
     if (rubyPath !== undefined) return this.gateLanguage(rubyPath, ref);
 

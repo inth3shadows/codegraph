@@ -341,6 +341,244 @@ end
   });
 });
 
+describe('Crystal receiver types keep their whole path (CV1)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/app.cr': `module App
+  class Store
+    def put
+      1
+    end
+  end
+
+  class Client
+    def get
+      2
+    end
+  end
+
+  class Logger
+    def info
+      3
+    end
+  end
+
+  class Svc
+    def namespaced
+      y = B::Store.new
+      y.put
+    end
+
+    def lexical
+      z = Store.new
+      z.put
+    end
+
+    def stdlib(x : HTTP::Client)
+      x.get
+    end
+
+    def local_client(c : Client)
+      c.get
+    end
+
+    def nested(l : Logger)
+      l.info
+    end
+  end
+end
+
+module B
+  class Store
+    def put
+      4
+    end
+  end
+end
+
+class Logger
+  def info
+    5
+  end
+end
+
+def top(l : Logger)
+  l.info
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('types a local by the class its whole path names from where it is written', () => {
+    expect(out(cg, find(cg, 'App::Svc::namespaced'), 'calls')).toEqual(['B::Store::put@47']);
+    expect(out(cg, find(cg, 'App::Svc::lexical'), 'calls')).toEqual(['App::Store::put@3']);
+    expect(out(cg, find(cg, 'App::Svc::nested'), 'calls')).toEqual(['App::Logger::info@15']);
+    expect(out(cg, find(cg, 'top'), 'calls')).toEqual(['Logger::info@54']);
+  });
+
+  it('links nothing on a receiver of a type the project does not declare', () => {
+    expect(out(cg, find(cg, 'App::Svc::stdlib'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'App::Svc::local_client'), 'calls')).toEqual(['App::Client::get@9']);
+  });
+});
+
+describe('Crystal instance variables and getters typed by their declarations (CV3)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/svc.cr': `class Database
+  def query
+    1
+  end
+end
+
+class Config
+  def reload
+    2
+  end
+end
+
+class Repo
+  def save
+    3
+  end
+end
+
+class Svc
+  @db : Database
+  getter conf : Config
+  property alt : Config
+
+  def initialize(@repo : Repo, @n : Int32)
+    @db = Database.new
+    @conf = Config.new
+    @alt = Config.new
+  end
+
+  def ivars
+    @db.query
+    @repo.save
+  end
+
+  def getter_call
+    conf.reload
+  end
+
+  def getter_ivar
+    @alt.reload
+  end
+
+  def self_getter
+    self.alt.reload
+  end
+
+  def untyped
+    @n.query
+    @other.save
+  end
+
+  def shadow(conf)
+    conf.reload
+  end
+end
+
+class Sub < Svc
+  def inherited
+    @db.query
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links a call on an instance variable a field, getter or initialize parameter types', () => {
+    expect(out(cg, find(cg, 'Svc::ivars'), 'calls')).toEqual(['Database::query@2', 'Repo::save@14']);
+    expect(out(cg, find(cg, 'Svc::getter_ivar'), 'calls')).toEqual(['Config::reload@8']);
+    expect(out(cg, find(cg, 'Sub::inherited'), 'calls')).toEqual(['Database::query@2']);
+  });
+
+  it('links a call on a getter by its declared type, unless the method binds the name', () => {
+    expect(out(cg, find(cg, 'Svc::getter_call'), 'calls')).toEqual(['Config::reload@8']);
+    // `self.alt` itself calls the getter.
+    expect(out(cg, find(cg, 'Svc::self_getter'), 'calls')).toEqual(['Config::reload@8', 'Svc::alt@22']);
+    expect(out(cg, find(cg, 'Svc::shadow'), 'calls')).toEqual([]);
+  });
+
+  it('links nothing on an instance variable of a library type or none declared', () => {
+    expect(out(cg, find(cg, 'Svc::untyped'), 'calls')).toEqual([]);
+  });
+});
+
+describe('Crystal call on what a namespaced .new made (CV5)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/made.cr': `module A
+  class Store
+    def save
+      1
+    end
+  end
+
+  def self.local
+    Store.new.save
+    B::Store.new(1).save
+  end
+end
+
+module B
+  class Store
+    def save
+      2
+    end
+  end
+end
+
+module Http
+  class Client
+    def get
+      3
+    end
+  end
+end
+
+class Box(T)
+  def put
+    4
+  end
+end
+
+def made
+  A::Store.new.save
+  HTTP::Client.new.get
+  Box(Int32).new.put
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links the method of the class the whole path names, or nothing the project declares', () => {
+    expect(out(cg, find(cg, 'made'), 'calls')).toEqual(['A::Store::save@3', 'Box::put@31']);
+    expect(out(cg, find(cg, 'A::local'), 'calls')).toEqual(['A::Store::save@3', 'B::Store::save@16']);
+  });
+});
+
 describe('Crystal bare calls outside an instance scope (CV2)', () => {
   let cg: CodeGraph;
   let root: string;
@@ -428,6 +666,80 @@ end
   });
 });
 
+describe('Crystal class-method lookup walks the ancestors\' self methods (CV4)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/cls.cr': `class Base
+  def self.build
+    1
+  end
+end
+
+class Child < Base
+  def build
+    2
+  end
+end
+
+class Only
+  def make
+    3
+  end
+end
+
+class Config
+  getter name = "n"
+end
+
+module Mixin
+  def mixed
+    4
+  end
+end
+
+class Ext
+  extend Mixin
+end
+
+module Single
+  extend self
+
+  def helper
+    5
+  end
+end
+
+module A
+  class Store
+    def self.build
+      6
+    end
+  end
+end
+
+def go
+  Child.build
+  Only.make
+  Config.name
+  Ext.mixed
+  Single.helper
+  A::Store.build
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links an inherited or extended class method, never an instance method or getter', () => {
+    expect(out(cg, find(cg, 'go'), 'calls')).toEqual(['A::Store::build@43', 'Base::build@2', 'Mixin::mixed@24', 'Single::helper@36']);
+  });
+});
+
 describe('Crystal mixin with nested generic arguments (CV6)', () => {
   let cg: CodeGraph;
   let root: string;
@@ -467,5 +779,50 @@ end
 
   it('keeps a module mixed in with nested generic arguments', () => {
     expect(out(cg, find(cg, 'Users::run'), 'calls')).toEqual(['Plain::plain@8', 'Repo::save@2']);
+  });
+});
+
+describe('Crystal type annotations that name no instance of a class (CV7)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/w.cr': `class Logger
+  def log
+    1
+  end
+end
+
+class W
+  def cls(k : Logger.class)
+    k.log
+  end
+
+  def str
+    puts "w : Logger"
+    w.log
+  end
+
+  def callback(cb : Logger ->)
+    cb.log
+  end
+
+  def ok(w : Logger)
+    w.log
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links nothing on a metaclass, a string\'s text or a proc type, and the instance method on a plain type', () => {
+    expect(out(cg, find(cg, 'W::cls'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'W::str'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'W::callback'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'W::ok'), 'calls')).toEqual(['Logger::log@2']);
   });
 });

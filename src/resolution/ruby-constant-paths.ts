@@ -148,7 +148,7 @@ function isNamespaced(m: RegExpExecArray): boolean {
  * runs with count: production code sees no test suite's, and a test no other
  * suite's (isRubyDeclarationVisible).
  */
-function constantsNamed(path: string, absolute: boolean, ref: UnresolvedRef, context: ResolutionContext): Node[] {
+export function constantsNamed(path: string, absolute: boolean, ref: UnresolvedRef, context: ResolutionContext): Node[] {
   let prefix = absolute ? '' : lexicalScope(ref, context);
   for (;;) {
     const qn = prefix ? `${prefix}::${path}` : path;
@@ -168,7 +168,7 @@ function lexicalScope(ref: UnresolvedRef, context: ResolutionContext): string {
 }
 
 /** The innermost class or module around `ref`, if any. */
-function innermostNamespace(ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
+export function innermostNamespace(ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
   let inner: Node | undefined;
   for (const n of nodesAroundLine(context, ref.filePath, ref.line)) {
     if (!(ref.language === 'crystal' ? CRYSTAL_NAMESPACE_KINDS : NAMESPACE_KINDS).has(n.kind) || n.language !== ref.language ||

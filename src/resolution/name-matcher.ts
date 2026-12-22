@@ -10693,6 +10693,21 @@ export function crystalClassSide(qn: string, context: ResolutionContext, from: s
 }
 
 /**
+ * The method a Crystal call on the type `qn` reaches (crystalClassSide), its
+ * own first: null when no class-side method of the name is found, an
+ * instance method or an instance getter of the type never being one.
+ */
+export function crystalClassMethodOf(qn: string, name: string, context: ResolutionContext, from: string): { node: Node; own: boolean } | null {
+  for (const side of crystalClassSide(qn, context, from)) {
+    // A `class_getter` is a class-side method as a `def self.` is.
+    const methods = rubyMethodsOf(side.owner, name, context, from, 'crystal')
+      .filter((n) => (n.isStatic === true) === side.isStatic);
+    if (methods.length > 0) return { node: methods.find((n) => n.filePath === from) ?? methods[0]!, own: side.owner === qn };
+  }
+  return null;
+}
+
+/**
  * A Ruby class's qualified name, those of its superclasses, and of every
  * module mixed into any of them, in the order Ruby looks a method up. For
  * what an instance answers (`instance`), a module the class `extend`s is
@@ -10756,14 +10771,16 @@ const RUBY_METHOD_OWNERS = new WeakMap<ResolutionContext, Map<string, Map<string
  * `from` runs with when given. A walk up a class's ancestors asks this of
  * each one, for each method name.
  */
-export function rubyMethodsOf(owner: string, name: string, context: ResolutionContext, from?: string): Node[] {
+export function rubyMethodsOf(owner: string, name: string, context: ResolutionContext, from?: string, language = 'ruby'): Node[] {
   let memo = RUBY_METHOD_OWNERS.get(context);
   if (!memo) RUBY_METHOD_OWNERS.set(context, (memo = new Map()));
-  let owners = memo.get(name);
+  // A Crystal type's getters and properties are methods of it too.
+  const key = language === 'ruby' ? name : `${language}\0${name}`;
+  let owners = memo.get(key);
   if (!owners) {
-    memo.set(name, (owners = new Map()));
+    memo.set(key, (owners = new Map()));
     for (const n of context.getNodesByName(name)) {
-      if (n.kind !== 'method' || n.language !== 'ruby') continue;
+      if (n.language !== language || !(language === 'ruby' ? n.kind === 'method' : definesMethod(n))) continue;
       const at = n.qualifiedName.lastIndexOf('::');
       if (at < 0) continue;
       const of = n.qualifiedName.slice(0, at);
@@ -26605,15 +26622,6 @@ function buildLocalReceiverTypePatterns(language: Language, r: string): RegExp[]
     case 'ruby':
       return [
         new RegExp(`\\b${r}\\b\\s*=\\s*([A-Z][\\w:]*)\\.new\\b`), // lg = Logger.new
-      ];
-    case 'crystal':
-      return [
-        new RegExp(`\\b${r}\\b\\s*=\\s*([A-Z][\\w:]*)(?:\\([^()]*\\))?\\.new\\b`), // lg = Logger.new / Box(Int32).new
-        // A typed local or parameter, `lg : Logger` / `def use(lg : Logger)`.
-        // Crystal requires the space before the colon there; `lg: Logger` is
-        // a named argument, whose value is no type, and `ok ? lg : Logger`
-        // a ternary's branches.
-        new RegExp(`(?<!\\?\\s*)\\b${r}\\s+:\\s+([A-Z][\\w:]*)`),
       ];
     case 'scala':
       return [
