@@ -184,55 +184,34 @@ describe('Tcl calls link the proc Tcl runs', () => {
     expect(await edges(200)).toBe(200);
   });
 
-  it('Q2/U6: what a namespace imports in the same file follows its own procs', async () => {
-    const graph = await index({
-      'lib.tcl': 'namespace eval ::lib {\n    namespace export helper other\n    proc helper {} { return 1 }\n    proc other {} { return 2 }\n}\nnamespace eval ::msgcat {\n    namespace export mc\n    proc mc {s} { return $s }\n}\n',
-      'app.tcl': [
-        'namespace eval ::app {',
-        '    namespace import ::lib::*',
-        '    namespace import ::msgcat::mc',
-        '    proc run {} {',
-        '        helper',
-        '        other',
-        '        mc hi',
-        '    }',
-        '    proc other {} { return 3 }',
-        '}',
-        '',
-      ].join('\n'),
-    });
-    expect(callees(graph, 'app.tcl', 'run')).toEqual(['app.tcl:::app::other', 'lib.tcl:::lib::helper', 'lib.tcl:::msgcat::mc']);
-  });
-
   /** What `run` in `app.tcl` links when `lib.tcl` holds `lib` and `::app` holds `app`. */
-  async function imported(lib: string, app: string): Promise<string[]> {
-    return callees(await index({ 'lib.tcl': `namespace eval ::lib {\n${lib}\n}\nnamespace eval ::lib2 {\n    namespace export *\n    proc m {} {}\n}\n`, 'app.tcl': `namespace eval ::app {\n${app}\n    proc run {} { m }\n}\n` }), 'app.tcl', 'run');
+  async function imported(app: string, extra = ''): Promise<string[]> {
+    const lib = (n: string): string => `namespace eval ${n} {\n    namespace export *\n    proc m {} {}\n}\n`;
+    return callees(await index({ 'lib.tcl': lib('::lib') + lib('::lib2'), 'app.tcl': `${extra}namespace eval ::app {\n${app}\n    proc run {} { m }\n}\n` }), 'app.tcl', 'run');
   }
 
-  it('RF-1: an import brings only what its namespace exports', async () => {
-    expect(await imported('proc m {} {}', 'namespace import ::lib::*')).toEqual([]);
-    expect(await imported('namespace export other\nproc m {} {}', 'namespace import ::lib::m')).toEqual([]);
-    expect(await imported('namespace export m*\nproc m {} {}', 'namespace import ::lib::*')).toEqual(['lib.tcl:::lib::m']);
-    // Not exported here: what follows it may be what runs, or not, if the export is written elsewhere.
-    expect(await imported('proc m {} {}', 'namespace import ::lib::*\nnamespace import ::lib2::*')).toEqual([]);
+  it('Q2/U6/R6-2: a command an import brings is never linked: which one depends on what ran', async () => {
+    expect(await imported('namespace import ::lib::*')).toEqual([]);
+    expect(await imported('namespace import ::lib::m')).toEqual([]);
+    expect(await imported('if {$x} { namespace import ::lib::* } else { namespace import ::lib2::* }')).toEqual([]);
   });
 
-  it('SK5-5: `-force` replaces the namespace\'s own proc or an earlier import, so a name both define links nothing', async () => {
-    const lib = 'namespace export *\nproc m {} {}';
-    expect(await imported(lib, 'proc m {} {}\nnamespace import -force ::lib::*')).toEqual([]);
-    expect(await imported(lib, 'namespace import ::lib::m\nnamespace import -force ::lib2::m')).toEqual([]);
-    expect(await imported(lib, 'namespace import -force ::lib::m')).toEqual(['lib.tcl:::lib::m']);
-    expect(await imported(lib, 'proc m {} {}\nnamespace import ::lib::*')).toEqual(['app.tcl:::app::m']);
+  it('a namespace\'s own proc is linked beside an import that can\'t replace it', async () => {
+    expect(await imported('namespace import ::lib::*\nproc m {} {}')).toEqual(['app.tcl:::app::m']);
+    expect(await imported('proc m {} {}\nnamespace import ::lib::m')).toEqual(['app.tcl:::app::m']);
+    expect(await imported('proc m {} {}\nnamespace import -force ::other::*')).toEqual(['app.tcl:::app::m']);
   });
 
-  it('D1: an import written above the definition or the export it needs brings nothing certain', async () => {
-    const lib = 'namespace eval ::l {\n    namespace export m\n    proc m {} {}\n}\n';
-    const use = 'namespace eval ::app {\n    namespace import ::l::*\n    proc run {} { m }\n}\n';
-    expect(callees(await index({ 'a.tcl': lib + use }), 'a.tcl', 'run')).toEqual(['a.tcl:::l::m']);
-    expect(callees(await index({ 'a.tcl': use + lib }), 'a.tcl', 'run')).toEqual([]);
+  it('SK5-5/SK6-4/SK6-5/R6-3: `-force`, wherever it is written and however often the name was imported, may replace the namespace\'s own proc', async () => {
+    expect(await imported('proc m {} {}\nnamespace import -force ::lib::*')).toEqual([]);
+    expect(await imported('namespace import ::lib::m\nproc m {} {}\nnamespace import -force ::lib::m')).toEqual([]);
+    expect(await imported('namespace import ::lib::m\nproc m {} {}\nnamespace import -force ::lib2::m')).toEqual([]);
+    expect(await imported('proc m {} {}', 'proc setup {} { namespace eval ::app { namespace import -force ::lib::m } }\n')).toEqual([]);
+    const graph = await index({ 'a.tcl': 'namespace eval ::l { proc log {} {} }\nnamespace eval ::app { proc log {} {} }\nproc setup {} { namespace eval ::app { namespace import -force ::l::log } }\nsetup\nnamespace eval ::app { log }\n' });
+    expect(callees(graph, 'a.tcl', '<file>')).toEqual(['a.tcl:setup']);
   });
 
-  it('RF-2: a file-scope call above its file\'s definition links it only when no other file defines the name', async () => {
+    it('RF-2: a file-scope call above its file\'s definition links it only when no other file defines the name', async () => {
     const graph = await index({ 'a.tcl': 'm\nproc m {} {}\nn\nproc n {} {}\n', 'b.tcl': 'proc m {} {}\n' });
     expect(callees(graph, 'a.tcl', '<file>')).toEqual(['a.tcl:n']);
   });
@@ -245,23 +224,38 @@ describe('Tcl calls link the proc Tcl runs', () => {
     expect(lines(await index({ 'a.tcl': app, 'b.tcl': 'proc m {} {}\n' }))).toEqual([4]);
   });
 
-  it('RF-5: of several definitions in one other file, the last; a callback at file scope runs the last in its own', async () => {
-    const graph = await index({ 'lib.tcl': 'proc m {} { return 1 }\nproc m {} { return 2 }\n', 'a.tcl': 'proc run {} { m }\n', 'c.tcl': 'proc k {} { return 1 }\nafter 0 {k}\nproc k {} { return 2 }\n' });
-    expect(calledAt(graph, 'a.tcl', 'run')).toEqual(['lib.tcl:m:2']);
-    expect(graph.getCallees(graph.getNodesInFile('c.tcl').find((n) => n.kind === 'file')!.id).filter((c) => c.edge.kind === 'calls').map((c) => c.node.startLine)).toEqual([3]);
+  it('SK6-1: of several definitions in one other file, none: a branch or another proc may have made either', async () => {
+    const graph = await index({
+      'lib.tcl': 'if {$x11} { proc sel {} { return 1 } } else { proc sel {} { return 2 } }\nproc k {} {}\nproc debug_on {} { proc k {} {} }\nproc one {} {}\n',
+      'a.tcl': 'proc run {} { sel ; k ; one }\n',
+    });
+    expect(callees(graph, 'a.tcl', 'run')).toEqual(['lib.tcl:one']);
   });
 
-  it('D4: `source` links the file beside it, or the only one of that path; `package require` links no proc or variable', async () => {
+  it('SK6-2: at file scope a sort\'s comparison and a coroutine run now, a callback once the file is read', async () => {
+    const at = async (call: string): Promise<number[]> => {
+      const graph = await index({ 'c.tcl': `proc k {a b} { return 1 }\n${call}\nproc k {a b} { return 2 }\n` });
+      return graph.getCallees(graph.getNodesInFile('c.tcl').find((n) => n.kind === 'file')!.id).filter((c) => c.edge.kind === 'calls').map((c) => c.node.startLine);
+    };
+    expect(await at('set x [lsort -command k {b a}]')).toEqual([1]);
+    expect(await at('coroutine c k 1 2')).toEqual([1]);
+    expect(await at('after 0 {k 1 2}')).toEqual([3]);
+  });
+
+    it('D4: `source` links the file beside it, or the only one of that path; `package require` links no proc or variable', async () => {
     const graph = await index({
       'a/main.tcl': 'source utils.tcl\nsource only.tcl\npackage require http\nsource missing.tcl\n',
       'a/utils.tcl': 'proc u {} {}\n', 'b/utils.tcl': 'proc u {} {}\n', 'b/only.tcl': 'proc http {} {}\nset missing 1\n',
-      'c/main.tcl': 'source utils.tcl\n',
+      'c/main.tcl': 'source utils.tcl\nsource /b/only.tcl\n',
+      'main.tcl': 'source /b/only.tcl\n',
     });
     const sourced = (file: string): string[] => graph.getNodesInFile(file)
       .flatMap((n) => graph.getOutgoingEdges(n.id)).filter((e) => e.kind === 'imports')
       .map((e) => graph.getNode(e.target)!).filter((n) => n.kind !== 'import').map((n) => `${n.kind} ${n.filePath}`).sort();
     expect(sourced('a/main.tcl')).toEqual(['file a/utils.tcl', 'file b/only.tcl']);
+    // SK6-8: an absolute path is no file of the project.
     expect(sourced('c/main.tcl')).toEqual([]);
+    expect(sourced('main.tcl')).toEqual([]);
   });
 
   it('Q2: `namespace import ::tcltest::*` leaves a global call on its global proc', async () => {
@@ -336,7 +330,7 @@ describe('U1: a Tcl sync leaves what a full index builds', () => {
       { 'g.tcl': 'proc main {} {}\nproc helper {} {}\nnamespace eval ::lib { namespace export util ; proc util {} {} }\n' },
     );
     expect(r.synced).toEqual(r.full);
-    expect(r.synced.filter((e) => e.startsWith('calls ')).length).toBe(4);
+    expect(r.synced.filter((e) => e.startsWith('calls ')).length).toBe(2);
     expect(r.syncedRefs).toEqual(r.fullRefs);
   });
 
@@ -398,18 +392,28 @@ describe('U1: a Tcl sync leaves what a full index builds', () => {
     expect(r.syncedRefs).toEqual(r.fullRefs);
   });
 
-  it('an export added, and one removed, in the library\'s file', async () => {
-    const lib = (x: string): string => `namespace eval ::lib { ${x} ; proc helper {} {} }\n`;
-    const added = await syncEdit({ 'app.tcl': caller, 'lib.tcl': lib('set a 1') }, { 'lib.tcl': lib('namespace export helper') });
-    expect(added.synced).toEqual(added.full);
-    expect(added.synced.some((e) => e.includes('-> method lib.tcl:::lib::helper'))).toBe(true);
-    const removed = await syncEdit({ 'app.tcl': caller, 'lib.tcl': lib('namespace export helper') }, { 'lib.tcl': lib('set a 1') });
-    expect(removed.synced).toEqual(removed.full);
-    expect(removed.syncedRefs).toEqual(removed.fullRefs);
-    expect(removed.synced.some((e) => e.includes('-> method lib.tcl:::lib::helper') && e.startsWith('calls'))).toBe(false);
+  it('SK6-3: two definitions of a name swapped in another file, and one of them removed', async () => {
+    const files: Files = { 'a.tcl': 'proc run {} { m 1 }\n', 'lib.tcl': 'proc m {a} {}\nproc m {a b} {}\n' };
+    const swapped = await syncEdit(files, { 'lib.tcl': 'proc m {a b} {}\nproc m {a} {}\n' });
+    expect(swapped.synced).toEqual(swapped.full);
+    expect(swapped.syncedRefs).toEqual(swapped.fullRefs);
+    const single = await syncEdit(files, { 'lib.tcl': 'proc m {a b} {}\n' });
+    expect(single.synced).toEqual(single.full);
+    expect(single.synced.filter((e) => e.startsWith('calls ')).length).toBe(1);
   });
 
-  it('a second file of the name a `source` links, added and removed', async () => {
+  it('a proc a forced import names, added to and removed from the library\'s file', async () => {
+    const app = 'namespace eval ::app {\n    proc f {} {}\n    namespace import -force ::lib::*\n    proc run {} { f }\n}\n';
+    const lib = (p: string): string => `namespace eval ::lib { proc ${p} {} {} }\n`;
+    const added = await syncEdit({ 'app.tcl': app, 'lib.tcl': lib('g') }, { 'lib.tcl': lib('f') });
+    expect(added.synced).toEqual(added.full);
+    expect(added.synced.some((e) => e.startsWith('calls '))).toBe(false);
+    const removed = await syncEdit({ 'app.tcl': app, 'lib.tcl': lib('f') }, { 'lib.tcl': lib('g') });
+    expect(removed.synced).toEqual(removed.full);
+    expect(removed.synced.some((e) => e.startsWith('calls '))).toBe(true);
+  });
+
+    it('a second file of the name a `source` links, added and removed', async () => {
     const files: Files = { 'main.tcl': 'source only.tcl\n', 'b/only.tcl': 'set x 1\n' };
     const added = await syncEdit(files, { 'c/only.tcl': 'set y 1\n' });
     expect(added.synced).toEqual(added.full);

@@ -2,7 +2,7 @@ import * as path from 'path';
 import type { Edge, ExtractionResult, Node, NodeKind, UnresolvedReference } from '../../types';
 import type { LanguageExtractor } from '../tree-sitter-types';
 import { NodeIdAllocator, cleanCommentMarkers } from '../tree-sitter-helpers';
-import { TCL_ANY_KEY, TCL_CHAIN_MARK, writeTclLookup, type TclLookup } from '../tcl-chain';
+import { TCL_ANY_KEY, TCL_CHAIN_MARK, writeTclLookup } from '../tcl-chain';
 import { TclLexer, type TclCommand, type TclScript, type TclWord } from '../tcl-lexer';
 import { logDebug } from '../../errors';
 
@@ -19,23 +19,23 @@ import { logDebug } from '../../errors';
 // `helper`. So the whole file is read here, by one walker, which reads a
 // braced word as a script only where one runs (a proc or `namespace eval`
 // body, a branch or loop body, a switch arm, `catch`, `try`, `eval`,
-// `time`, `uplevel`, a tcltest body, a callback), only its `[...]` in an expression
-// (`expr`, a condition, `for`'s test, `subst`), and nothing in any other
-// braced word. A bare word where a script goes is a script of one command
+// `time`, `uplevel`, a tcltest body, a callback), only its `[...]` in an
+// expression (`expr`, a condition, `for`'s test, `subst`), and nothing in any
+// other braced word. A bare word where a script goes is a script of one command
 // (`if {$x} usage`, `catch cleanup`).
 //
-// Each call carries the names Tcl looks the command up by, in order (see
-// ../tcl-chain.ts): the walker knows the namespace the call runs in, and what
-// the file imports into it.
+// Each call carries the one name it may link, and the names of what may stand
+// in its place (see ../tcl-chain.ts): the walker knows the namespace the call
+// runs in, and what the file imports into it.
 //
 // Known limits, silent by design (no node, no reference): snit/itcl/TclOO class
 // and type bodies, `interp eval`, `apply`, `trace`, `dict for/map/with/update`
 // bodies, `namespace code/inscope`, `rename`, `interp alias`, `$obj method`,
-// anything under `namespace eval $dynamic`, a proc whose name is quoted,
+// a relative name under `namespace eval $dynamic`, a proc whose name is quoted,
 // braced or computed, a builtin another file redefines (a user `proc update`,
 // `load` or `time` in `lib.tcl` gets no edge from a call in `main.tcl`:
-// docs/grammars/tree-sitter-tcl.md), an import or `namespace path` written in
-// another file, a relative name in an `uplevel` script (it runs in the
+// docs/grammars/tree-sitter-tcl.md), a command reached through a
+// `namespace import` or `namespace path`, a relative name in an `uplevel` script (it runs in the
 // caller's namespace, not known here; `uplevel #0` runs in the global one),
 // and a script built as a string or with `list` (`namespace eval a [list proc
 // f …]`).
@@ -73,52 +73,43 @@ const PLAIN_NAME = /^[\p{L}\p{N}_:.\-+!@%&*~<>=?/|,^'#]+$/u;
 /** A name that is no command: a number, a Tk widget path (`.b`), an option (`-x`), a colour or a comment (`#fff`). */
 const NOT_A_COMMAND = /^[0-9.#-]/;
 
-/** Where in the file something takes effect: its offset, or Infinity in code that runs later (a proc body, a callback). */
+/** Where in the file something may be in force from: its offset, or -1 in code that may run at any time (a proc body, a callback). */
 type Position = number;
 
-/** A `namespace import` pattern, made absolute. */
+/** One `namespace import`: what it names, made absolute; `source` null when that can't be read (`${lib}::*`). */
 interface ImportFact {
-  ns: string;
-  name: string;
+  source: { ns: string; name: string } | null;
   force: boolean;
   at: Position;
 }
 
-/** What a namespace exports, from its last `namespace export -clear` on: names, and the patterns followed. */
-interface ExportFacts {
-  exact: Map<string, Position>;
-  globs: { pattern: RegExp; at: Position }[];
-}
-
 /** What one file says about its namespaces, read before its calls are. */
 interface FileFacts {
-  /** The procs it defines, by key (global `f`, namespaced `::a::f`), and where each is first defined. */
-  procs: Map<string, Position>;
-  /** Per namespace ('' = global), what it imports, in order. */
-  imports: Map<string, ImportFact[]>;
-  /** Per namespace, what it exports. */
-  exports: Map<string, ExportFacts>;
+  /** The procs it defines, by key: global `f`, namespaced `::a::f`. */
+  procs: Set<string>;
+  /** Per namespace ('' = global, null = one not known), what it imports. */
+  imports: Map<string | null, ImportFact[]>;
   /** The namespaces it gives a `namespace path`. */
   paths: Set<string>;
 }
 
-/** Where a word is read. `ns` null: a namespace only known at run time (silent). */
+/**
+ * Where a word is read. `ns` null: a namespace only known at run time (an
+ * `uplevel` script's, `namespace eval $ns`), where only an absolute name says
+ * which command it is.
+ */
 interface Scope {
   ns: string | null;
   /** In a proc body or a callback: code that runs later, whose `set` is no file symbol. */
   deferred: boolean;
-  /** In an `uplevel` script: `ns` is where it is written, not where it runs, so a relative name links nothing. */
-  elsewhere?: boolean;
 }
 
 /**
- * How many pattern imports (`namespace import ::lib::*`) of one namespace a
- * call is looked up through, in file order (and how many `namespace export`
- * patterns a name is matched against). Each is matched against each name
- * the namespace calls and each match recorded on the call, so without a
- * bound P patterns and N names cost P*N (V3-2). The Tcl 8.6 library and Tk 9
- * write at most four import lines in a file; a pattern past the bound is not
- * followed, may bring any name, and so ends the lookup there; it is logged.
+ * How many imports of one namespace a call's name is matched against, and how
+ * many exact ones of a name are kept. Each match is recorded on the call, so
+ * without a bound P patterns and N names cost P*N (V3-2). The Tcl 8.6 library
+ * and Tk 9 write at most four import lines in a file; one past the bound may
+ * bring any name. It is logged.
  */
 export const TCL_PATTERN_IMPORT_CAP = 8;
 
@@ -138,62 +129,58 @@ function keyIn(ns: string, name: string): string {
 /**
  * A command name written in namespace `ns`, made absolute: its namespace ('' for
  * the global one) and its last segment. A leading `::` starts at the root; any
- * other name is relative to `ns`. Null for an empty segment.
+ * other name is relative to `ns`. Null for an empty segment, and for a
+ * relative name in a namespace not known.
  */
-function qualify(ns: string, written: string): { ns: string; name: string } | null {
+function qualify(ns: string | null, written: string): { ns: string; name: string } | null {
   const parts = segments(written);
   const absolute = parts[0] === '';
   const own = parts.slice(absolute ? 1 : 0);
   const name = own.pop();
-  if (!name || own.some((p) => p === '')) return null;
-  const path = [...(absolute || ns === '' ? [] : segments(ns).slice(1)), ...own];
+  if (!name || own.some((p) => p === '') || (!absolute && ns === null)) return null;
+  const path = [...(absolute || !ns ? [] : segments(ns).slice(1)), ...own];
   return { ns: path.length > 0 ? `::${path.join('::')}` : '', name };
 }
 
-/** A namespace name written in `ns`, made absolute ('' = global); null for an empty segment. */
-function qualifyNamespace(ns: string, written: string): string | null {
+/** A namespace name written in `ns`, made absolute ('' = global); null for an empty segment, and as `qualify`. */
+function qualifyNamespace(ns: string | null, written: string): string | null {
   const parts = segments(written);
   const absolute = parts[0] === '';
   const own = parts.slice(absolute ? 1 : 0);
   if (own.length > 0 && own[own.length - 1] === '') own.pop(); // `a::`
-  if (own.some((p) => p === '')) return null;
-  const path = [...(absolute || ns === '' ? [] : segments(ns).slice(1)), ...own];
+  if (own.some((p) => p === '') || (!absolute && ns === null)) return null;
+  const path = [...(absolute || !ns ? [] : segments(ns).slice(1)), ...own];
   return path.length > 0 ? `::${path.join('::')}` : '';
 }
 
-/** A Tcl glob pattern (`*`, `?`, `[chars]`) as a regular expression. */
+/** A glob pattern of `*` and `?` as a regular expression. */
 function globRegExp(glob: string): RegExp {
-  let re = '';
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i]!;
-    if (c === '*') re += '.*';
-    else if (c === '?') re += '.';
-    else if (c === '[' && glob.indexOf(']', i + 1) > i) {
-      const close = glob.indexOf(']', i + 1);
-      re += `[${glob.slice(i + 1, close).replace(/[\\\]^]/g, '\\$&')}]`;
-      i = close;
-    } else if (c === '\\' && i + 1 < glob.length) re += glob[++i]!.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-    else re += c.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-  }
-  return new RegExp(`^${re}$`);
+  return new RegExp(`^${glob.replace(/[.+^${}()|[\]\\/]/g, '\\$&').replace(/\*+/g, '.*').replace(/\?/g, '.')}$`);
 }
 
 /** How many scripts deep the walker reads (a body in a body …); deeper, a script runs nothing. */
 const MAX_WALK_DEPTH = 200;
 
-/** A namespace's imports, indexed once: each exact name's, and the patterns, each with its place in the file's order. */
-interface ImportIndex {
-  /** The first exact import of a name; `unsure` when another brings the name from elsewhere. */
-  exact: Map<string, { order: number; fact: ImportFact; unsure: boolean }>;
-  patterns: { order: number; fact: ImportFact; pattern: RegExp }[];
-  /** The first pattern past the bound, and whether any there is forced. */
-  dropped: { order: number; force: boolean } | null;
+/** What may stand in the place of a namespace's own proc, and from where in the file. */
+interface StandIn {
+  key: string;
+  force: boolean;
+  at: Position;
 }
 
-/** A name of a call's chain, and where the import that brings it takes effect (its own: always). */
-interface ChainEntry {
-  lookup: TclLookup;
-  at: Position;
+/** A namespace's imports, indexed once: by the exact name imported, and the patterns. */
+interface ImportIndex {
+  exact: Map<string, StandIn[]>;
+  patterns: { ns: string; pattern: RegExp; written: string; force: boolean; at: Position }[];
+  /** Those that may bring any name: not readable, or past the bound. */
+  any: StandIn[];
+}
+
+/** Adds `item`, or, where one that says the same is kept, only where it may be in force from. */
+function keepEarliest<T extends { force: boolean; at: Position }>(list: T[], item: T, same: (kept: T) => boolean): void {
+  const kept = list.find((k) => k.force === item.force && same(k));
+  if (kept) kept.at = Math.min(kept.at, item.at);
+  else list.push(item);
 }
 
 /** What a file's reading produces: its nodes, edges and references, and the stack of the node each is made from. */
@@ -246,9 +233,11 @@ class TclOutput {
  * file scope and in every body alike.
  */
 class TclWalker {
-  readonly collected: FileFacts = { procs: new Map(), imports: new Map(), exports: new Map(), paths: new Set() };
-  private importIndexes = new Map<string, ImportIndex>();
-  private chains = new Map<string, ChainEntry[] | null>();
+  readonly collected: FileFacts = { procs: new Set(), imports: new Map(), paths: new Set() };
+  private importIndexes = new Map<string | null, ImportIndex>();
+  private standIns = new Map<string, StandIn[]>();
+  /** Where the command being read has its first `{*}` word: how many words that is, and so what those after it are, is not known. */
+  private expandedAt = Infinity;
   /** The file-scope arrays made a symbol, by namespace and name. */
   private readonly arrays = new Set<string>();
   private depth = 0;
@@ -261,7 +250,7 @@ class TclWalker {
 
   /** A script's commands, in order. */
   walkScript(script: TclScript, scope: Scope): void {
-    if (scope.ns === null || this.depth >= MAX_WALK_DEPTH) return;
+    if (this.depth >= MAX_WALK_DEPTH) return;
     this.depth++;
     try {
       for (const cmd of script.commands) {
@@ -317,7 +306,7 @@ class TclWalker {
   private scriptWord(w: TclWord | undefined, scope: Scope, runsIn: Scope = scope): void {
     if (!w) return;
     if (w.kind === 'braced' && !w.expand) return this.walkScript(this.lexer.bracedScript(w), runsIn);
-    this.namedCommand(w, runsIn);
+    if (w.start < this.expandedAt) this.namedCommand(w, runsIn);
     this.subs(w, scope);
   }
 
@@ -325,13 +314,14 @@ class TclWalker {
   private scriptWords(words: TclWord[], scope: Scope, runsIn: Scope = scope): void {
     if (words.length === 1) return this.scriptWord(words[0], scope, runsIn);
     if (words[0]) this.namedCommand(words[0], runsIn);
+    if (this.commandName(words[0])?.replace(/^::/, '') === 'namespace' && this.literal(words[1]) === 'import') this.importPatterns(words.slice(2), runsIn);
     this.dataWords(words, scope);
   }
 
   /** The command a plain word names, called in `runsIn`; a builtin, or a word that names none, is no call. */
   private namedCommand(w: TclWord, runsIn: Scope): void {
     const name = this.commandName(w);
-    if (name === null || runsIn.ns === null || !PLAIN_NAME.test(name) || NOT_A_COMMAND.test(name)) return;
+    if (name === null || !PLAIN_NAME.test(name) || NOT_A_COMMAND.test(name)) return;
     if (!this.isBuiltin(name, runsIn.ns)) this.call(name, w, runsIn);
   }
 
@@ -339,6 +329,13 @@ class TclWalker {
 
   /** One command, by its words. */
   private command(cmd: TclCommand, scope: Scope): void {
+    const around = this.expandedAt;
+    this.expandedAt = cmd.words.find((w) => w.expand)?.start ?? Infinity;
+    this.readCommand(cmd, scope);
+    this.expandedAt = around;
+  }
+
+  private readCommand(cmd: TclCommand, scope: Scope): void {
     const words = cmd.words;
     const head = words[0]!;
     const args = words.slice(1);
@@ -350,32 +347,32 @@ class TclWalker {
       this.subs(head, scope);
       return this.dataWords(args, scope);
     }
-    if (this.isBuiltin(name, scope.ns!)) {
+    if (this.isBuiltin(name, scope.ns)) {
       this.builtinCommand(name.replace(/^::/, ''), cmd, args, scope);
       return;
     }
-    if (name === 'test' && !this.defines(scope.ns!, 'test')) this.tcltest(args, scope);
+    if (name === 'test' && !this.defines(scope.ns, 'test')) this.tcltest(args, scope);
     else this.dataWords(args, scope);
     this.call(name, head, scope);
   }
 
   /** The procs this file defines: the first pass's, or what it has read so far while it runs. */
-  private get procs(): Map<string, Position> {
+  private get procs(): Set<string> {
     return (this.facts ?? this.collected).procs;
   }
 
   /** Whether this file defines command `name` in `ns` or in the global namespace. */
-  private defines(ns: string, name: string): boolean {
-    return this.procs.has(keyIn(ns, name)) || this.procs.has(name);
+  private defines(ns: string | null, name: string): boolean {
+    return this.procs.has(keyIn(ns ?? '', name)) || this.procs.has(name);
   }
 
   /** A builtin, unless the file defines a proc of that name where the call looks first. */
-  private isBuiltin(name: string, ns: string): boolean {
+  private isBuiltin(name: string, ns: string | null): boolean {
     const absolute = name.startsWith('::');
     const bare = absolute ? name.slice(2) : name;
     if (!TCL_BUILTINS.has(bare)) return false;
     if (bare.includes('::')) return !this.procs.has(`::${bare}`);
-    return !this.procs.has(keyIn(absolute ? '' : ns, bare));
+    return !this.procs.has(keyIn(absolute ? '' : ns ?? '', bare));
   }
 
   /** Arguments given as data: a braced one is read for nothing, any other for its substitutions; `-command X` is a callback. */
@@ -418,7 +415,6 @@ class TclWalker {
 
   private builtinCommand(name: string, cmd: TclCommand, words: TclWord[], scope: Scope): void {
     const global: Scope = { ns: '', deferred: true };
-    const here: Scope = { ns: scope.ns, deferred: true };
     switch (name) {
       case 'proc':
         return this.proc(cmd, words, scope);
@@ -475,15 +471,15 @@ class TclWalker {
         return this.callback(words[3]!, scope, global);
       case 'lsort':
       case 'lsearch':
-        // The comparison command runs in the namespace the sort is called from.
-        return this.dataWords(words, scope, here);
+        // The comparison command runs now, in the namespace the sort is called from.
+        return this.dataWords(words, scope, scope);
       case 'tailcall':
-        if (words[0]) this.callback(words[0], scope, here, false);
+        if (words[0]) this.callback(words[0], scope, scope, false);
         for (const w of words.slice(1)) this.subs(w, scope);
         return;
       case 'coroutine':
         this.subs(words[0], scope);
-        if (words[1]) this.callback(words[1], scope, here, false);
+        if (words[1]) this.callback(words[1], scope, scope, false);
         for (const w of words.slice(2)) this.subs(w, scope);
         return;
       case 'uplevel': {
@@ -492,7 +488,7 @@ class TclWalker {
         const leveled = words.length > 1 && level !== null && /^#?\d+$/.test(level);
         // A level given by a variable: which word starts the script is not known.
         if (words.length > 1 && !leveled && level === null) return this.dataWords(words, scope);
-        const runsIn: Scope = leveled && level === '#0' ? { ns: '', deferred: scope.deferred } : { ...scope, elsewhere: true };
+        const runsIn: Scope = { ns: leveled && level === '#0' ? '' : null, deferred: scope.deferred };
         return this.scriptWords(leveled ? words.slice(1) : words, scope, runsIn);
       }
       case 'eval':
@@ -531,17 +527,16 @@ class TclWalker {
     // `proc $name`, `proc ${ns}::f`, `proc "a b"`: no name known here.
     const written = this.plain(nameWord);
     if (written === null) return;
-    const q = qualify(scope.ns!, written);
+    const q = qualify(scope.ns, written);
     if (!q) return;
     const key = keyIn(q.ns, q.name);
-    if (!this.collected.procs.has(key)) this.collected.procs.set(key, this.positionOf(nameWord, scope));
+    this.collected.procs.add(key);
     let node: Node | undefined;
     if (this.facts) {
       node = this.addNode(q.ns === '' ? 'function' : 'method', q.name, cmd, {
         qualifiedName: key,
         signature: this.wordText(params),
         docstring: this.docstringOf(cmd),
-        isExported: this.exportedAt(q.ns, q.name) !== null,
       });
     }
     // A quoted body is substituted where the proc is defined.
@@ -553,76 +548,45 @@ class TclWalker {
   }
 
   private namespaceCommand(words: TclWord[], scope: Scope): void {
-    const ns = scope.ns!;
     switch (this.literal(words[0])) {
       case 'eval': {
         if (words.length < 3) return;
         const written = this.literal(words[1]);
-        // A relative namespace of one not known is not known either.
-        const known = written !== null && !/[$[\s]/.test(written) && (!scope.elsewhere || written.startsWith('::'));
-        const target = known ? qualifyNamespace(ns, written) : null;
-        // `namespace eval $ns {…}`: its name is read here; its body runs nowhere known.
-        if (target === null) return this.subs(words[1], scope);
+        // `namespace eval $ns {…}`, or a relative namespace of one not known: not known either.
+        const target = written !== null && !/[$[\s]/.test(written) ? qualifyNamespace(scope.ns, written) : null;
+        this.subs(words[1], scope);
         return this.scriptWords(words.slice(2), scope, { ns: target, deferred: scope.deferred });
       }
-      case 'import': {
-        const force = this.literal(words[1]) === '-force';
-        for (const w of words.slice(force ? 2 : 1)) {
-          const pattern = this.literal(w);
-          if (pattern === null || /[$[\s]/.test(pattern)) continue;
-          const q = qualify(ns, pattern);
-          if (!q || q.ns === '') continue;
-          const list = this.collected.imports.get(ns) ?? [];
-          list.push({ ...q, force, at: this.positionOf(w, scope) });
-          this.collected.imports.set(ns, list);
-        }
-        return;
-      }
+      case 'import':
+        this.importPatterns(words.slice(1), scope);
+        break;
       case 'path':
-        this.collected.paths.add(ns);
-        for (const w of words.slice(1)) this.subs(w, scope);
-        return;
-      case 'export':
-        for (const w of words.slice(1)) {
-          const pattern = this.literal(w);
-          if (pattern === null) this.subs(w, scope);
-          else this.exportPattern(ns, pattern, this.positionOf(w, scope));
-        }
-        return;
+        if (scope.ns !== null) this.collected.paths.add(scope.ns);
+        break;
       case 'code':
       case 'inscope':
         // A script run in a namespace only known at run time (known limit).
         return;
-      default:
-        for (const w of words) this.subs(w, scope);
     }
+    for (const w of words) this.subs(w, scope);
   }
 
-  /** Where what is written at `w` takes effect. */
-  private positionOf(w: TclWord, scope: Scope): Position {
-    return scope.deferred ? Infinity : w.start;
-  }
-
-  /** `namespace export` of one pattern into what `ns` exports; `-clear` drops what came before. */
-  private exportPattern(ns: string, pattern: string, at: Position): void {
-    let facts = this.collected.exports.get(ns);
-    if (!facts || pattern === '-clear') this.collected.exports.set(ns, (facts = { exact: new Map(), globs: [] }));
-    if (pattern === '-clear') return;
-    if (!/[*?[\\]/.test(pattern)) {
-      if (!facts.exact.has(pattern)) facts.exact.set(pattern, at);
-    } else if (facts.globs.length < TCL_PATTERN_IMPORT_CAP) facts.globs.push({ pattern: globRegExp(pattern), at });
-  }
-
-  /** Where this file first exports `name` from `ns`, null when it does not. */
-  private exportedAt(ns: string, name: string): Position | null {
-    const facts = this.facts!.exports.get(ns);
-    if (!facts) return null;
-    let at = facts.exact.get(name) ?? null;
-    for (const glob of facts.globs) {
-      tclWalkWork.importChecks++;
-      if (glob.pattern.test(name)) at = Math.min(at ?? Infinity, glob.at);
+  /** `namespace import ?-force? pattern …`, into `scope`'s namespace. */
+  private importPatterns(words: TclWord[], scope: Scope): void {
+    const first = this.literal(words[0]);
+    // `import {*}$args`, `import $opt ::a::*`: whether forced can't be read, so it may be.
+    const force = first === '-force' || words.some((w) => w.expand) || (first === null && words.length > 1);
+    const list = this.collected.imports.get(scope.ns) ?? [];
+    this.collected.imports.set(scope.ns, list);
+    const at = (w: TclWord): Position => (scope.deferred ? -1 : w.start);
+    for (const w of first === '-force' ? words.slice(1) : words) {
+      const written = this.literal(w);
+      const readable = written !== null && !/[$[\]\\\s]/.test(written);
+      const source = readable ? qualify(scope.ns, written) : null;
+      list.push({ source, force, at: at(w) });
+      // A relative pattern names a namespace of this one, or else of the global one.
+      if (source && scope.ns && !written!.startsWith('::')) list.push({ source: qualify('', written!), force, at: at(w) });
     }
-    return at;
   }
 
   private setCommand(cmd: TclCommand, words: TclWord[], scope: Scope): void {
@@ -630,7 +594,7 @@ class TclWalker {
     // A file-scope assignment is a symbol; a read (`set x`), or one in a proc
     // or a callback, is not.
     const [nameWord, valueWord] = words;
-    if (!this.facts || scope.deferred || !nameWord || !valueWord) return;
+    if (!this.facts || scope.deferred || scope.ns === null || !nameWord || !valueWord) return;
     if (nameWord.kind !== 'bare' || nameWord.expand) return;
     let name = this.lexer.content(nameWord);
     // `set colors(-frame) red`: an element of `colors`, whose elements are one symbol.
@@ -713,10 +677,13 @@ class TclWalker {
       arms = list;
     } else {
       arms = rest;
-      for (let k = 0; k < rest.length; k += 2) this.subs(rest[k], scope);
+      for (const w of rest) if (w.kind !== 'bare' || w.substitutes) this.subs(w, scope);
     }
-    // Every second word is a body; `-` falls through to the next one.
-    for (let k = 1; k < arms.length; k += 2) {
+    // Every second word is a body; `-` falls through to the next one. Past a
+    // `{*}` word, which are the bodies is not known.
+    if (words.slice(0, i + 1).some((w) => w.expand)) return;
+    const known = arms.findIndex((w) => w.expand);
+    for (let k = 1; k < (known < 0 ? arms.length : known); k += 2) {
       if (arms[k]!.kind !== 'quoted') this.scriptWord(arms[k], scope);
     }
   }
@@ -769,7 +736,7 @@ class TclWalker {
         }
       }
     }
-    if (prefix && PLAIN_NAME.test(name) && !NOT_A_COMMAND.test(name) && !this.isBuiltin(name, runsIn.ns!)) {
+    if (prefix && PLAIN_NAME.test(name) && !NOT_A_COMMAND.test(name) && !this.isBuiltin(name, runsIn.ns)) {
       this.call(name, prefix, runsIn);
     }
     this.subs(word, scope);
@@ -809,13 +776,23 @@ class TclWalker {
     });
   }
 
-  /** A call of command `name` from `scope`'s namespace, carrying the names Tcl looks it up by. */
+  /**
+   * A call of command `name` from `scope`'s namespace, carrying the one name
+   * it may link: an absolute name is that command; a relative one is under
+   * the namespace, and in one not known it is no call. The global namespace
+   * is never looked in from another (ruling R-A): whether another file
+   * imports or paths into it is not known here. After it, what may stand in
+   * its place, which is never linked (resolution/tcl-resolution.ts).
+   */
   private call(name: string, at: TclWord, scope: Scope): void {
-    if (!this.facts || scope.ns === null || (scope.elsewhere && !name.startsWith('::'))) return;
-    const chain = this.chain(name, scope.ns);
-    if (!chain) return;
-    // Read as the file is, a call sees only the imports above it.
-    const seen = scope.deferred ? chain : [...chain.filter((e) => e.at < at.start), ...this.meanwhile(name, scope.ns)];
+    if (!this.facts) return;
+    const q = qualify(scope.ns, name);
+    if (!q) return;
+    let others = this.standInsFor(q.ns, q.name);
+    if (!scope.deferred) {
+      // Read as the file is, a call sees only the imports above it, and its own proc may not be there yet.
+      others = [...others.filter((o) => o.at < at.start), ...this.meanwhile(name, scope.ns)];
+    }
     // Not in a proc body, but run later: a callback given at file scope.
     const later = scope.deferred && this.out.stack.length === 1;
     const { line, column } = this.lexer.position(at.at);
@@ -825,108 +802,84 @@ class TclWalker {
       referenceKind: 'calls',
       line,
       column,
-      candidates: [TCL_CHAIN_MARK, ...seen.map((e) => writeTclLookup(later ? { ...e.lookup, later } : e.lookup))],
+      candidates: [TCL_CHAIN_MARK, writeTclLookup({ key: keyIn(q.ns, q.name), later }), ...others.map(writeTclLookup)],
     });
   }
 
   /**
-   * The names command `name` is looked up by from namespace `ns`, in order
-   * (namespace(n), NAME RESOLUTION): an absolute name is that command; a
-   * relative qualified one is under `ns`; a simple name is `ns`'s own, then
-   * what this file imports into `ns` (an exact import of the name ends the
-   * list, but for the forced ones after it). From any namespace but the
-   * global one the global namespace is never looked in (ruling R-A): whether
-   * another file imports or paths into `ns` is not known here. Worked out
-   * once per name and namespace.
-   */
-  private chain(name: string, ns: string): ChainEntry[] | null {
-    const memo = `${ns} ${name}`;
-    const known = this.chains.get(memo);
-    if (known !== undefined) return known;
-    // An absolute name is looked for in its own namespace, whose imports are its commands too.
-    const q = qualify(ns, name);
-    let chain: ChainEntry[] | null = null;
-    if (q) {
-      chain = [{ lookup: { key: keyIn(q.ns, q.name) }, at: -1 }];
-      this.addImports(chain, q.ns, q.name);
-    }
-    this.chains.set(memo, chain);
-    return chain;
-  }
-
-  /**
-   * What else a relative name may be while the file is read, before the
+   * What a relative name may be while the file is read, before the
    * namespace's own proc is defined: a command of its `namespace path`, or the
-   * global one. Neither is ever linked (see `chain`).
+   * global one.
    */
-  private meanwhile(name: string, ns: string): ChainEntry[] {
-    if (name.startsWith('::')) return [];
-    const keys = this.facts!.paths.has(ns) ? [TCL_ANY_KEY] : [];
-    const q = ns === '' ? null : qualify('', name);
-    if (q) keys.push(keyIn(q.ns, q.name));
-    return keys.map((key) => ({ lookup: { key, unsure: true }, at: -1 }));
+  private meanwhile(name: string, ns: string | null): StandIn[] {
+    if (!ns || name.startsWith('::')) return [];
+    const out: StandIn[] = this.facts!.paths.has(ns) ? [{ key: TCL_ANY_KEY, force: false, at: -1 }] : [];
+    const q = qualify('', name);
+    if (q) out.push({ key: keyIn(q.ns, q.name), force: false, at: -1 });
+    return out;
   }
 
-  /** What this file imports into `ns` as `name`, onto a chain. */
-  private addImports(chain: ChainEntry[], ns: string, name: string): void {
+  /** What this file imports, or may, into `ns` as `name`. Worked out once per name and namespace. */
+  private standInsFor(ns: string, name: string): StandIn[] {
+    const own = keyIn(ns, name);
+    let out = this.standIns.get(own);
+    if (!out) {
+      out = [];
+      for (const s of [...this.importsAs(ns, name), ...this.importsAs(null, name)]) {
+        if (s.key !== own) keepEarliest(out, s, (k) => k.key === s.key);
+      }
+      this.standIns.set(own, out);
+    }
+    return out;
+  }
+
+  /** What the file's imports into `ns` bring as `name`: from a namespace this file imports the name into in turn, any command. */
+  private importsAs(ns: string | null, name: string, follow = true): StandIn[] {
     const index = this.importsOf(ns);
-    const any = (order: number, force: boolean): { order: number; entry: ChainEntry } =>
-      ({ order, entry: { lookup: { key: TCL_ANY_KEY, import: true, unsure: true, ...(force ? { force } : {}) }, at: -1 } });
-    const found: { order: number; entry: ChainEntry }[] = [];
-    for (const { order, fact, pattern } of index.patterns) {
+    const found = [...index.any, ...(index.exact.get(name) ?? [])];
+    for (const p of index.patterns) {
       tclWalkWork.importChecks++;
-      if (pattern.test(name)) found.push({ order, entry: this.imported(fact, name, false) });
+      if (p.pattern.test(name)) found.push({ key: keyIn(p.ns, name), force: p.force, at: p.at });
     }
-    if (index.dropped) found.push(any(index.dropped.order, index.dropped.force));
-    const exact = index.exact.get(name);
-    if (exact) found.push({ order: exact.order, entry: this.imported(exact.fact, name, exact.unsure) });
-    found.sort((a, b) => a.order - b.order);
-    for (const { order, entry } of found) {
-      // Without -force, an import after an exact one of the name is refused.
-      if (exact && order > exact.order && !entry.lookup.force) continue;
-      const same = chain.find((e) => e.lookup.key === entry.lookup.key);
-      if (!same) chain.push(entry);
-    }
-  }
-
-  /**
-   * `name` as an import brings it. Tcl imports the commands there are, and
-   * are exported, when it runs: one this file defines or exports only below
-   * the import may not be there.
-   */
-  private imported(fact: ImportFact, name: string, unsure: boolean): ChainEntry {
-    const key = keyIn(fact.ns, name);
-    const lookup: TclLookup = { key, import: true };
-    const defined = this.facts!.procs.get(key);
-    const exported = this.exportedAt(fact.ns, name);
-    const inTime = (at: Position): boolean => at < fact.at || (at === Infinity && fact.at === Infinity);
-    if (exported !== null && inTime(exported)) lookup.exported = true;
-    if (fact.force) lookup.force = true;
-    if (unsure || (defined !== undefined && !(inTime(defined) && lookup.exported))) lookup.unsure = true;
-    return { lookup, at: fact.at };
+    if (!follow) return found;
+    return found.map((s) => {
+      const from = s.key === TCL_ANY_KEY ? null : qualify('', `::${s.key.replace(/^::/, '')}`);
+      return from && this.importsAs(from.ns, name, false).length > 0 ? { ...s, key: TCL_ANY_KEY } : { ...s };
+    });
   }
 
   /** What the file imports into `ns`, indexed by name once. */
-  private importsOf(ns: string): ImportIndex {
+  private importsOf(ns: string | null): ImportIndex {
     let index = this.importIndexes.get(ns);
     if (!index) {
-      index = { exact: new Map(), patterns: [], dropped: null };
+      index = { exact: new Map(), patterns: [], any: [] };
       let dropped = 0;
-      for (const [order, fact] of (this.facts!.imports.get(ns) ?? []).entries()) {
+      const { exact, patterns, any } = index;
+      for (const { source, force, at } of this.facts!.imports.get(ns) ?? []) {
         tclWalkWork.importChecks++;
-        if (!/[*?[\\]/.test(fact.name)) {
-          const first = index.exact.get(fact.name);
-          if (!first) index.exact.set(fact.name, { order, fact, unsure: false });
-          else if (first.fact.ns !== fact.ns) first.unsure = true;
-        } else if (index.patterns.length < TCL_PATTERN_IMPORT_CAP) index.patterns.push({ order, fact, pattern: globRegExp(fact.name) });
-        else {
+        const mayBeAny = (): void => keepEarliest(any, { key: TCL_ANY_KEY, force, at }, () => true);
+        if (!source) {
+          mayBeAny();
+          continue;
+        }
+        const list = /[*?]/.test(source.name) ? patterns : exact.get(source.name) ?? [];
+        const written = keyIn(source.ns, source.name);
+        const kept = list.length;
+        if (list === patterns) {
+          keepEarliest(patterns, { ns: source.ns, pattern: globRegExp(source.name), written, force, at }, (k) => k.written === written);
+        } else {
+          keepEarliest(list as StandIn[], { key: written, force, at }, (k) => k.key === written);
+          exact.set(source.name, list as StandIn[]);
+        }
+        if (list.length > kept && list.length > TCL_PATTERN_IMPORT_CAP) {
+          list.pop();
+          mayBeAny();
           dropped++;
-          index.dropped = { order: index.dropped?.order ?? order, force: fact.force || (index.dropped?.force ?? false) };
         }
       }
       if (dropped > 0) {
-        logDebug('Tcl: pattern imports past the per-namespace bound are not followed', {
-          filePath: this.out.filePath, namespace: ns || '::', followed: TCL_PATTERN_IMPORT_CAP, dropped,
+        logDebug('Tcl: imports past the per-namespace bound are taken to bring any name', {
+          filePath: this.out.filePath, namespace: ns === '' ? '::' : ns ?? '?', matched: TCL_PATTERN_IMPORT_CAP, dropped,
         });
       }
       this.importIndexes.set(ns, index);

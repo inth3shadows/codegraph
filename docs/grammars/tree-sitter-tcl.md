@@ -88,7 +88,8 @@ sits at a command Tcl starts there. What it does not define, on purpose:
    no call from a method body. The class command itself is claimed as a
    builtin.
 4. **A dynamic namespace name** (`namespace eval $var { … }`) has no static
-   path, so nothing under it is extracted: no proc, no call.
+   path, so nothing named relative to it is extracted: no proc, no call. An
+   absolute name in it (`::a::f`) is.
 5. **A namespace's members are `method` nodes**, whatever the namespace spelling
    (`namespace eval ::x { proc f }` and `proc ::x::f` are both `f` at
    `::x::f`). Tcl has no classes behind a namespace; the `method` kind and the
@@ -98,8 +99,8 @@ sits at a command Tcl starts there. What it does not define, on purpose:
    runs in (`resolution/tcl-resolution.ts`), never by name alone. Not followed,
    so no edge: a call from a namespace to a global proc (the global namespace
    is looked in only from itself, since another file may import or path into
-   the namespace), `rename`, `interp alias`, `$obj method`, an import or
-   `namespace path` written in another file, a relative name in an `uplevel`
+   the namespace), `rename`, `interp alias`, `$obj method`, a command
+   reached through an import or a `namespace path`, a relative name in an `uplevel`
    script other than `uplevel #0` (it runs in the caller's namespace), a
    script built as a string or with `list` (`namespace eval a [list proc f …]`),
    and the bodies of `interp eval`, `apply`, `trace`,
@@ -111,13 +112,17 @@ sits at a command Tcl starts there. What it does not define, on purpose:
    gets no edge from that call. Known limit by ruling (#3568 review, V2-7):
    telling the two apart needs every file's procs before any file's calls are
    read, which extraction, one file at a time, does not have.
-7. **An import links only a proc known to be exported**: its own file, or the
-   importing one above the import, has a literal `namespace export` of the name
-   (`namespace export` written in a third file, or with a computed name, is not
-   seen). Nothing is linked either where the import may not be what the call
-   runs: `-force` over a proc or an import of the same name, an import written
-   above the definition or export it needs in the same file, or a pattern past
-   the first eight of a namespace.
-8. **A `source` links the file beside the sourcing one**, else the one at that
-   path from the project root, else the only file whose path ends so; several
-   give no edge. `package require` links nothing.
+7. **A command an import brings is never linked.** Which one that is depends on
+   what was defined, exported, imported and forgotten when the import ran.
+   An import only takes an edge away: a call to its namespace's own proc links
+   nothing when the project defines what a `-force` import of the name names,
+   or when an import can't be read (`namespace import -force ${lib}::*`). Not
+   seen: a `-force` import written in another file than the call, or of a
+   namespace that itself imports the name in another file.
+8. **A proc defined in a branch, or in another proc's body, counts as defined**,
+   whether or not that code runs. Where a file defines a name several times, its
+   own calls link one of them: the nearest above at file scope, else the last.
+   Several definitions in other files, or in one other file, give no edge.
+9. **A `source` links the file beside the sourcing one**, else the one at that
+   path from the project root, else the only file whose path ends so; several,
+   or an absolute path, give no edge. `package require` links nothing.
