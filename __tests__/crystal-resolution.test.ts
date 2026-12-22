@@ -122,7 +122,7 @@ end
   });
 });
 
-describe('Crystal calls on an untyped receiver (C2)', () => {
+describe('Crystal calls on an untyped receiver (C2) and on a typed one (C8)', () => {
   let cg: CodeGraph;
   let root: string;
   beforeAll(async () => {
@@ -186,6 +186,11 @@ class User
     c.name
     c.reload
   end
+
+  def ternary(flag, c)
+    x = flag ? c : Config
+    c.reload
+  end
 end
 `,
     }));
@@ -201,6 +206,14 @@ end
 
   it('links a method on a receiver whose class the code gives', () => {
     expect(out(cg, find(cg, 'User::inferred'), 'calls')).toEqual(['Sizer::empty?@14', 'Sizer::size@2']);
+  });
+
+  it('links an accessor and a method on a receiver of a declared type', () => {
+    const want = ['Config::name@27', 'Config::reload@29', 'Config::verbose?@26'];
+    expect(out(cg, find(cg, 'User::typed_local'), 'calls')).toEqual(want);
+    expect(out(cg, find(cg, 'User::typed_param'), 'calls')).toEqual(want);
+    // A ternary's `c : Config` is no declared type.
+    expect(out(cg, find(cg, 'User::ternary'), 'calls')).toEqual([]);
   });
 });
 
@@ -289,5 +302,41 @@ end
     expect(app).toBeDefined();
     expect(cg.getCallees(app.id).filter((c) => c.edge.kind === 'imports').map((c) => `${c.node.kind} ${c.node.filePath}`).sort())
       .toEqual(['file lib/kemal/src/kemal.cr', 'file lib/kemal/src/kemal/router.cr', 'file src/helpers.cr']);
+  });
+});
+
+describe('Crystal call on a class reaches its class method (C7)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/foo.cr': `class Foo
+  def build
+    1
+  end
+
+  def self.build
+    2
+  end
+
+  def self.make
+    3
+  end
+end
+
+def go
+  Foo.build
+  Foo.make
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links `def self.build` over `def build`', () => {
+    expect(out(cg, find(cg, 'go'), 'calls')).toEqual(['Foo::build@6', 'Foo::make@10']);
   });
 });

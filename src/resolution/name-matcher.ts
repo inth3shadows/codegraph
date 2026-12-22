@@ -26502,6 +26502,15 @@ function buildLocalReceiverTypePatterns(language: Language, r: string): RegExp[]
       return [
         new RegExp(`\\b${r}\\b\\s*=\\s*([A-Z][\\w:]*)\\.new\\b`), // lg = Logger.new
       ];
+    case 'crystal':
+      return [
+        new RegExp(`\\b${r}\\b\\s*=\\s*([A-Z][\\w:]*)(?:\\([^()]*\\))?\\.new\\b`), // lg = Logger.new / Box(Int32).new
+        // A typed local or parameter, `lg : Logger` / `def use(lg : Logger)`.
+        // Crystal requires the space before the colon there; `lg: Logger` is
+        // a named argument, whose value is no type, and `ok ? lg : Logger`
+        // a ternary's branches.
+        new RegExp(`(?<!\\?\\s*)\\b${r}\\s+:\\s+([A-Z][\\w:]*)`),
+      ];
     case 'scala':
       return [
         new RegExp(`\\b${r}\\b\\s*=\\s*(?:new\\s+)?([A-Z][\\w.]*)`), // val lg = new Logger / Logger(...)
@@ -31562,9 +31571,9 @@ function matchMethodCallOn(
         return { original: ref, targetNodeId: method.id, confidence: own ? 0.85 : 0.8, resolvedBy: 'qualified-name' };
       }
 
-      // A Ruby call on a class is a call of its class method: `Widget.build`
-      // reaches `def self.build`, not `def build`, whichever comes first.
-      const methodNode = ref.language === 'ruby' ? classStrategyMethod(classNode, methodName!, context, 'class', ref.filePath)
+      // A Ruby (or Crystal) call on a class is a call of its class method:
+      // `Widget.build` reaches `def self.build`, not `def build`, whichever comes first.
+      const methodNode = ref.language === 'ruby' || ref.language === 'crystal' ? classStrategyMethod(classNode, methodName!, context, 'class', ref.filePath)
         : classStrategyMethod(classNode, methodName!, context);
 
       // A Kotlin extension beside the class (`fun Modes.shared()`) needs an
@@ -38910,11 +38919,12 @@ export type RubyMethodKind = 'class' | 'instance';
 /**
  * `methods` with the ones of `kind` first, in their own order: a pick of the
  * first then takes one of the kind wherever there is one, and still the
- * first otherwise. Methods of other languages are never static-split.
+ * first otherwise. Methods of other languages than Ruby and Crystal are
+ * never static-split.
  */
 export function rubyMethodsOfKindFirst<T extends Node>(methods: T[], kind: RubyMethodKind | undefined): T[] {
   if (!kind || methods.length < 2) return methods;
-  const fits = (m: T): boolean => m.language === 'ruby' && (m.isStatic === true) === (kind === 'class');
+  const fits = (m: T): boolean => (m.language === 'ruby' || m.language === 'crystal') && (m.isStatic === true) === (kind === 'class');
   const first = methods.filter(fits);
   return first.length === 0 || first.length === methods.length ? methods : [...first, ...methods.filter((m) => !fits(m))];
 }
