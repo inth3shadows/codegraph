@@ -1,5 +1,5 @@
 /**
- * A Crystal call on a receiver — `x.m`, `@x.m`, `getter_name.m`,
+ * Where a Crystal call lands. One on a receiver — `x.m`, `@x.m`, `getter_name.m`,
  * `A::Store.new.m`, `Foo.m` — reaches a method of the type a declaration
  * gives that receiver, or nothing. Crystal, like Ruby, writes no type at most
  * call sites, and a method found by its name alone is any class's: so a
@@ -22,8 +22,12 @@
  *   its value here);
  * - what `T.new` made (`new T().m`, as the extractor records it);
  * - a constant path itself, `Foo.m` / `A::B.m`: a class-side method,
- *   up the superclasses' `def self.` methods and the modules extended
- *   (crystalClassMethodOf), never an instance method or a getter.
+ *   up the superclasses' `def self.` methods and the modules extended,
+ *   never an instance method or a getter.
+ *
+ * A bare call, `m` or `self.m`, is on what the code around it runs on
+ * (selfOf). Which method of that type a call reaches, whatever it is written
+ * on, is one lookup's to say (./crystal-lookup).
  *
  * A local or a block's parameter types nothing: the extractor marks a call on
  * one, from the tree, and it gets no edge, as it marks every call on a name in
@@ -38,7 +42,8 @@ import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { CRYSTAL_LOCAL_RECEIVER_MARK, recordedCrystalParamType } from '../extraction/import-type-record';
 import { readCrystalTypeRecord, type CrystalTypeRecord } from '../extraction/crystal-type-record';
 import { constantsNamed, innermostNamespace } from './ruby-constant-paths';
-import { crystalClassMethodOf, isRubyDeclarationVisible, isRubySuiteFile, rubyAncestry, rubyMethodsOf } from './name-matcher';
+import { isRubyDeclarationVisible, isRubySuiteFile } from './name-matcher';
+import { clearCrystalLookupMemos, CRYSTAL_BARE_NAME, crystalAncestry, crystalMethodOf, crystalShapeOf, crystalTypeNames, type CrystalSelf } from './crystal-lookup';
 
 /** A method name as Crystal writes one, `save`, `ready?`, `flush!`, `name=`. */
 const METHOD = '[A-Za-z_]\\w*[?!=]?';
@@ -48,6 +53,8 @@ const CONSTRUCTED_CALL = new RegExp(`^new (::)?([A-Z]\\w*(?:::[A-Z]\\w*)*)\\(\\)
 const IVAR_CALL = new RegExp(`^@([a-z_]\\w*)\\.(${METHOD})$`);
 /** `x.m`, `self.x.m`. Group 1 is `self.`. */
 const NAME_CALL = new RegExp(`^(self\\.)?([a-z_]\\w*)\\.(${METHOD})$`);
+/** `m`. */
+const BARE_CALL = new RegExp(`^${METHOD}$`);
 /** `Foo.m`, `::A::B.m`. */
 const CONSTANT_CALL = new RegExp(`^(::)?([A-Z]\\w*(?:::[A-Z]\\w*)*)\\.(${METHOD})$`);
 /** A type written as a plain constant path, and where it is written: its lookup starts there. */
@@ -70,19 +77,23 @@ const TYPE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<s
 
 /** Drops what was read of the declarations of a context whose caches are cleared. */
 export function clearCrystalReceiverMemos(context: ResolutionContext): void {
+  clearCrystalLookupMemos(context);
   IVAR_TYPES.delete(context);
   TYPE_RECORDS.delete(context);
   TYPE_PARAMETERS.delete(context);
 }
 
 /**
- * The method a Crystal call on a receiver reaches (see the file comment), or
- * null for none. Undefined for a bare call and for anything but Crystal.
+ * The method a Crystal call reaches (see the file comment), or null for none.
+ * Undefined for anything but a Crystal call, and for the one left to the
+ * general rules: a bare call in a module's instance method, which runs on
+ * whatever includes the module, when the module's own ancestry has no method
+ * of the name.
  */
-export function matchCrystalReceiverCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+export function matchCrystalCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   if (ref.language !== 'crystal' || ref.referenceKind !== 'calls') return undefined;
   const name = ref.referenceName;
-  if (!name.includes('.')) return undefined;
+  if (!name.includes('.')) return BARE_CALL.test(name) ? bareCall(ref, context) : undefined;
   const made = CONSTRUCTED_CALL.exec(name);
   if (made) {
     const at = { path: made[2]!, absolute: made[1] !== undefined, filePath: ref.filePath, line: ref.line };
@@ -107,23 +118,59 @@ export function matchCrystalReceiverCall(ref: UnresolvedRef, context: Resolution
   if (constant) {
     const at = { path: constant[2]!, absolute: constant[1] !== undefined, filePath: ref.filePath, line: ref.line };
     const owner = typeNamed(at, context);
-    const method = owner ? crystalClassMethodOf(owner.qualifiedName, constant[3]!, context, ref.filePath) : null;
-    return method ? { original: ref, targetNodeId: method.node.id, confidence: method.own ? 0.9 : 0.85, resolvedBy: 'qualified-name' } : null;
+    return onType(owner, true, constant[3]!, ref, context);
   }
   // A receiver of any other shape (a chain, a literal, a call's result) has no type here.
   return null;
 }
 
-/** The instance method `name` of `type` or of the first of its ancestors that declares one, as a resolved ref; null for none. */
-function onInstance(type: Node | null | undefined, name: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+/** What a call of `name` on `type`, or on an instance of it, reaches, as a resolved ref; null for none. */
+function onType(type: Node | null, itself: boolean, name: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   if (!type) return null;
-  for (const owner of rubyAncestry(type.qualifiedName, context, true, ref.filePath, 'crystal')) {
-    const methods = rubyMethodsOf(owner, name, context, ref.filePath, 'crystal').filter((n) => n.isStatic !== true);
-    if (methods.length === 0) continue;
-    const method = methods.find((n) => n.filePath === ref.filePath) ?? methods[0]!;
-    return { original: ref, targetNodeId: method.id, confidence: owner === type.qualifiedName ? 0.9 : 0.85, resolvedBy: 'instance-method' };
-  }
-  return null;
+  const self = { type: type.qualifiedName, onType: itself };
+  const found = crystalMethodOf(name, crystalShapeOf(ref), self, false, context, ref.filePath);
+  return found && {
+    original: ref, targetNodeId: found.node.id,
+    confidence: found.owner === type.qualifiedName ? 0.9 : 0.85,
+    resolvedBy: itself ? 'qualified-name' : 'instance-method',
+  };
+}
+
+function onInstance(type: Node | null, name: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  return onType(type, false, name, ref, context);
+}
+
+/** What a bare call, or one on `self`, reaches. */
+function bareCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  const name = ref.referenceName;
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  if (!caller) return null;
+  const self = selfOf(ref, caller);
+  if (caller.kind === 'method' && !self.onType && !crystalTypeNames(name, self, context, ref.filePath) &&
+      context.getNodesByQualifiedName(self.type ?? '').some((n) => n.language === 'crystal' && n.kind === 'module')) return undefined;
+  const found = crystalMethodOf(name, crystalShapeOf(ref), self, true, context, ref.filePath);
+  return found && { original: ref, targetNodeId: found.node.id, confidence: 0.9, resolvedBy: 'exact-match' };
+}
+
+/** The kinds of a type, whose body runs on the type. */
+const TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'enum', 'module']);
+
+/**
+ * What the code of `caller` runs on. A method runs on an instance, and so
+ * does an accessor's block. A `def self.` runs on the type, as do its body,
+ * its `class_getter`s, and the value a constant, a class variable or an
+ * instance variable starts with, `@x : T = m` and `getter x : T = m` alike.
+ * A top-level def, a file and a block written in one run on the program, and
+ * `::m` is asked of it from anywhere.
+ */
+function selfOf(ref: UnresolvedRef, caller: Node): CrystalSelf {
+  if (crystalShapeOf(ref).onProgram) return { type: null, onType: false };
+  if (TYPE_KINDS.has(caller.kind)) return { type: caller.qualifiedName, onType: true };
+  const cut = caller.qualifiedName.lastIndexOf('::');
+  if (cut < 0 || caller.kind === 'file' || caller.kind === 'function') return { type: null, onType: false };
+  const onInstance = caller.isStatic !== true &&
+    (caller.kind === 'method' || (caller.kind === 'property' && !crystalShapeOf(ref).initializer));
+  return { type: caller.qualifiedName.slice(0, cut), onType: !onInstance };
 }
 
 /**
@@ -148,7 +195,7 @@ function typeNamed(type: WrittenType, context: ResolutionContext): Node | null {
   if (around) {
     const lexical = new Set<string>();
     for (let q = around.qualifiedName; q; q = q.includes('::') ? q.slice(0, q.lastIndexOf('::')) : '') lexical.add(q);
-    for (const ancestor of rubyAncestry(around.qualifiedName, context, true, type.filePath, 'crystal')) {
+    for (const ancestor of crystalAncestry(around.qualifiedName, context, type.filePath)) {
       if (lexical.has(ancestor)) continue;
       const other = `${ancestor}::${type.path}`;
       if (other !== found.qualifiedName && context.getNodesByQualifiedName(other).some((n) => n.language === 'crystal')) return null;
@@ -193,15 +240,17 @@ function typeParametersAround(qn: string, context: ResolutionContext): ReadonlyS
  * one, when they name one class. Null when none is typed, or they differ.
  */
 function ivarType(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
-  const owner = instanceOwner(ref, context);
-  if (!owner) return null;
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  const self = caller && selfOf(ref, caller);
+  if (!self || self.type === null || self.onType) return null;
+  const owner = self.type;
   let memo = IVAR_TYPES.get(context);
   if (!memo) IVAR_TYPES.set(context, (memo = new Map()));
-  const key = `${isRubySuiteFile(ref.filePath) ? ref.filePath : ''}\0${owner.qualifiedName}\0@${name}`;
+  const key = `${isRubySuiteFile(ref.filePath) ? ref.filePath : ''}\0${owner}\0@${name}`;
   let found = memo.get(key);
   if (found === undefined) {
     found = null;
-    for (const qn of rubyAncestry(owner.qualifiedName, context, true, ref.filePath, 'crystal')) {
+    for (const qn of crystalAncestry(owner, context, ref.filePath)) {
       const declared = ivarDeclarations(qn, name, ref.filePath, context);
       if (declared.length === 0) continue;
       found = agreed(declared, context);
@@ -245,28 +294,25 @@ function ivarDeclarations(owner: string, name: string, from: string, context: Re
 }
 
 /**
- * The type of the getter `name` called where `ref` is written, in an
- * instance scope of a type: found at the first of the type and its
- * ancestors that defines a method of the name. Its declared type, or an
- * untyped getter's instance variable's (ivarType); null when that method is
- * a `def`, or the types differ.
+ * The type of the getter `name` called where `ref` is written: of the first
+ * of the type around it and its ancestors with a method of the name that
+ * takes nothing, as any bare call finds it (crystalMethodOf). Its declared
+ * type, or an untyped getter's instance variable's (ivarType); null when that
+ * method is a `def`, or the types differ.
  */
 function getterType(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
-  const owner = instanceOwner(ref, context);
-  if (!owner) return null;
-  for (const qn of rubyAncestry(owner.qualifiedName, context, true, ref.filePath, 'crystal')) {
-    const methods = rubyMethodsOf(qn, name, context, ref.filePath, 'crystal').filter((n) => n.isStatic !== true);
-    if (methods.length === 0) continue;
-    const kept = productionFirst(methods.map((node) => ({ node, filePath: node.filePath })));
-    if (kept.some((m) => m.node.kind !== 'property')) return null;
-    const typed: Declared[] = [];
-    for (const m of kept) {
-      const declared = declaredType(m.node);
-      if (declared !== undefined) typed.push({ type: declared, filePath: m.filePath });
-    }
-    return typed.length > 0 ? agreed(typed, context) : ivarType(name, ref, context);
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  if (!caller) return null;
+  const call = { ...CRYSTAL_BARE_NAME, onSelf: ref.referenceName.startsWith('self.') };
+  const found = crystalMethodOf(name, call, selfOf(ref, caller), true, context, ref.filePath);
+  const kept = productionFirst(found?.nodes ?? []);
+  if (kept.length === 0 || kept.some((n) => n.kind !== 'property')) return null;
+  const typed: Declared[] = [];
+  for (const n of kept) {
+    const declared = declaredType(n);
+    if (declared !== undefined) typed.push({ type: declared, filePath: n.filePath });
   }
-  return null;
+  return typed.length > 0 ? agreed(typed, context) : ivarType(name, ref, context);
 }
 
 /** The one class the declarations' types name, each found from where it is written; null when one is not a plain path or they differ. */
@@ -295,13 +341,6 @@ function declaredType(n: Node): WrittenType | null | undefined {
   const sig = (n.signature ?? '').replace(/^@?[A-Za-z_]\w*[?!]?/, '');
   if (!/^\s*:\s/.test(sig)) return undefined;
   return writtenType(sig.replace(/^\s*:\s*/, ''), n.filePath, n.startLine);
-}
-
-/** The type around `ref` when it is written in an instance scope of one (an instance method, a getter's block, an instance variable's initializer), else null. */
-function instanceOwner(ref: UnresolvedRef, context: ResolutionContext): Node | null {
-  const caller = context.getNodeById?.(ref.fromNodeId);
-  if (!caller || caller.isStatic === true || (caller.kind !== 'method' && caller.kind !== 'property' && caller.kind !== 'field')) return null;
-  return innermostNamespace(ref, context) ?? null;
 }
 
 /** The index past the group opening at `open`, -1 when it doesn't close. */

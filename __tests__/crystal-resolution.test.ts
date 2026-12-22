@@ -23,7 +23,7 @@ async function indexFiles(files: Record<string, string>): Promise<{ cg: CodeGrap
   return { cg, root };
 }
 
-const SYMBOL_KINDS = ['method', 'function', 'property', 'field', 'class', 'struct', 'module', 'file'] as const;
+const SYMBOL_KINDS = ['method', 'function', 'property', 'field', 'constant', 'class', 'struct', 'module', 'file'] as const;
 
 function find(cg: CodeGraph, qualifiedName: string, startLine?: number): Node {
   const node = SYMBOL_KINDS.flatMap((k) => cg.getNodesByKind(k))
@@ -1278,7 +1278,7 @@ end
     expect(out(cg, find(cg, 'User::open'), 'calls')).toEqual(['LibFoo::foo_open@2']);
   });
 });
-describe("Crystal getter blocks and field initializers run on an instance (round 4: CR3-3)", () => {
+describe("Crystal getter blocks run on an instance, field initializers on the type (round 4: CR3-3, round 6)", () => {
   let cg: CodeGraph;
   let root: string;
   beforeAll(async () => {
@@ -1305,9 +1305,10 @@ end
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it('links a bare call in a getter block or an initializer to the class\'s own method', () => {
+  it('links a bare call in a getter block to the class\'s own method, and in an initializer to none of its instances\'', () => {
     expect(out(cg, find(cg, 'Svc3::cache'), 'calls')).toEqual(['Svc3::compute@5']);
-    expect(out(cg, find(cg, 'Svc3::@n'), 'calls')).toEqual(['Svc3::compute@5']);
+    // Crystal: "undefined local variable or method 'compute' for Svc3.class".
+    expect(out(cg, find(cg, 'Svc3::@n'), 'calls')).toEqual([]);
   });
 });
 describe("Crystal top-level include reaches top-level code (round 4: CR3-6)", () => {
@@ -1787,7 +1788,8 @@ end
     }, (callsOf) => {
       expect(callsOf('Mod::good')).toEqual(['Mod::own@7']);
       expect(callsOf('Mod::mixed')).toEqual(['Shared::shared@2']);
-      expect(callsOf('Mod::@fine')).toEqual(['Mod::own@7']);
+      // Crystal: "undefined method 'own' for Mod:Module".
+      expect(callsOf('Mod::@fine')).toEqual([]);
       expect(callsOf('Mod::bad')).toEqual([]);
       expect(callsOf('Mod::@ivar')).toEqual([]);
       // Its instance method runs on whatever includes it: not judged, as before.
@@ -1842,7 +1844,8 @@ end
     await calls(files, (callsOf) => {
       expect(callsOf('Leaf::method')).toEqual(['Mid::hook@3']);
       expect(callsOf('Leaf::lazy')).toEqual(['Mid::hook@3']);
-      expect(callsOf('Leaf::@ivar')).toEqual(['Mid::hook@3']);
+      // Crystal: "undefined method 'hook' for Leaf.class".
+      expect(callsOf('Leaf::@ivar')).toEqual([]);
       expect(callsOf('Leaf::make')).toEqual(['Mid::build@5', 'Mid::ext@9']);
       expect(callsOf('Leaf')).toEqual(['Mid::column@7']);
     });
@@ -1980,6 +1983,742 @@ end
   });
 });
 
+/**
+ * Round 6: a call reaches the def that Crystal's own rule picks. Every program
+ * here was compiled and run with Crystal 1.18.2, each def printing where it is
+ * written: `reaches` is what ran, by caller. Under `unknown` are the callers
+ * where what runs hangs on something an index doesn't know (an argument's
+ * type, the order two files load in), or is nothing the files declare: no
+ * edge. The owner that answers is in a folder of its own and one that
+ * doesn't is beside the caller, so nearness of files picks wrong.
+ */
+const COMPILED: Record<string, { files: Record<string, string>; reaches: Record<string, string[]>; unknown?: string[] }> = {
+  'the count of arguments: an owner whose def takes another count is passed over': {
+    files: {
+      'src/a/leaf.cr': `class Mid < Root
+  def hook(x, y)
+  end
+  def self.build(x, y)
+  end
+end
+class Leaf < Mid
+  def one
+    hook 1
+  end
+  def two
+    hook 1, 2
+  end
+  def self.make
+    build 1
+  end
+  def self.make_two
+    build 1, 2
+  end
+  def on_self
+    self.hook 1
+  end
+  def top
+    outside 1
+  end
+  def outside
+  end
+end
+`,
+      'lib2/b/root.cr': `class Root
+  def hook(x)
+  end
+  def self.build(x)
+  end
+end
+def outside(x)
+end
+`,
+    },
+    reaches: {
+      'Leaf::one': ['Root::hook@2'], 'Leaf::two': ['Mid::hook@2'],
+      'Leaf::make': ['Root::build@4'], 'Leaf::make_two': ['Mid::build@4'],
+      'Leaf::on_self': ['Root::hook@2'], 'Leaf::top': ['outside@7'],
+    },
+  },
+  'a block: a def takes one by `&` or by a `yield` in its body, and a call without one passes it over': {
+    files: {
+      'src/a/leaf.cr': `class Mid < Root
+  def visit
+  end
+  def walk
+    yield 1
+  end
+  def scan(&block)
+  end
+end
+class Leaf < Mid
+  def visit_block
+    visit { 1 }
+  end
+  def visit_plain
+    visit
+  end
+  def walk_block
+    walk { 1 }
+  end
+  def walk_plain
+    walk
+  end
+  def scan_short
+    scan &.to_s
+  end
+  def scan_plain
+    scan
+  end
+end
+`,
+      'lib2/b/root.cr': `class Root
+  def visit(&)
+  end
+  def walk
+  end
+  def scan
+  end
+end
+`,
+    },
+    reaches: {
+      'Leaf::visit_block': ['Root::visit@2'], 'Leaf::visit_plain': ['Mid::visit@2'],
+      'Leaf::walk_block': ['Mid::walk@4'], 'Leaf::walk_plain': ['Root::walk@4'],
+      'Leaf::scan_short': ['Mid::scan@7'], 'Leaf::scan_plain': ['Root::scan@6'],
+    },
+  },
+  'defaults, splats and named arguments': {
+    files: {
+      'src/a/leaf.cr': `class Mid < Root
+  def put(x, *, width)
+  end
+  def list(first, *rest)
+  end
+  def opts(x, y = 0)
+  end
+end
+class Leaf < Mid
+  def put_plain
+    put 1
+  end
+  def put_width
+    put 1, width: 2
+  end
+  def put_height
+    put 1, height: 2
+  end
+  def list_none
+    list
+  end
+  def list_many
+    list 1, 2, 3
+  end
+  def opts_one
+    opts 1
+  end
+  def opts_named
+    opts 1, y: 2
+  end
+  def opts_three
+    opts 1, 2, 3
+  end
+end
+`,
+      'lib2/b/root.cr': `class Root
+  def put(x, **options)
+  end
+  def list
+  end
+  def opts(*all)
+  end
+end
+`,
+    },
+    reaches: {
+      'Leaf::put_plain': ['Root::put@2'], 'Leaf::put_width': ['Mid::put@2'], 'Leaf::put_height': ['Root::put@2'],
+      'Leaf::list_none': ['Root::list@4'], 'Leaf::list_many': ['Mid::list@4'],
+      'Leaf::opts_one': ['Mid::opts@6'], 'Leaf::opts_named': ['Mid::opts@6'], 'Leaf::opts_three': ['Root::opts@6'],
+    },
+  },
+  'an abstract def never runs while another fits': {
+    files: {
+      'src/a/leaf.cr': `module Contract
+  abstract def hook(x)
+end
+class Leaf < Root
+  include Contract
+  def run
+    hook 1
+  end
+end
+module Deep
+  def wave(x)
+  end
+end
+module Waving
+  include Deep
+  abstract def wave(x)
+end
+class Both < Root
+  include Waving
+  def run
+    wave 1
+  end
+end
+`,
+      'lib2/b/root.cr': `class Root
+  def hook(x)
+  end
+  def wave(x)
+  end
+end
+`,
+    },
+    // Root's def meets what Waving asks for; the nearer one, Deep's, is what runs.
+    reaches: { 'Leaf::run': ['Root::hook@2'], 'Both::run': ['Deep::wave@11'] },
+  },
+  'of one owner\'s overloads, the one that fits, and of several the one Crystal tries first': {
+    files: {
+      'src/a/leaf.cr': `class Leaf < Far
+  def one
+    pick 1
+  end
+  def two
+    pick 1, 2
+  end
+  def with_block
+    pick(1) { 2 }
+  end
+  def many
+    all 1
+  end
+  def defaulted
+    again 1
+  end
+  def left_out
+    wait 1
+  end
+end
+`,
+      'lib2/b/far.cr': `class Far
+  def pick(x)
+  end
+  def pick(x, y)
+  end
+  def pick(x, &)
+  end
+  def all(*x)
+  end
+  def all(x)
+  end
+  def again(x, y = 0)
+  end
+  def again(x)
+  end
+  def wait(x, y : Int32? = nil)
+  end
+  def wait(x, y : Float64 = 0.0)
+  end
+end
+`,
+    },
+    reaches: {
+      'Leaf::one': ['Far::pick@2'], 'Leaf::two': ['Far::pick@4'], 'Leaf::with_block': ['Far::pick@6'], 'Leaf::many': ['Far::all@10'],
+      'Leaf::defaulted': ['Far::again@14'], 'Leaf::left_out': ['Far::wait@16'],
+    },
+  },
+  'a macro is asked before any def, up to the first owner with a def of the name': {
+    files: {
+      'src/a/leaf.cr': `module Mixed
+  def wide(x)
+  end
+end
+class Mid < Root
+  macro early(x)
+  end
+  def late(x, y)
+  end
+  macro wide(x, y)
+  end
+end
+class Leaf < Mid
+  include Mixed
+  def run_early
+    early 1
+  end
+  def run_late
+    late 1
+  end
+  def run_wide
+    wide 1
+  end
+  def on_self
+    self.early 1
+  end
+end
+`,
+      'lib2/b/root.cr': `class Root
+  def early(x)
+  end
+  macro late(x)
+  end
+  def late(x)
+  end
+  macro wide(x)
+  end
+end
+`,
+    },
+    reaches: {
+      // Mid's def of the name ends the search for a macro, though the call doesn't fit it.
+      'Leaf::run_early': ['Mid::early@6'], 'Leaf::run_late': ['Root::late@6'],
+      'Leaf::run_wide': ['Mixed::wide@2'], 'Leaf::on_self': ['Root::early@2'],
+    },
+  },
+  'a superclass\'s macro and the def of a module it mixes in: a bare call means the macro, one on self or a value the def': {
+    files: {
+      'src/a/leaf.cr': `class Leaf < Root
+  def bare
+    mark 1
+  end
+  def on_self
+    self.mark 1
+  end
+  def self.bare_type
+    note 1
+  end
+  def self.self_type
+    self.note 1
+  end
+end
+class Other < Root
+  def self.note(x, y)
+  end
+  def self.stopped
+    note 1
+  end
+end
+def on_value(root : Root)
+  root.mark 1
+end
+`,
+      'lib2/b/root.cr': `module Marks
+  def mark(x)
+  end
+end
+module Notes
+  def note(x)
+  end
+end
+class Root
+  include Marks
+  extend Notes
+  macro mark(x)
+  end
+  macro note(x)
+  end
+end
+`,
+    },
+    reaches: {
+      'Leaf::bare': ['Root::mark@12'], 'Leaf::on_self': ['Marks::mark@2'], on_value: ['Marks::mark@2'],
+      'Leaf::bare_type': ['Root::note@14'], 'Leaf::self_type': ['Notes::note@6'],
+      // Its own def of the name ends the search for a macro.
+      'Other::stopped': ['Notes::note@6'],
+    },
+  },
+  'a value a variable or an accessor starts with is computed on the type, a getter\'s block on the instance': {
+    files: {
+      'src/a/leaf.cr': `class Leaf < Root
+  @ivar : Int32 = hook
+  @@cvar : Int32 = hook
+  getter started : Int32 = hook
+  getter lazy : Int32 { hook }
+  VALUE = hook
+  def hook
+    1
+  end
+end
+`,
+      'lib2/b/root.cr': `class Root
+  def self.hook
+    2
+  end
+end
+`,
+    },
+    reaches: {
+      'Leaf::@ivar': ['Root::hook@2'], 'Leaf::@@cvar': ['Root::hook@2'], 'Leaf::started': ['Root::hook@2'],
+      'Leaf::VALUE': ['Root::hook@2'], 'Leaf::lazy': ['Leaf::hook@7'],
+    },
+  },
+  'a call without arguments in a type\'s body': {
+    files: {
+      'src/a/leaf.cr': `class Leaf < Root
+  setup
+  def setup
+  end
+end
+class Plain
+  boot
+end
+`,
+      'lib2/b/root.cr': `class Root
+  def self.setup
+  end
+end
+def boot
+end
+`,
+    },
+    reaches: { Leaf: ['Root::setup@2'], Plain: ['boot@5'] },
+  },
+  'a module the class and its superclass both mix in counts at the class, and the last mixed in comes first': {
+    files: {
+      'src/a/leaf.cr': `module Second
+  def hook(x)
+  end
+end
+class Root
+  include Shared
+  def hook(x)
+  end
+end
+class Leaf < Root
+  include Shared
+  def run
+    hook 1
+  end
+end
+class Pair
+  include Second
+  include Shared
+  def run
+    hook 1
+  end
+end
+`,
+      'lib2/b/shared.cr': `module Shared
+  def hook(x)
+  end
+end
+`,
+    },
+    reaches: { 'Leaf::run': ['Shared::hook@2'], 'Pair::run': ['Shared::hook@2'] },
+  },
+  'modules mixed in from two files: which file loads first is not known': {
+    files: {
+      'src/a/leaf.cr': `module One
+  def hook(x)
+  end
+end
+class Leaf
+  include One
+  def run
+    hook 1
+  end
+  def run_single
+    single 1
+  end
+end
+`,
+      'lib2/b/two.cr': `module Two
+  def hook(x)
+  end
+  def single(x)
+  end
+end
+class Leaf
+  include Two
+end
+`,
+    },
+    reaches: { 'Leaf::run_single': ['Two::single@4'] },
+    unknown: ['Leaf::run'],
+  },
+  'a restriction the argument may not meet: no edge where a farther def asks for something else': {
+    files: {
+      'src/a/leaf.cr': `class Mid < Root
+  def text(x : String)
+  end
+  def alike(x : Int32)
+  end
+  def alone(x : Int32)
+  end
+  def free(x)
+  end
+end
+class Leaf < Mid
+  def run_text
+    text 1
+  end
+  def run_alike
+    alike 1
+  end
+  def run_alone
+    alone 1
+  end
+  def run_free
+    free 1
+  end
+end
+`,
+      'lib2/b/root.cr': `class Root
+  def text(x)
+  end
+  def alike(x : Int32)
+  end
+  def alone(x, y)
+  end
+  def free(x : Int32)
+  end
+end
+`,
+    },
+    reaches: { 'Leaf::run_alike': ['Mid::alike@4'], 'Leaf::run_alone': ['Mid::alone@6'], 'Leaf::run_free': ['Mid::free@8'] },
+    unknown: ['Leaf::run_text'],
+  },
+  'a call on a typed receiver or on a constant is picked the same way': {
+    files: {
+      'src/a/user.cr': `class Mid < Root
+  def hook(x, y)
+  end
+  def self.build
+  end
+  def text(x : String)
+  end
+end
+class User
+  def typed(mid : Mid)
+    mid.hook 1
+  end
+  def typed_two(mid : Mid)
+    mid.hook 1, 2
+  end
+  def constant
+    Mid.build { 1 }
+  end
+  def constant_plain
+    Mid.build
+  end
+  def ambiguous(mid : Mid)
+    mid.text 1
+  end
+end
+`,
+      'lib2/b/root.cr': `class Root
+  def hook(x)
+  end
+  def self.build(&)
+  end
+  def text(x)
+  end
+end
+`,
+    },
+    reaches: {
+      'User::typed': ['Root::hook@2'], 'User::typed_two': ['Mid::hook@2'],
+      'User::constant': ['Root::build@4'], 'User::constant_plain': ['Mid::build@4'],
+    },
+    unknown: ['User::ambiguous'],
+  },
+  '`::m` asks the program alone, `self.m` never': {
+    files: {
+      'src/a/leaf.cr': `class Leaf
+  def fail(x)
+  end
+  def bare
+    fail 1
+  end
+  def global
+    ::fail 1
+  end
+  def on_self
+    self.fail 1
+  end
+end
+`,
+      'lib2/b/top.cr': `def fail(x)
+end
+`,
+    },
+    reaches: { 'Leaf::bare': ['Leaf::fail@2'], 'Leaf::global': ['fail@1'], 'Leaf::on_self': ['Leaf::fail@2'] },
+  },
+  'a private top-level def answers its own file alone, and before a shared one': {
+    files: {
+      'src/a/one.cr': `private def helper(x)
+end
+def from_one
+  helper 1
+end
+`,
+      'src/a/two.cr': `def from_two
+  helper 1
+end
+`,
+      'lib2/b/shared.cr': `def helper(x)
+end
+`,
+    },
+    reaches: { from_one: ['helper@1'], from_two: ['helper@1'] },
+  },
+  'a top-level local is no method: a bare name in a def, a type or a getter never means it (F3)': {
+    files: {
+      'src/a/leaf.cr': `options = 1
+class Leaf < Root
+  getter lazy : Int32 { options }
+  def run
+    options
+  end
+end
+`,
+      'lib2/b/root.cr': `class Root
+  def options
+    2
+  end
+end
+`,
+    },
+    reaches: { 'Leaf::lazy': ['Root::options@2'], 'Leaf::run': ['Root::options@2'] },
+  },
+};
+
+describe('Crystal picks the def the compiler runs (round 6)', () => {
+  it.each(Object.entries(COMPILED))('%s', async (_name, { files, reaches, unknown = [] }) => {
+    await calls(files, (callsOf) => {
+      const wanted = { ...reaches, ...Object.fromEntries(unknown.map((caller) => [caller, []])) };
+      expect(Object.fromEntries(Object.keys(wanted).map((caller) => [caller, callsOf(caller)]))).toEqual(wanted);
+    });
+  });
+
+  it('links a private def in its own file', async () => {
+    const { files } = COMPILED['a private top-level def answers its own file alone, and before a shared one']!;
+    await calls(files, (_callsOf, cg) => {
+      const target = (name: string): string[] => cg.getCallees(find(cg, name).id).map((c) => c.node.filePath);
+      expect(target('from_one')).toEqual(['src/a/one.cr']);
+      expect(target('from_two')).toEqual(['lib2/b/shared.cr']);
+    });
+  });
+
+  it('links the abstract def where nothing else fits, and nothing where no def takes the call', async () => {
+    await calls({
+      'src/a/leaf.cr': `abstract class Shape
+  abstract def area(scale)
+  def report
+    area 1
+  end
+  def broken
+    area
+  end
+end
+module Contract
+  abstract def hook(x)
+end
+class Leaf
+  include Contract
+  def run
+    hook 1
+  end
+  def short
+    hook
+  end
+end
+class Unrelated
+  def hook
+  end
+  def area
+  end
+end
+`,
+    }, (callsOf) => {
+      expect(callsOf('Shape::report')).toEqual(['Shape::area@2']);
+      expect(callsOf('Leaf::run')).toEqual(['Contract::hook@11']);
+      expect(callsOf('Shape::broken')).toEqual([]);
+      expect(callsOf('Leaf::short')).toEqual([]);
+    });
+  });
+
+  it('links a module\'s abstract def over the def the module itself includes, which no type with it runs', async () => {
+    // Without `List#size`, Crystal: "abstract `def Sized#size()` must be implemented by List".
+    await calls({
+      'src/a/sized.cr': `module Counted
+  def size
+  end
+  def total
+  end
+end
+module Sized
+  include Counted
+  abstract def size
+end
+class List
+  include Sized
+  def size
+  end
+end
+def size_of(sized : Sized)
+  sized.size
+end
+def total_of(sized : Sized)
+  sized.total
+end
+`,
+    }, (callsOf) => {
+      expect(callsOf('size_of')).toEqual(['Sized::size@9']);
+      expect(callsOf('total_of')).toEqual(['Counted::total@4']);
+    });
+  });
+
+  it('reads no header or arguments the parser could not: they never choose between two owners', async () => {
+    await calls({
+      'src/a/leaf.cr': `class Mid < Root
+  def hook(x, {% if flag?(:a) %} @[Deprecated] {% end %} y = 1)
+  end
+end
+class Leaf < Mid
+  def run
+    hook 1
+  end
+  def plain
+    clear 1
+  end
+end
+`,
+      'lib2/b/root.cr': 'class Root\n  def hook(x)\n  end\n  def clear(x)\n  end\nend\n',
+    }, (callsOf) => {
+      expect(callsOf('Leaf::plain')).toEqual(['Root::clear@4']);
+      expect(callsOf('Leaf::run')).not.toContain('Root::hook@2');
+    });
+  });
+
+  it('links the getter over a setter written below it, and of a helper two programs define the nearer', async () => {
+    await calls({
+      'src/a.cr': `class Link
+  getter port : Int32
+  setter port : Int32
+  def shown
+    port
+  end
+end
+`,
+      'scripts/server.cr': 'def fixture(x)\nend\n',
+      'spec/std/helper.cr': '\ndef fixture(x)\nend\n',
+      'spec/std/io/file_spec.cr': 'fixture 1\n',
+    }, (callsOf) => {
+      expect(callsOf('Link::shown')).toEqual(['Link::port@2']);
+      expect(callsOf('spec/std/io/file_spec.cr')).toEqual(['fixture@2']);
+    });
+  });
+
+  it('keeps what a def takes out of its signature and out of search', async () => {
+    await calls({ 'src/a.cr': 'class A\n  def hook(x : Int32, *, width = 1)\n  end\nend\n' }, (_callsOf, cg) => {
+      expect(find(cg, 'A::hook').signature).toBe('def hook(x : Int32, *, width = 1)');
+      expect(cg.searchNodes('takes')).toEqual([]);
+    });
+  });
+});
+
 describe('Crystal sync equals a full index when an ancestry changes (round 5: CR4-6, V4)', () => {
   const base: Record<string, string> = {
     'src/stores.cr': STORES,
@@ -2012,6 +2751,11 @@ end
     'src/usebox.cr': 'class Box\n  def m\n    item.put 1\n  end\nend\n',
     'src/setup.cr': 'x = 1\n',
     'src/top.cr': 'tophelp 1\n',
+    'src/far.cr': 'class Far\n  def fit(x)\n  end\n  def sign(x)\n  end\nend\n',
+    'src/near.cr': 'class Near < Far\n  def fit(x)\n    1\n  end\nend\n',
+    'src/contract.cr': 'module Contract\n  def sign(x)\n  end\nend\n',
+    'src/fits.cr': 'class Fits < Near\n  include Contract\n  def go\n    fit 1\n    sign 1\n  end\nend\n',
+    'src/typed.cr': 'def typed(near : Near)\n  near.fit 1\nend\n',
   };
   const edits: Record<string, Record<string, string | null>> = {
     superclass: { 'src/mid.cr': 'class Mid < Alt\nend\n' },
@@ -2022,6 +2766,12 @@ end
     topInclude: { 'src/setup.cr': 'include Top\nx = 1\n' },
     topIncludeFile: { 'src/setup2.cr': 'include Top\n' },
     fileDeleted: { 'src/mid.cr': null },
+    // Each keeps every def on its line: what it takes is all that changes.
+    parameters: { 'src/near.cr': 'class Near < Far\n  def fit(x, y)\n    1\n  end\nend\n' },
+    restriction: { 'src/near.cr': 'class Near < Far\n  def fit(x : String)\n    1\n  end\nend\n' },
+    block: { 'src/near.cr': 'class Near < Far\n  def fit(x, &)\n    1\n  end\nend\n' },
+    blockByYield: { 'src/near.cr': 'class Near < Far\n  def fit(x)\n    yield\n  end\nend\n' },
+    becomesAbstract: { 'src/contract.cr': 'module Contract\n  abstract def sign(x)\n\nend\n' },
   };
   const write = (root: string, files: Record<string, string | null>): void => {
     for (const [rel, src] of Object.entries(files)) {

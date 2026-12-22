@@ -2,7 +2,8 @@ import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { getNodeText, getChildByField, namedChildrenOf } from '../tree-sitter-helpers';
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
 import type { Node } from '../../types';
-import { CRYSTAL_LOCAL_RECEIVER_MARK, CRYSTAL_PARAM_RECEIVER_MARK } from '../import-type-record';
+import { CRYSTAL_CALL_MARK, CRYSTAL_LOCAL_RECEIVER_MARK, CRYSTAL_PARAM_RECEIVER_MARK } from '../import-type-record';
+import { CRYSTAL_TAKES_UNKNOWN, crystalShapeRecord, crystalTakesRecord, type CrystalCallShape, type CrystalParameter, type CrystalTakes } from '../crystal-call-record';
 import {
   addToCrystalRecord, CRYSTAL_PATH, crystalInitializedPart, crystalMixinPart, crystalTypeHead, crystalUnreadInitializePart,
 } from '../crystal-type-record';
@@ -166,6 +167,10 @@ const BLOCK_PARENTS = new Set([
  * - `enumMembers`: each `const_assign` written directly in an enum's body.
  * - `receivers`: each identifier that is a call's receiver and names a local
  *   or a parameter, with what its call records (see receiverRecord).
+ * - `yields`: each def with a `yield` in its body, by its offset: false when
+ *   only text a macro would paste there has one, which may be a comment's.
+ * - `initializer`: from and to where the value lies that an accessor being
+ *   extracted starts with, null outside one (see walkInitializer).
  */
 interface SyntaxFacts {
   bareCalls: Map<number, string>;
@@ -173,6 +178,8 @@ interface SyntaxFacts {
   visibility: Map<number, { type: string; visibility: 'private' | 'protected' }>;
   enumMembers: Set<number>;
   receivers: Map<number, string[]>;
+  yields: Map<number, boolean>;
+  initializer: [from: number, to: number] | null;
 }
 
 const syntaxFactsCache = new WeakMap<object, SyntaxFacts>();
@@ -185,7 +192,9 @@ const KEPT_ANCESTORS = new Set([
 function syntaxFacts(tree: SyntaxNode['tree']): SyntaxFacts {
   const cached = syntaxFactsCache.get(tree);
   if (cached) return cached;
-  const facts: SyntaxFacts = { bareCalls: new Map(), inBlock: new Set(), visibility: new Map(), enumMembers: new Set(), receivers: new Map() };
+  const facts: SyntaxFacts = {
+    bareCalls: new Map(), inBlock: new Set(), visibility: new Map(), enumMembers: new Set(), receivers: new Map(), yields: new Map(), initializer: null,
+  };
   syntaxFactsCache.set(tree, facts);
 
   // The ancestors of the cursor's node, outermost first: their types, and the
@@ -238,6 +247,15 @@ function record(
       if (SCOPE_BOUNDARIES.has(types[i]!)) break;
     }
     if (type === 'const_assign' && types[types.length - 2] === 'enum_def') facts.enumMembers.add(start);
+    return;
+  }
+  if (type === 'yield' || (type === 'macro_content' && /\byield\b/.test(cursor.nodeText))) {
+    for (let i = types.length - 1; i >= 0; i--) {
+      if (!SCOPE_BOUNDARIES.has(types[i]!)) continue;
+      const def = kept[i]!.startIndex;
+      facts.yields.set(def, type === 'yield' || facts.yields.get(def) === true);
+      break;
+    }
     return;
   }
   if (type !== 'identifier') return;
@@ -369,7 +387,7 @@ function paramsOf(def: SyntaxNode): Map<string, DefParam> | null {
   const cached = byDef.get(def.id);
   if (cached !== undefined) return cached;
   let params: Map<string, DefParam> | null = null;
-  if (headerNodes(def).every((n) => n.type !== 'ERROR' && !n.isMissing && !n.hasError)) {
+  if (isHeaderRead(def)) {
     params = new Map();
     // `forall T`: a type of the call's, which names no class.
     const free = new Set((getChildByField(def, 'forall')?.namedChildren ?? []).map((n: SyntaxNode | null) => n?.text));
@@ -398,6 +416,11 @@ function constantPath(node: SyntaxNode | null): string | null {
 /** The path a type names when it is one class's, its arguments and a `?` aside: null for a union, a metaclass, a proc, a pointer. */
 function plainTypePath(node: SyntaxNode | null): string | null {
   return node?.type === 'nilable_type' ? plainTypePath(node.namedChildren[0] ?? null) : constantPath(node);
+}
+
+/** Whether the parser could read all of a def's header. */
+function isHeaderRead(def: SyntaxNode): boolean {
+  return headerNodes(def).every((n) => n.type !== 'ERROR' && !n.isMissing && !n.hasError);
 }
 
 /** The fields of a def that are no part of its header. */
@@ -453,12 +476,110 @@ function assignedAnywhere(scope: SyntaxNode): Set<string> {
 }
 
 /**
- * What a call on the identifier `node` records of it for the resolver, as the
- * reference's `candidates` (see receiverRecord); undefined for a name that is
- * no local or parameter.
+ * What a call records for the resolver, as its reference's `candidates`: what
+ * its receiver is, when a local or a parameter (see receiverRecord), and what
+ * it passes (extraction/crystal-call-record.ts). `node` is the call, or the
+ * identifier a call without arguments or a receiver is.
  */
-export function crystalReceiverRecord(node: SyntaxNode): string[] | undefined {
-  return node.type === 'identifier' ? syntaxFacts(node.tree).receivers.get(node.startIndex) : undefined;
+export function crystalCallRecord(node: SyntaxNode): string[] {
+  const receiver = node.type === 'identifier' ? null : getChildByField(node, 'receiver');
+  const facts = syntaxFacts(node.tree);
+  const recorded = receiver?.type === 'identifier' ? facts.receivers.get(receiver.startIndex) : undefined;
+  if (recorded === LOCAL_RECEIVER) return recorded;
+  const shape: CrystalCallShape = {
+    ...(node.type === 'identifier' ? NO_ARGUMENTS : argumentsOf(node)),
+    onSelf: receiver?.type === 'self',
+    onProgram: node.type === 'call' && node.firstChild?.type === '::',
+    initializer: facts.initializer !== null && node.startIndex >= facts.initializer[0] && node.endIndex <= facts.initializer[1],
+  };
+  return [...(recorded ?? [CRYSTAL_CALL_MARK]), ...crystalShapeRecord(shape)];
+}
+
+type Arguments = Omit<CrystalCallShape, 'onSelf' | 'onProgram' | 'initializer'>;
+const NO_ARGUMENTS: Arguments = { positional: 0, names: [], splats: 0, doubleSplats: 0, block: false };
+
+/** What the call `node` passes, read from its argument list and block. */
+function argumentsOf(node: SyntaxNode): Arguments {
+  const list = getChildByField(node, 'arguments');
+  const passed = { ...NO_ARGUMENTS, names: [] as string[], block: getChildByField(node, 'block') !== null };
+  let positional = 0;
+  for (const arg of list ? namedChildrenOf(list) : []) {
+    switch (arg.type) {
+      case 'comment':
+      // The text of a `<<-HEREDOC` argument, which is the argument already counted.
+      case 'heredoc_body':
+        break;
+      case 'block_argument':
+        passed.block = true;
+        break;
+      case 'named_expr': {
+        const name = getChildByField(arg, 'name');
+        // `"two words": 1` is named by what the string holds.
+        passed.names.push((name?.type === 'string' ? name.namedChildren[0]?.text : name?.text) ?? '');
+        break;
+      }
+      case 'splat':
+        passed.splats++;
+        break;
+      case 'double_splat':
+        passed.doubleSplats++;
+        break;
+      default:
+        positional++;
+    }
+  }
+  return { ...passed, positional: list?.hasError ? null : positional };
+}
+
+/** The node types that declare something a call fits or not, by what they declare. */
+const TAKES_FORMS: Record<string, CrystalTakes['form']> = {
+  method_def: 'def', abstract_method_def: 'abstract', macro_def: 'macro', fun_def: 'fun',
+};
+
+/**
+ * What the def, macro or fun `node` takes (extraction/crystal-call-record.ts),
+ * for the `typeParameters` of its graph node; undefined for any other node.
+ */
+export function crystalDefRecord(node: SyntaxNode): string[] | undefined {
+  const form = TAKES_FORMS[node.type];
+  return form && crystalTakesRecord(takesOf(node, form));
+}
+
+function takesOf(node: SyntaxNode, form: CrystalTakes['form']): CrystalTakes {
+  // A lib's `fun` takes C's arguments, whose count and types are C's to judge.
+  if (form === 'fun' || !isHeaderRead(node)) return { ...CRYSTAL_TAKES_UNKNOWN, form };
+  const yields = syntaxFacts(node.tree).yields.get(node.startIndex);
+  const takes: CrystalTakes = {
+    known: true, form, positional: [], splat: null, named: [], doubleSplat: null,
+    block: yields === undefined ? false : yields ? true : null,
+  };
+  // `x : T` with `forall T` takes anything; what a T of the type's, or two
+  // parameters of one T, take depends on more than the call.
+  const free = new Set((getChildByField(node, 'forall')?.namedChildren ?? []).map((n: SyntaxNode | null) => n?.text));
+  const types = (getChildByField(node, 'params')?.namedChildren ?? []).map((p: SyntaxNode | null) => p && restrictionOf(p));
+  (getChildByField(node, 'params')?.namedChildren ?? []).forEach((param: SyntaxNode | null, i: number) => {
+    if (!param) return;
+    if (param.type === 'block_param') {
+      takes.block = true;
+      return;
+    }
+    const type = types[i] ?? '';
+    const name = getChildByField(param, 'extern_name') ?? getChildByField(param, 'name');
+    const p: CrystalParameter = {
+      name: name?.text.replace(/^@@?/, '') ?? '',
+      optional: param.childrenForFieldName('default').length > 0,
+      type: type === '_' || (free.has(type) && types.filter((t) => t === type).length === 1) ? '' : type,
+    };
+    if (param.type === 'splat_param') takes.splat = p;
+    else if (param.type === 'double_splat_param') takes.doubleSplat = p;
+    else if (param.type === 'param') (takes.splat ? takes.named : takes.positional).push(p);
+  });
+  return takes;
+}
+
+/** A parameter's restriction as written, on one line; '' for none. */
+function restrictionOf(param: SyntaxNode): string {
+  return param.childrenForFieldName('type').find((n) => n?.isNamed)?.text.replace(/\s+/g, ' ') ?? '';
 }
 
 /**
@@ -620,21 +741,39 @@ function walkValue(value: SyntaxNode | null, ctx: ExtractorContext, ownerId: str
   if (!value) return;
   // Outside a function body the core never asks for bare calls, so a value
   // that IS one (`property cache : T = build_cache`) is recorded here.
-  const bare = bareCallName(value);
-  if (bare) {
-    ctx.addUnresolvedReference({
-      fromNodeId: ownerId,
-      referenceName: bare,
-      referenceKind: 'calls',
-      filePath: ctx.filePath,
-      line: value.startPosition.row + 1,
-      column: value.startPosition.column,
-    });
-    return;
-  }
+  if (recordBareCall(value, ctx, ownerId)) return;
   ctx.pushScope(ownerId);
   ctx.visitNode(value);
   ctx.popScope();
+}
+
+/** Records the call `node` is when it is a bare one (bareCallName), made by the symbol `callerId`; whether it is. */
+function recordBareCall(node: SyntaxNode, ctx: ExtractorContext, callerId: string | undefined): boolean {
+  const name = bareCallName(node);
+  if (!name || !callerId) return false;
+  ctx.addUnresolvedReference({
+    fromNodeId: callerId,
+    referenceName: name,
+    referenceKind: 'calls',
+    filePath: ctx.filePath,
+    line: node.startPosition.row + 1,
+    column: node.startPosition.column,
+    candidates: crystalCallRecord(node),
+  });
+  return true;
+}
+
+/**
+ * walkValue for the value an accessor starts with, `getter x : T = m`: a call
+ * in it runs on the type, where one in the accessor's block runs on the
+ * instance, so each records that it is one (crystalCallRecord).
+ */
+function walkInitializer(value: SyntaxNode | null, ctx: ExtractorContext, ownerId: string): void {
+  if (!value) return;
+  const facts = syntaxFacts(value.tree);
+  facts.initializer = [value.startIndex, value.endIndex];
+  walkValue(value, ctx, ownerId);
+  facts.initializer = null;
 }
 
 /**
@@ -723,7 +862,7 @@ function extractAccessor(
   const value = arg.type === 'assign' ? getChildByField(arg, 'rhs')
     : arg.type === 'type_declaration' ? getChildByField(arg, 'value')
     : null;
-  walkValue(value, ctx, created.id);
+  walkInitializer(value, ctx, created.id);
   return created.id;
 }
 
@@ -949,6 +1088,11 @@ export const crystalExtractor: LanguageExtractor = {
         walkValue(getChildByField(node, 'rhs'), ctx, field.id);
         return true;
       }
+
+      // `helper` as a statement of a type's body or of a file: the core asks
+      // for bare calls in a def's body alone.
+      case 'identifier':
+        return recordBareCall(node, ctx, ctx.nodeStack[ctx.nodeStack.length - 1]);
 
       // `getter name : String` and friends, and `record Point, x : Int32`.
       case 'call': {

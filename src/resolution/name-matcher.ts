@@ -10404,7 +10404,7 @@ function rubyVisibleFrom(filePath: string): (decl: Node) => boolean {
 }
 
 /** Which declarations code in `filePath` runs with (isRubyDeclarationVisible), as a memo key. */
-function rubyRunOf(filePath: string): string {
+export function rubyRunOf(filePath: string): string {
   return rubyTestSuite(filePath) ?? '';
 }
 
@@ -10414,7 +10414,7 @@ function rubyRunOf(filePath: string): string {
  * (`::ApplicationController`, or `Outer::::Foo` inside a namespace), and is
  * the top-level constant all the same.
  */
-function rubyNamespacesNamed(qn: string, context: ResolutionContext, language = 'ruby'): Node[] {
+export function rubyNamespacesNamed(qn: string, context: ResolutionContext, language = 'ruby'): Node[] {
   const of = language === 'ruby' ? isRubyNamespace : (n: Node): boolean => isCrystalNamespace(n);
   const found = context.getNodesByQualifiedName(qn).filter(of);
   return qn.includes('::') ? found : [...found, ...context.getNodesByName(`::${qn}`).filter(of)];
@@ -10439,115 +10439,18 @@ function isCrystalNamespace(n: Node): boolean {
 function isRubyMethodInScope(method: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   const cut = method.qualifiedName.lastIndexOf('::');
   if (cut < 0) return true;
-  if (ref.language === 'crystal') return isCrystalMethodInScope(method, method.qualifiedName.slice(0, cut), ref, context);
+  // The one bare Crystal call that gets here, in an instance method of a module
+  // whose own ancestry has no method of the name (matchCrystalCall): not judged.
+  if (ref.language === 'crystal') return isRubyDeclarationVisible(method, ref.filePath);
   const here = rubyInnermostScope(ref, context);
-  if (!here || !isRubyInstanceScope(here)) return true;
+  if (!here || here.kind !== 'class') return true;
   return isRubyDeclarationVisible(method, ref.filePath) &&
-    rubyAncestry(here.qualifiedName, context, false, ref.filePath, here.language).has(method.qualifiedName.slice(0, cut));
-}
-
-/**
- * Whether a bare Crystal call can mean `method` of `owner`. In an instance
- * method of a class, struct or enum, self is an instance: the type's
- * instance methods and its ancestors'. In a `def self.` or the body of a
- * type, self is the type: its class side (crystalClassSide). Anywhere else
- * — a top-level def, a block at the top of a file (a Kemal route, a spec's
- * `it`) — self is the program, which answers only top-level defs, none of a
- * type's but those a top-level `include` mixes in. A module's instance method
- * runs on whatever includes it, and is not judged.
- */
-function isCrystalMethodInScope(method: Node, owner: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  if (!isRubyDeclarationVisible(method, ref.filePath)) return false;
-  const here = rubyInnermostScope(ref, context);
-  // The top level answers the methods of a module a top-level `include`
-  // mixes into it, wherever that is written in the run.
-  if (!here) {
-    return method.isStatic !== true &&
-      crystalTopLevelOwners(context, ref.filePath).has(owner);
-  }
-  const caller = context.getNodeById?.(ref.fromNodeId);
-  // An instance method, a getter's block and an instance variable's
-  // initializer all run on an instance. A module's method does on whatever
-  // includes it; its getter's block and its initializer are held to what the
-  // module's own ancestry answers.
-  if (caller && isCrystalInstanceCaller(caller)) {
-    if (!isRubyInstanceScope(here) && caller.kind === 'method') return true;
-    return method.isStatic !== true && rubyAncestry(here.qualifiedName, context, true, ref.filePath, 'crystal').has(owner);
-  }
-  return crystalClassSide(here.qualifiedName, context, ref.filePath).some((side) => side.owner === owner && onCrystalSide(method, side));
-}
-
-/** Whether a method of the side's owner is one that side answers with: a `def self.` or what isCrystalClassCallable names, or an instance method. */
-function onCrystalSide(method: Node, side: CrystalClassSide): boolean {
-  return side.isStatic === (method.isStatic === true) || (side.isStatic && isCrystalClassCallable(method));
-}
-
-/**
- * A macro (`macro column(name)`) or a lib's `fun`: called on the type that
- * declares it, `column :name` in its body or a subclass's, `LibC.open(…)`,
- * though the extractor records neither as a `def self.`.
- */
-function isCrystalClassCallable(method: Node): boolean {
-  return method.kind === 'method' && /^(?:macro|fun)\s/.test(method.signature ?? '');
-}
-
-/** Whether the code of `caller` runs on an instance of its type: a method, a getter's block or an instance variable's initializer. */
-function isCrystalInstanceCaller(caller: Node): boolean {
-  return caller.isStatic !== true && (caller.kind === 'method' || caller.kind === 'property' || caller.kind === 'field');
-}
-
-/** What the top-level `include`s of a project name, by the run they are written in ('' is production code's), and what each run answers through them. */
-interface CrystalTopLevel {
-  included: Map<string, string[]>;
-  owners: Map<string, Set<string>>;
-}
-
-const CRYSTAL_TOP_LEVEL = new WeakMap<ResolutionContext, CrystalTopLevel>();
-
-/**
- * The modules, their ancestors included, whose methods the top level answers
- * for code in a file `from`: those a top-level `include` mixes into the
- * program, wherever it is written, a test suite's own only in that suite's
- * runs. The includes are read once, from what the extractor recorded on each
- * file (extraction/crystal-type-record.ts), and looked up once for each run.
- */
-function crystalTopLevelOwners(context: ResolutionContext, from: string): Set<string> {
-  let top = CRYSTAL_TOP_LEVEL.get(context);
-  if (!top) {
-    CRYSTAL_TOP_LEVEL.set(context, (top = { included: new Map(), owners: new Map() }));
-    for (const file of context.getNodesByKind('file')) {
-      if (file.language !== 'crystal' || !file.signature) continue;
-      const run = rubyRunOf(file.filePath);
-      const names = top.included.get(run) ?? [];
-      for (const mix of readCrystalTypeRecord(file.signature).mixins) if (mix.verb === 'include') names.push(mix.name);
-      top.included.set(run, names);
-    }
-  }
-  const run = rubyRunOf(from);
-  let owners = top.owners.get(run);
-  if (!owners) {
-    top.owners.set(run, (owners = new Set()));
-    const names = new Set([...(top.included.get('') ?? []), ...(top.included.get(run) ?? [])]);
-    for (const name of names) {
-      const module = rubyConstantQn(name.replace(/^::/, ''), '', context, 'crystal');
-      for (const owner of rubyAncestry(module, context, true, from, 'crystal')) owners.add(owner);
-    }
-  }
-  return owners;
+    rubyAncestry(here.qualifiedName, context, false, ref.filePath).has(method.qualifiedName.slice(0, cut));
 }
 
 /** Whether a file is a test suite's (`spec/`, `test/`): what it declares, only that suite runs with. */
 export function isRubySuiteFile(filePath: string): boolean {
   return rubyTestSuite(filePath) !== null;
-}
-
-/**
- * Whether a bare call written in this class-like scope is a call on an
- * instance of it: a Ruby class, and a Crystal class, struct or enum (Crystal
- * types carry methods in all three).
- */
-function isRubyInstanceScope(scope: Node): boolean {
-  return scope.kind === 'class' || (scope.language === 'crystal' && (scope.kind === 'struct' || scope.kind === 'enum'));
 }
 
 /**
@@ -10566,78 +10469,28 @@ function isRubyInstanceScope(scope: Node): boolean {
 function rubyFirstInAncestry(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node | null {
   if (candidates.length < 2) return null;
   const caller = context.getNodeById?.(ref.fromNodeId);
-  if (!caller || caller.kind !== 'method' || caller.language !== ref.language || caller.isStatic === true) return null;
+  if (!caller || caller.kind !== 'method' || caller.language !== 'ruby' || caller.isStatic === true) return null;
   const here = rubyInnermostScope(ref, context);
-  if (!here || !isRubyInstanceScope(here)) return null;
+  if (!here || here.kind !== 'class') return null;
   // One the reference may not link to (production code to a test helper's
   // `test_case.rb`, a test to another suite's) is out of the running.
   const byOwner = new Map<string, Node[]>();
   for (const c of candidates) {
     const cut = c.qualifiedName.lastIndexOf('::');
-    if (!definesMethod(c) || c.isStatic === true || cut < 0) return null;
+    if (c.kind !== 'method' || c.isStatic === true || cut < 0) return null;
     if (!isVisibleAcrossFiles(c, ref, context) || !isRubyDeclarationVisible(c, ref.filePath)) continue;
     const owner = c.qualifiedName.slice(0, cut);
     byOwner.set(owner, [...(byOwner.get(owner) ?? []), c]);
   }
-  for (const owner of rubyAncestry(here.qualifiedName, context, true, ref.filePath, ref.language)) {
+  for (const owner of rubyAncestry(here.qualifiedName, context, true, ref.filePath)) {
     const methods = byOwner.get(owner);
     if (!methods) continue;
-    const below = rubyAncestry(owner, context, true, ref.filePath, ref.language);
+    const below = rubyAncestry(owner, context, true, ref.filePath);
     return [...byOwner.keys()].every((other) => below.has(other))
       ? methods.find((m) => m.filePath === ref.filePath) ?? methods[0]!
       : null;
   }
   return null;
-}
-
-/** The methods among `candidates` that self answers a bare Crystal call with, by the side of its type each is found on, nearest first. */
-function crystalSelfMethods(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): { side: CrystalClassSide; methods: Node[] }[] {
-  const caller = context.getNodeById?.(ref.fromNodeId);
-  const here = rubyInnermostScope(ref, context);
-  if (!caller || !here) return [];
-  const byOwner = new Map<string, Node[]>();
-  for (const c of candidates) {
-    const cut = c.qualifiedName.lastIndexOf('::');
-    if (cut < 0 || !definesMethod(c)) continue;
-    const owner = c.qualifiedName.slice(0, cut);
-    byOwner.set(owner, [...(byOwner.get(owner) ?? []), c]);
-  }
-  if (byOwner.size === 0) return [];
-  const sides: CrystalClassSide[] = isCrystalInstanceCaller(caller)
-    ? crystalInstanceSides(here.qualifiedName, context, ref.filePath)
-    : crystalClassSide(here.qualifiedName, context, ref.filePath);
-  return sides.map((side) => ({
-    side, methods: (byOwner.get(side.owner) ?? []).filter((n) => onCrystalSide(n, side)),
-  })).filter((f) => f.methods.length > 0);
-}
-
-/**
- * Of the candidates of a bare Crystal call, those self answers with, when it
- * answers at all: Crystal asks for a top-level def only where self has no
- * method of the name, so a `def hook` at the top of the caller's own file is
- * never what `hook` means in a class that inherits one.
- */
-function crystalMethodsOfSelf(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
-  if (candidates.length < 2) return candidates;
-  const answers = new Set(crystalSelfMethods(candidates, ref, context).flatMap((f) => f.methods));
-  return answers.size > 0 ? candidates.filter((c) => answers.has(c)) : candidates;
-}
-
-/**
- * Of the methods a bare Crystal call can mean, the one Crystal runs: the
- * first that self finds, up the type's ancestry for an instance, its class
- * side for the type (crystalClassSide). Only when that order holds whatever
- * order the files load in, as in rubyFirstInAncestry: two modules mixed into
- * one type leave the choice to the other rules, and so null does.
- */
-function crystalFirstInScope(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node | null {
-  if (candidates.length < 2) return null;
-  const found = crystalSelfMethods(candidates, ref, context);
-  const first = found[0];
-  if (!first) return null;
-  const below = first.side.isStatic ? null : rubyAncestry(first.side.owner, context, true, ref.filePath, 'crystal');
-  if (below && !found.every(({ side }) => side.depth > first.side.depth || (!side.isStatic && below.has(side.owner)))) return null;
-  return first.methods.find((m) => m.filePath === ref.filePath) ?? first.methods[0]!;
 }
 
 /**
@@ -10685,7 +10538,7 @@ interface RubyMixins {
  * there. The module mixed in last is asked first: rails' `save!` is
  * `Transactions`', which `Base` includes after `Persistence`.
  */
-function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
+export function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
   let memo = RUBY_MIXINS.get(context);
   if (!memo) RUBY_MIXINS.set(context, (memo = new Map()));
   const hit = memo.get(decl.id);
@@ -10742,99 +10595,6 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
   return found;
 }
 
-const CRYSTAL_CLASS_SIDES = new WeakMap<ResolutionContext, Map<string, CrystalClassSide[]>>();
-
-/** One place a Crystal call on a type looks for its method: `owner`'s `def self.` methods, or its instance methods. */
-export interface CrystalClassSide {
-  owner: string;
-  isStatic: boolean;
-  /** How many superclasses up the type it belongs to is: 0 for the type's own and what it extends. */
-  depth: number;
-}
-
-/**
- * Where a Crystal call on a type — `Foo.m`, or a bare `m` in a `def self.` of
- * `Foo` — finds `m`, in the order Crystal looks: for the type and then each
- * of its superclasses, its own `def self.` methods, then the instance
- * methods of each module it `extend`s (`extend self` among them) and of
- * those modules' ancestry. Never an instance method of the type or of a
- * module it includes. Read `from` a file, only the declarations that file
- * runs with count (isRubyDeclarationVisible).
- */
-export function crystalClassSide(qn: string, context: ResolutionContext, from: string): CrystalClassSide[] {
-  let memo = CRYSTAL_CLASS_SIDES.get(context);
-  if (!memo) CRYSTAL_CLASS_SIDES.set(context, (memo = new Map()));
-  const key = `${rubyRunOf(from)}\0${qn}`;
-  const hit = memo.get(key);
-  if (hit) return hit;
-  const sides: CrystalClassSide[] = [];
-  const seen = new Set<string>();
-  const add = (owner: string, isStatic: boolean): void => {
-    const k = `${isStatic ? 'static ' : ''}${owner}`;
-    if (seen.has(k) || seen.size >= 250) return;
-    seen.add(k);
-    sides.push({ owner, isStatic, depth: classes.size - 1 });
-  };
-  const classes = new Set<string>();
-  for (let cls: string | null = qn; cls !== null && !classes.has(cls) && classes.size < 250;) {
-    classes.add(cls);
-    add(cls, true);
-    const decls: Node[] = rubyNamespacesNamed(cls, context, 'crystal').filter((d) => isRubyDeclarationVisible(d, from));
-    for (const decl of decls) {
-      for (const module of rubyMixinsOf(decl, context).extended) {
-        for (const owner of rubyAncestry(module, context, true, from, 'crystal')) add(owner, false);
-      }
-    }
-    cls = decls.map((decl) => rubyMixinsOf(decl, context).superclass).find((up) => up !== null) ?? null;
-  }
-  memo.set(key, sides);
-  return sides;
-}
-
-const CRYSTAL_INSTANCE_SIDES = new WeakMap<ResolutionContext, Map<string, CrystalClassSide[]>>();
-
-/**
- * Where a bare Crystal call on an instance of `qn` finds its method, in the
- * order Crystal looks (rubyAncestry), each owner with how many superclasses
- * up it is: a module the type includes answers before the type's superclass,
- * whatever order the files load in. One reached at two depths counts as the
- * farther, so it never claims an order it may not have.
- */
-function crystalInstanceSides(qn: string, context: ResolutionContext, from: string): CrystalClassSide[] {
-  let memo = CRYSTAL_INSTANCE_SIDES.get(context);
-  if (!memo) CRYSTAL_INSTANCE_SIDES.set(context, (memo = new Map()));
-  const key = `${rubyRunOf(from)}\0${qn}`;
-  const hit = memo.get(key);
-  if (hit) return hit;
-  const depths = new Map<string, number>();
-  const classes = new Set<string>();
-  for (let cls: string | null = qn; cls !== null && !classes.has(cls) && classes.size < 250;) {
-    for (const owner of rubyAncestry(cls, context, true, from, 'crystal')) depths.set(owner, classes.size);
-    classes.add(cls);
-    cls = rubyNamespacesNamed(cls, context, 'crystal').filter((d) => isRubyDeclarationVisible(d, from))
-      .map((d) => rubyMixinsOf(d, context).superclass).find((up) => up !== null) ?? null;
-  }
-  const sides = [...rubyAncestry(qn, context, true, from, 'crystal')]
-    .map((owner) => ({ owner, isStatic: false, depth: depths.get(owner) ?? 0 }));
-  memo.set(key, sides);
-  return sides;
-}
-
-/**
- * The method a Crystal call on the type `qn` reaches (crystalClassSide), its
- * own first: null when no class-side method of the name is found, an
- * instance method or an instance getter of the type never being one.
- */
-export function crystalClassMethodOf(qn: string, name: string, context: ResolutionContext, from: string): { node: Node; own: boolean } | null {
-  for (const side of crystalClassSide(qn, context, from)) {
-    // A `class_getter` is a class-side method as a `def self.` is.
-    const methods = rubyMethodsOf(side.owner, name, context, from, 'crystal')
-      .filter((n) => onCrystalSide(n, side));
-    if (methods.length > 0) return { node: methods.find((n) => n.filePath === from) ?? methods[0]!, own: side.owner === qn };
-  }
-  return null;
-}
-
 /**
  * A Ruby class's qualified name, those of its superclasses, and of every
  * module mixed into any of them, in the order Ruby looks a method up. For
@@ -10842,11 +10602,10 @@ export function crystalClassMethodOf(qn: string, name: string, context: Resoluti
  * left out: its methods are the class's own. Read `from` a file, only the
  * declarations that file runs with count (isRubyDeclarationVisible).
  */
-export function rubyAncestry(qn: string, context: ResolutionContext, instance = false, from?: string, language = 'ruby'): Set<string> {
+export function rubyAncestry(qn: string, context: ResolutionContext, instance = false, from?: string): Set<string> {
   let memo = RUBY_ANCESTRY.get(context);
   if (!memo) RUBY_ANCESTRY.set(context, (memo = new Map()));
-  // Crystal reads its own declarations: a Ruby class of one name is no Crystal one's ancestor.
-  const key = `${language === 'ruby' ? '' : `${language}\0`}${instance ? 'instance ' : ''}${from === undefined ? '' : `${rubyRunOf(from)}\0`}${qn}`;
+  const key = `${instance ? 'instance ' : ''}${from === undefined ? '' : `${rubyRunOf(from)}\0`}${qn}`;
   const hit = memo.get(key);
   if (hit) return hit;
   const seen = new Set<string>();
@@ -10854,7 +10613,7 @@ export function rubyAncestry(qn: string, context: ResolutionContext, instance = 
   const visit = (q: string): void => {
     if (seen.has(q) || seen.size >= 250) return;
     seen.add(q);
-    const mixins = rubyNamespacesNamed(q, context, language)
+    const mixins = rubyNamespacesNamed(q, context)
       .filter((decl) => from === undefined || isRubyDeclarationVisible(decl, from))
       .map((decl) => rubyMixinsOf(decl, context));
     for (const m of mixins) m.prepended.forEach(visit);
@@ -10899,16 +10658,14 @@ const RUBY_METHOD_OWNERS = new WeakMap<ResolutionContext, Map<string, Map<string
  * `from` runs with when given. A walk up a class's ancestors asks this of
  * each one, for each method name.
  */
-export function rubyMethodsOf(owner: string, name: string, context: ResolutionContext, from?: string, language = 'ruby'): Node[] {
+export function rubyMethodsOf(owner: string, name: string, context: ResolutionContext, from?: string): Node[] {
   let memo = RUBY_METHOD_OWNERS.get(context);
   if (!memo) RUBY_METHOD_OWNERS.set(context, (memo = new Map()));
-  // A Crystal type's getters and properties are methods of it too.
-  const key = language === 'ruby' ? name : `${language}\0${name}`;
-  let owners = memo.get(key);
+  let owners = memo.get(name);
   if (!owners) {
-    memo.set(key, (owners = new Map()));
+    memo.set(name, (owners = new Map()));
     for (const n of context.getNodesByName(name)) {
-      if (n.language !== language || !(language === 'ruby' ? n.kind === 'method' : definesMethod(n))) continue;
+      if (n.kind !== 'method' || n.language !== 'ruby') continue;
       const at = n.qualifiedName.lastIndexOf('::');
       if (at < 0) continue;
       const of = n.qualifiedName.slice(0, at);
@@ -10938,8 +10695,7 @@ function rubyFileScopes(ref: UnresolvedRef, context: ResolutionContext): Node[] 
   if (!memo) RUBY_FILE_SCOPES.set(context, (memo = new Map()));
   let scopes = memo.get(ref.filePath);
   if (!scopes) {
-    scopes = context.getNodesInFile(ref.filePath).filter((n) => n.kind === 'class' || n.kind === 'module' ||
-      (n.language === 'crystal' && (n.kind === 'struct' || n.kind === 'enum')))
+    scopes = context.getNodesInFile(ref.filePath).filter((n) => n.kind === 'class' || n.kind === 'module')
       .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine));
     memo.set(ref.filePath, scopes);
   }
@@ -17789,6 +17545,8 @@ export function matchByExactName(
     !(vbScoped && !isVbMemberInScope(n, ref, context)) &&
     !(vbUnqualified && !isVbNestedTypeInScope(n, ref, context)) &&
     !(rubyBare && definesMethod(n) && !isRubyMethodInScope(n, ref, context)) &&
+    // Crystal's top-level locals are the program's: no def sees `options = 1`.
+    !(rubyBare && ref.language === 'crystal' && n.kind === 'variable') &&
     !(cfmlBare && n.kind === 'method' && !isCfmlMethodInScope(n, ref, context)) &&
     !(javaBare && n.kind === 'method' && !isJavaMethodInScope(n, ref, context)) &&
     !(kotlinCall && !isKotlinTopLevelVisible(n, ref, context)) &&
@@ -17903,7 +17661,6 @@ export function matchByExactName(
     : dartTypeRef && dartPrefix === null ? preferOwnDartLibrary(filtered, ref, context)
     : swiftShape && swiftShape.shape !== 'chained' ? nearestSwiftMembers(filtered, ref, context)
     : kotlinBare ? lexicalKotlinMembers(filtered, ref, context)
-    : rubyBare && ref.language === 'crystal' ? crystalMethodsOfSelf(rubyMethodsOfCallerKind(filtered, ref, context), ref, context)
     : rubyBare ? rubyMethodsOfCallerKind(filtered, ref, context)
     : ref.language === 'ruby' ? rubyConstantPool(filtered, ref, context)
     : objcDeclaredType ? objcTypeDeclarations(filtered, ref) : cppSpecializationPool(filtered, ref, context);
@@ -17933,7 +17690,7 @@ export function matchByExactName(
   // (js-super-calls declines to place it), and its `super` is that
   // expression's parent, never the enclosing class's (#2497).
   const member = isJsSuperCallSite(ref, context) ? null
-    : (!rubyBare ? null : ref.language === 'crystal' ? crystalFirstInScope(candidates, ref, context) : rubyFirstInAncestry(candidates, ref, context)) ?? matchEnclosingScopeMember(ref, candidates, context);
+    : (rubyBare ? rubyFirstInAncestry(candidates, ref, context) : null) ?? matchEnclosingScopeMember(ref, candidates, context);
   // The scope names the member, not the overload: when the class declares
   // the name more than once, the one the arguments fit, else the nearest, is
   // chosen below — among those overloads only, so a sibling class's namesake
@@ -26479,9 +26236,6 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   RUBY_CONSTANT_NAMES.delete(context);
   RUBY_CONSTANTS_ENDING.delete(context);
   RUBY_CLASS_METHODS.delete(context);
-  CRYSTAL_CLASS_SIDES.delete(context);
-  CRYSTAL_INSTANCE_SIDES.delete(context);
-  CRYSTAL_TOP_LEVEL.delete(context);
   RUBY_TEST_SUITES.clear();
   CSHARP_TYPE_ARITY.delete(context);
   CSHARP_EXTENSION_METHODS.delete(context);
@@ -39926,7 +39680,7 @@ function pathProximityFromDirs(dir1: string[], filePath2: string): number {
  * Compute directory proximity between two file paths.
  * Returns a score based on the number of shared directory segments.
  */
-function computePathProximity(filePath1: string, filePath2: string): number {
+export function computePathProximity(filePath1: string, filePath2: string): number {
   const dir1 = filePath1.split('/');
   dir1.pop();
   return pathProximityFromDirs(dir1, filePath2);
@@ -40219,6 +39973,8 @@ export function matchFuzzy(
     !(kotlinBare && !isKotlinMemberReachable(n, ref, context)) &&
     !isKotlinNumberBitwise(n, ref) &&
     !(rubyBare && definesMethod(n) && !isRubyMethodInScope(n, ref, context)) &&
+    // Crystal's top-level locals are the program's: no def sees `options = 1`.
+    !(rubyBare && ref.language === 'crystal' && n.kind === 'variable') &&
     !(cfmlBare && n.kind === 'method' && !isCfmlMethodInScope(n, ref, context)) &&
     !(vbReceiver !== null && !isVbMemberReachable(n, vbReceiver)) &&
     !(vbReceiver && !/^(?:me|mybase|myclass)$/i.test(vbReceiver) && !isVbTypeQualifiedBy(n, vbReceiver, ref.filePath, context)) &&

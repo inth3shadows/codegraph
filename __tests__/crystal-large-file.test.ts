@@ -193,4 +193,20 @@ describe('Crystal resolution', () => {
     expect(large.calls).toBe(4 * small.calls);
     expect(large.work).toBeLessThanOrEqual(8 * small.work);
   });
+
+  it('looks a name up once, however many types define it and however many calls ask', async () => {
+    // Each `hook` of an unrelated type is a candidate for every call; so is each overload.
+    const wide = (n: number): Record<string, string> => ({
+      'src/others.cr': Array.from({ length: n }, (_, i) => `class Other${i}\n  def hook(x)\n  end\nend\n`).join(''),
+      'src/base.cr': `class Base\n${Array.from({ length: n }, (_, i) => `  def hook(a${i}, *, k${i})\n  end\n`).join('')}  def hook(x)\n  end\n  def self.make(x)\n  end\nend\n`,
+      'src/leaf.cr': `class Leaf < Base\n${Array.from({ length: n }, (_, i) =>
+        `  def m${i}(other : Base)\n    hook 1\n    other.hook 1\n    Leaf.make 1\n  end\n`).join('')}end\n`,
+    });
+    const small = await resolveCounting(wide(50));
+    const large = await resolveCounting(wide(200));
+    // `hook 1` and `other.hook 1` are one edge.
+    expect(small.calls).toBeGreaterThanOrEqual(100);
+    expect(large.calls).toBe(4 * small.calls);
+    expect(large.work).toBeLessThanOrEqual(8 * small.work);
+  });
 });

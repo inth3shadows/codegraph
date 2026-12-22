@@ -51,7 +51,7 @@ import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
-import { clearCrystalReceiverMemos, matchCrystalReceiverCall } from './crystal-receivers';
+import { clearCrystalReceiverMemos, matchCrystalCall } from './crystal-receivers';
 import { importsBoundTo, importsReadBy } from './import-lookup';
 import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, resolveCrystalRequire, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { isBashRef, resolveBashRef, clearBashResolutionMemos } from './bash-resolution';
@@ -64,7 +64,7 @@ import { synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
-import { IMPORT_TYPE_RECORDS_KEY, recordedCrystalParamType, recordedImportType, resolverCandidates } from '../extraction/import-type-record';
+import { IMPORT_TYPE_RECORDS_KEY, isResolverRecord, recordedImportType, resolverCandidates } from '../extraction/import-type-record';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
@@ -2098,10 +2098,10 @@ export class ReferenceResolver {
     // project declares (see ./ruby-constant-paths). The pre-filter below
     // drops a `::`-rooted name, and the strategies past it would take a
     // namesake by its last name.
-    // A Crystal call on a receiver reaches a method of the type the code
-    // gives the receiver, every type name read by its whole path, or nothing
-    // (see ./crystal-receivers).
-    const crystalCall = matchCrystalReceiverCall(ref, this.context);
+    // A Crystal call reaches a method of what it is on, the type the code
+    // gives its receiver or what the code around it runs on, or nothing (see
+    // ./crystal-receivers).
+    const crystalCall = matchCrystalCall(ref, this.context);
     if (crystalCall !== undefined) return this.gateLanguage(crystalCall, ref);
 
     const rubyPath = matchRubyConstantPathRef(ref, this.context);
@@ -2513,9 +2513,9 @@ export class ReferenceResolver {
           ...(ref.original.referenceKind !== kind ? { refKind: ref.original.referenceKind } : {}),
           // An import type's record (import-type-record.ts) is part of the
           // reference too: resurrected without it, `import("./m").A.B` would
-          // be read as a name alone. So is the type a Crystal call records
-          // for its receiver.
-          ...(recordedImportType(ref.original) || recordedCrystalParamType(ref.original) ? { refCandidates: ref.original.candidates } : {}),
+          // be read as a name alone. So is what a Crystal call records of its
+          // receiver and its arguments.
+          ...(recordedImportType(ref.original) || (ref.original.language === 'crystal' && isResolverRecord(ref.original.candidates)) ? { refCandidates: ref.original.candidates } : {}),
           // Uniform marker for function-as-value edges (#756), regardless of
           // which strategy resolved them (import vs matchFunctionRef) — lets
           // tooling label "callback registration" and lets validation diff

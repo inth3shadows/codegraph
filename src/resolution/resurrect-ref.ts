@@ -4,13 +4,13 @@
  */
 
 import type { Edge, Language, ReferenceKind, UnresolvedReference } from '../types';
-import { CRYSTAL_PARAM_RECEIVER_MARK, IMPORT_TYPE_MARK } from '../extraction/import-type-record';
+import { isResolverRecord } from '../extraction/import-type-record';
 
 /**
  * Resurrect a resolution edge that is about to be dropped (its target symbol
  * was removed, renamed, or its whole file deleted) as the ORIGINAL unresolved
  * reference that created it, read from the refName/refKind stamp (and an
- * import type's or a Crystal receiver's refCandidates) `createEdges` writes
+ * import type's or a Crystal call's refCandidates) `createEdges` writes
  * into edge metadata.
  * Inserted as status='pending', the ref is consumed by the same sync's
  * resolution sweep: it rebinds to an alternative definition if one exists, or
@@ -29,9 +29,9 @@ export function resurrectRefFromDroppedEdge(
   const refName = e.metadata?.refName;
   if (typeof refName !== 'string' || refName.length === 0) return null;
   const refKind = typeof e.metadata?.refKind === 'string' ? (e.metadata.refKind as ReferenceKind) : e.kind;
-  // An import type's record or a Crystal receiver's, `createEdges` stamps it as refCandidates.
+  // An import type's record or a Crystal call's: `createEdges` stamps it as refCandidates.
   const stamped = e.metadata?.refCandidates;
-  const candidates = Array.isArray(stamped) && (stamped[0] === IMPORT_TYPE_MARK || stamped[0] === CRYSTAL_PARAM_RECEIVER_MARK) && stamped.every((c) => typeof c === 'string')
+  const candidates = Array.isArray(stamped) && isResolverRecord(stamped) && stamped.every((c) => typeof c === 'string')
     ? (stamped as string[])
     : undefined;
   return {

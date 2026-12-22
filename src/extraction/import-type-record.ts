@@ -74,17 +74,37 @@ export const CRYSTAL_LOCAL_RECEIVER_MARK = 'crystal:local';
  */
 export const CRYSTAL_PARAM_RECEIVER_MARK = 'crystal:param';
 
+/**
+ * Any other Crystal call: a bare one, or one on a receiver this file has no
+ * mark for. This and CRYSTAL_PARAM_RECEIVER_MARK's type are followed by what
+ * the call passes (crystal-call-record.ts), which says which def it fits.
+ */
+export const CRYSTAL_CALL_MARK = 'crystal:call';
+
+/** What a Crystal call records of what it passes, for readCrystalShape. */
+export function recordedCrystalShape(ref: { candidates?: string[] }): readonly string[] {
+  const c = ref.candidates;
+  return c?.[0] === CRYSTAL_CALL_MARK ? c.slice(1) : c?.[0] === CRYSTAL_PARAM_RECEIVER_MARK ? c.slice(2) : [];
+}
+
 /** The type's path a Crystal call records for its receiver, a parameter; null when it records none. */
 export function recordedCrystalParamType(ref: { candidates?: string[] }): string | null {
   return ref.candidates?.[0] === CRYSTAL_PARAM_RECEIVER_MARK ? ref.candidates[1] ?? null : null;
 }
 
+/** The first entry of the `candidates` the resolver reads: an import type's record or a Crystal call's. */
+const RECORD_MARKS: ReadonlySet<string> = new Set([IMPORT_TYPE_MARK, CRYSTAL_LOCAL_RECEIVER_MARK, CRYSTAL_PARAM_RECEIVER_MARK, CRYSTAL_CALL_MARK]);
+
+/** Whether a reference's `candidates` are a record the resolver reads, which an edge keeps for the reference it may become again. */
+export function isResolverRecord(candidates: readonly unknown[] | undefined): boolean {
+  return RECORD_MARKS.has(candidates?.[0] as string);
+}
+
 /**
- * What of a stored reference's `candidates` the resolver is handed: an import
- * type's record or a Crystal receiver's, which it reads, and nothing else (the other lists a reference may carry were never handed to
- * it).
+ * What of a stored reference's `candidates` the resolver is handed: a record
+ * it reads (isResolverRecord), and nothing else (the other lists a reference
+ * may carry were never handed to it).
  */
 export function resolverCandidates(ref: { candidates?: string[] }): { candidates?: string[] } {
-  const first = ref.candidates?.[0];
-  return first === IMPORT_TYPE_MARK || first === CRYSTAL_LOCAL_RECEIVER_MARK || first === CRYSTAL_PARAM_RECEIVER_MARK ? { candidates: ref.candidates } : {};
+  return isResolverRecord(ref.candidates) ? { candidates: ref.candidates } : {};
 }

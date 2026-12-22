@@ -1055,13 +1055,15 @@ export class CodeGraph {
   /**
    * What a Crystal file declares that a call elsewhere is resolved by: each
    * type, alias, constant, field, getter and def, by its kind, qualified name,
-   * side and signature, in one string a sync compares before and after. The
-   * signature is a def's whole header, a field's or getter's type, and for a
-   * type its type parameters, superclass, mixins and what its `initialize`
-   * types; the file's own is the modules it mixes into the top level (both
-   * extraction/crystal-type-record.ts). Lines are left out: a declaration
-   * moving down a file changes nothing. Of a type opened twice in the file,
-   * which opening comes first counts, as mixins are looked up in that order.
+   * side, visibility, signature and, for a def, what it takes and whether it
+   * yields (extraction/crystal-call-record.ts), in one string a sync compares
+   * before and after. The signature is a def's whole header, a field's or
+   * getter's type, and for a type its type parameters, superclass, mixins and
+   * what its `initialize` types; the file's own is the modules it mixes into the
+   * top level (both extraction/crystal-type-record.ts). Lines are left out: a
+   * declaration moving down a file changes nothing. Of a type opened twice in
+   * the file, which opening comes first counts, as mixins are looked up in that
+   * order.
    */
   private crystalDeclarations(filePath: string): string {
     const openings = new Map<string, number>();
@@ -1071,7 +1073,7 @@ export class CodeGraph {
       .map((n) => {
         let opening = 0;
         if (CRYSTAL_TYPE_KINDS.has(n.kind)) openings.set(n.qualifiedName, (opening = (openings.get(n.qualifiedName) ?? 0) + 1));
-        return `${n.kind}\0${n.qualifiedName}\0${opening}\0${n.isStatic === true ? 1 : 0}\0${n.signature ?? ''}`;
+        return `${n.kind}\0${n.qualifiedName}\0${opening}\0${n.isStatic === true ? 1 : 0}\0${n.visibility ?? ''}\0${n.signature ?? ''}\0${n.typeParameters?.join('\0') ?? ''}`;
       })
       .sort()
       .join('\n');
@@ -1425,10 +1427,10 @@ export class CodeGraph {
         // Crystal: a call on a receiver is typed by declarations in other
         // files (resolution/crystal-receivers.ts) — a getter's or an instance
         // variable's type, an `initialize` parameter, a subclass's def of the
-        // getter's name — and a bare one looked up through the superclasses
-        // and mixins they name, or a top-level `include`: so a declaration
-        // added, removed or changed moves what calls in files the sync never
-        // touched reach. When a changed or
+        // getter's name — and any call looked up through the superclasses and
+        // mixins they name, or a top-level `include`, for the first def its
+        // arguments fit: so a declaration added, removed or changed moves what
+        // calls in files the sync never touched reach. When a changed or
         // removed Crystal file's declarations differ, re-open every Crystal
         // resolution for the sweep below, as Bash does; a body-only edit
         // re-opens nothing.

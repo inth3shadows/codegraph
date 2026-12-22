@@ -50,7 +50,7 @@ import { frameworks } from './lazy-frameworks';
 import { pushAll } from '../utils';
 import { indexedMemberName } from '../search/object-member-names';
 import { importTypeModule, importTypeRecord } from './import-type-record';
-import { crystalReceiverRecord, recordCrystalTypeHead } from './languages/crystal';
+import { crystalCallRecord, crystalDefRecord, recordCrystalTypeHead } from './languages/crystal';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -2343,6 +2343,11 @@ export class TreeSitterExtractor {
     const mods = this.extractor?.extractModifiers?.(node);
     if (mods && mods.length > 0) {
       newNode.decorators = [...(newNode.decorators ?? []), ...mods];
+    }
+
+    if (this.language === 'crystal') {
+      const takes = crystalDefRecord(node);
+      if (takes) newNode.typeParameters = takes;
     }
 
     this.nodes.push(newNode);
@@ -6327,9 +6332,11 @@ export class TreeSitterExtractor {
       const receiverNode = getChildByField(node, 'receiver');
       const line = node.startPosition.row + 1;
       const column = node.startPosition.column;
+      // What the tree says of a Crystal call's receiver and arguments.
+      const recorded = this.language === 'crystal' ? { candidates: crystalCallRecord(node) } : {};
       if (!receiverNode) {
         // Bare `foo(...)` — just the method name (unchanged behavior).
-        this.unresolvedReferences.push({ fromNodeId: callerId, referenceName: methodName, referenceKind: 'calls', line, column });
+        this.unresolvedReferences.push({ fromNodeId: callerId, referenceName: methodName, referenceKind: 'calls', line, column, ...recorded });
         return;
       }
       // A Crystal generic instance (`Box(Int32).new`) names the bare type, which
@@ -6354,22 +6361,22 @@ export class TreeSitterExtractor {
           return;
         }
       }
-      const SKIP_RECEIVERS = new Set(['self', 'super']);
+      // Crystal's `super.m` is a call on what the superclass's method returned,
+      // which nothing types: it keeps its receiver and links nothing.
+      const SKIP_RECEIVERS = new Set(this.language === 'crystal' ? ['self'] : ['self', 'super']);
       const skip = SKIP_RECEIVERS.has(receiverName);
       // A call on what `Foo.new(…)` / `Billing::Card.new` made is a call on an
       // instance of that class: recorded as `new Foo().bar`, the shape a
       // constructed receiver has in every language, rather than the receiver's
       // text with its arguments in it (#684).
       const constructed = rubyConstructedClass(receiverNode, this.source);
-      const crystalReceiver = this.language === 'crystal' ? crystalReceiverRecord(receiverNode) : undefined;
       this.unresolvedReferences.push({
         fromNodeId: callerId,
         referenceName: skip ? methodName : constructed ? `new ${constructed}().${methodName}` : `${receiverName}.${methodName}`,
         referenceKind: 'calls',
         line,
         column,
-        // What the tree says of a Crystal local or parameter.
-        ...(crystalReceiver ? { candidates: crystalReceiver } : {}),
+        ...recorded,
       });
       // A capitalized (constant) receiver — `Foo.bar`, a class/module method call
       // — is itself a dependency on that constant; emit a `references` ref so a
@@ -8412,6 +8419,7 @@ export class TreeSitterExtractor {
               referenceKind: 'calls',
               line: node.startPosition.row + 1,
               column: node.startPosition.column,
+              ...(this.language === 'crystal' ? { candidates: crystalCallRecord(node) } : {}),
             });
           }
         }
