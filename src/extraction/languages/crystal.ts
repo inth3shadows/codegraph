@@ -69,6 +69,42 @@ function declaresParam(scope: SyntaxNode, name: string): boolean {
 }
 
 /**
+ * The identifiers `node` itself binds as locals of the scope it is written
+ * in: an assignment's targets, a splat one among them (`a, *rest = xs`; an
+ * assignment the parser could not finish leaves its targets on an ERROR), the
+ * variable of `x : T`, of `out x` and of an `asm` output, and the one a
+ * `rescue` names. A block's or a proc's parameters are its own scope's, and
+ * are read from its `params` (declaresParam). Every walk that asks what is
+ * local goes through here, so that no two disagree.
+ */
+function boundBy(node: SyntaxNode): SyntaxNode[] {
+  switch (node.type) {
+    case 'assign':
+    case 'op_assign':
+    case 'ERROR':
+      return identifiersIn(node.childrenForFieldName('lhs'));
+    case 'type_declaration':
+      return identifiersIn([getChildByField(node, 'var')]);
+    case 'rescue':
+      return identifiersIn([getChildByField(node, 'variable')]);
+    case 'out':
+      return identifiersIn(node.namedChildren);
+    case 'asm':
+      return identifiersIn(node.childrenForFieldName('outputs')
+        .flatMap((outputs: SyntaxNode | null) => outputs?.namedChildren ?? [])
+        .map((operand: SyntaxNode | null) => operand && getChildByField(operand, 'expression')));
+    default:
+      return [];
+  }
+}
+
+/** The identifiers among binding targets, a splat's (`*rest`) included; an attribute, an element or an instance variable is none. */
+function identifiersIn(targets: (SyntaxNode | null)[]): SyntaxNode[] {
+  return targets.map((t) => (t?.type === 'splat' ? t.namedChildren[0] : t))
+    .filter((t): t is SyntaxNode => t?.type === 'identifier');
+}
+
+/**
  * Per-tree cache of each scope's locals: container node id → name → offset of
  * the first assignment. Built once per scope so a spec file with thousands of
  * bare identifiers is walked once, not once per identifier.
@@ -76,7 +112,7 @@ function declaresParam(scope: SyntaxNode, name: string): boolean {
 const localsCache = new WeakMap<object, Map<number, Map<string, number>>>();
 
 /**
- * Locals assigned directly in `container`, not descending into nested blocks or
+ * Locals bound directly in `container` (boundBy), not descending into nested blocks or
  * defs/types: each of those is its own scope, and a block's locals are not
  * visible after it or in a sibling block.
  */
@@ -93,20 +129,9 @@ function localsOf(container: SyntaxNode): Map<string, number> {
   const stack: SyntaxNode[] = [container];
   while (stack.length > 0) {
     const current = stack.pop()!;
-    if (ASSIGN_TYPES.has(current.type)) {
-      for (const lhs of current.childrenForFieldName('lhs')) {
-        if (lhs?.type !== 'identifier') continue;
-        const seen = locals.get(lhs.text);
-        if (seen === undefined || lhs.startIndex < seen) locals.set(lhs.text, lhs.startIndex);
-      }
-    }
-    // `buffer : Int32 = 5` declares a typed local the same way `buffer = 5` does.
-    if (current.type === 'type_declaration') {
-      const declared = getChildByField(current, 'var');
-      if (declared?.type === 'identifier') {
-        const seen = locals.get(declared.text);
-        if (seen === undefined || declared.startIndex < seen) locals.set(declared.text, declared.startIndex);
-      }
+    for (const bound of boundBy(current)) {
+      const seen = locals.get(bound.text);
+      if (seen === undefined || bound.startIndex < seen) locals.set(bound.text, bound.startIndex);
     }
     for (const child of current.namedChildren) {
       if (child && child.type !== 'block' && !SCOPE_BOUNDARIES.has(child.type)) stack.push(child);
@@ -304,9 +329,9 @@ function isLocalReceiver(name: string, types: string[], kept: (SyntaxNode | null
 const assignedCache = new WeakMap<object, Map<number, Set<string>>>();
 
 /**
- * Every local name `scope` (a def, or the file) binds: assigned, declared
- * (`x : T`), a `rescue` variable or a block's parameter, in its own code and
- * its blocks', not in the defs and types inside it. Walked once per scope.
+ * Every local name `scope` (a def, or the file) binds (boundBy) or gives a
+ * block as a parameter, in its own code and its blocks', not in the defs and
+ * types inside it. Walked once per scope.
  */
 function assignedAnywhere(scope: SyntaxNode): Set<string> {
   let byScope = assignedCache.get(scope.tree);
@@ -317,15 +342,8 @@ function assignedAnywhere(scope: SyntaxNode): Set<string> {
   const stack: SyntaxNode[] = [scope];
   while (stack.length > 0) {
     const current = stack.pop()!;
-    if (ASSIGN_TYPES.has(current.type)) {
-      for (const lhs of current.childrenForFieldName('lhs')) if (lhs?.type === 'identifier') names.add(lhs.text);
-    } else if (current.type === 'type_declaration') {
-      const declared = getChildByField(current, 'var');
-      if (declared?.type === 'identifier') names.add(declared.text);
-    } else if (current.type === 'rescue') {
-      const variable = getChildByField(current, 'variable');
-      if (variable) names.add(variable.text);
-    } else if (current.type === 'block' || current.type === 'proc') {
+    for (const bound of boundBy(current)) names.add(bound.text);
+    if (current.type === 'block' || current.type === 'proc') {
       const params = getChildByField(current, 'params');
       for (const param of params?.namedChildren ?? []) {
         const n = param && getChildByField(param, 'name');

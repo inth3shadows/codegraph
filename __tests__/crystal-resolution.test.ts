@@ -1534,3 +1534,80 @@ end
   });
 });
 
+/** `callsOf(name)` over the files' graph: what each call in the symbol `name` links to. */
+async function calls(files: Record<string, string>, ask: (callsOf: (name: string) => string[], cg: CodeGraph) => void): Promise<void> {
+  const { cg, root } = await indexFiles(files);
+  try {
+    ask((name) => out(cg, find(cg, name), 'calls'), cg);
+  } finally {
+    cg.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** `Store#put` and `Other#put`: which one a call reaches says what typed its receiver. */
+const STORES = `class Store
+  def put(x)
+  end
+end
+class Other
+  def put(x)
+  end
+end
+lib LibX
+  fun make(x : Void*)
+end
+`;
+const STORE_PUT = 'Store::put@2';
+const OTHER_PUT = 'Other::put@6';
+
+describe("Crystal splat targets and `out` arguments are locals (round 5: CR4-1, V3)", () => {
+  it('links nothing on one, and the getter\'s type where nothing binds the name', async () => {
+    const bindings: Record<string, string> = {
+      splat: 'first, *store = list',
+      splatFirst: '*store, last = list',
+      out: 'LibX.make(out store)',
+      outBare: 'LibX.make out store',
+      outNamed: 'LibX.make(x: out store)',
+      asm: 'asm("nop" : "=r"(store))',
+      nested: 'list.each { |(a, store)| a }',
+      inBlock: 'list.each { LibX.make(out store) }',
+      condition: 'while store = list.shift\n    end',
+      rescued: 'begin\n    rescue store\n    end',
+    };
+    for (const [shape, binding] of Object.entries(bindings)) {
+      await calls({
+        'src/stores.cr': STORES,
+        'src/svc.cr': `class Svc\n  getter store : Store\n  def m(list)\n    ${binding}\n    store.put 1\n  end\n  def plain(list)\n    first, *rest = list\n    store.put 1\n  end\nend\n`,
+      }, (callsOf) => {
+        expect(callsOf('Svc::m').filter((c) => c.includes('put')), shape).toEqual([]);
+        expect(callsOf('Svc::plain'), shape).toEqual([STORE_PUT]);
+      });
+    }
+  });
+
+  it('is no bare call either', async () => {
+    await calls({
+      'src/svc.cr': `class Svc
+  def rest
+  end
+  def total
+  end
+  def m(list)
+    first, *rest = list
+    LibX.make(out total)
+    rest
+    total
+  end
+  def plain
+    rest
+    total
+  end
+end
+`,
+    }, (callsOf) => {
+      expect(callsOf('Svc::m')).toEqual([]);
+      expect(callsOf('Svc::plain')).toEqual(['Svc::rest@2', 'Svc::total@4']);
+    });
+  });
+});
