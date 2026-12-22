@@ -93,7 +93,6 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   csharp: ['.cs'],
   php: ['.php'],
   ruby: ['.rb'],
-  crystal: ['.cr'],
   objc: ['.h', '.m', '.mm'],
   nix: ['.nix', '/default.nix'],
 };
@@ -447,11 +446,12 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
 /**
  * The languages the native kernel's port of `resolveImportPath` answers for
  * (codegraph-kernel/src/resolve/import_path.rs). Bash stays with the
- * TypeScript reference, where the fork implements shell sourcing rules.
+ * TypeScript reference, where the fork implements shell sourcing rules, and
+ * so does Crystal, whose two lookups `resolveRelativeImport` tries itself.
  * An unknown string also stays there: `EXTENSION_RESOLUTION[language]` can
  * read `Object.prototype` for a name such as `constructor`.
  */
-const IMPORT_PATH_LANGUAGES: ReadonlySet<string> = new Set(LANGUAGES.filter((language) => language !== 'bash'));
+const IMPORT_PATH_LANGUAGES: ReadonlySet<string> = new Set(LANGUAGES.filter((language) => language !== 'bash' && language !== 'crystal'));
 
 /**
  * The project file an import specifier written in `fromFile` names, or null:
@@ -1747,12 +1747,14 @@ function resolveRelativeImport(
     }
   }
 
-  // Crystal's second lookup: `require "./store"` is `store.cr`, else the
-  // directory's own `store/store.cr`.
+  // Crystal's two lookups: `require "./store"` is `store.cr`, else the
+  // directory's own `store/store.cr`. Not in `EXTENSION_RESOLUTION`: the
+  // kernel's port is held to that table and does not answer for Crystal.
   if (language === 'crystal' && relativePath !== '') {
-    const candidatePath = `${relativePath}/${path.posix.basename(relativePath)}.cr`;
-    if (context.fileExists(candidatePath)) {
-      return candidatePath;
+    for (const candidatePath of [`${relativePath}.cr`, `${relativePath}/${path.posix.basename(relativePath)}.cr`]) {
+      if (context.fileExists(candidatePath)) {
+        return candidatePath;
+      }
     }
   }
 
