@@ -80,8 +80,8 @@ interface Scope {
   deferred: boolean;
 }
 
-/** Tokens and nodes the walker visits, for the test that it reads a file once per pass. */
-export const tclWalkWork = { visits: 0 };
+/** Tokens and nodes the walker visits, and imports it looks at, for the tests that it reads a file once per pass. */
+export const tclWalkWork = { visits: 0, importChecks: 0 };
 
 /** A Tcl name's segments: its separator is two or more colons. */
 function segments(name: string): string[] {
@@ -209,6 +209,12 @@ interface ImportEntry {
   pattern: RegExp | null;
 }
 
+/** A namespace's imports, indexed once: the first exact import of each name, and the patterns, each with its place in the file's order. */
+interface ImportIndex {
+  exact: Map<string, { at: number; entry: ImportEntry }>;
+  patterns: { at: number; entry: ImportEntry }[];
+}
+
 /**
  * Reads one file. Run twice: first to collect (`facts` null) the procs, imports
  * and paths of each namespace, which a call needs from anywhere in the file (a
@@ -225,7 +231,8 @@ interface ImportEntry {
  */
 class TclWalker {
   readonly collected: FileFacts = { procs: new Set(), imports: new Map(), paths: new Set() };
-  private importEntries = new Map<string, ImportEntry[]>();
+  private importIndexes = new Map<string, ImportIndex>();
+  private chains = new Map<string, string[]>();
   private openBraces = new Map<number, number>();
 
   constructor(
@@ -882,37 +889,53 @@ class TclWalker {
    * list; a `namespace path` leaves only `ns`'s own). From any namespace but
    * the global one the global namespace is never looked in (ruling R-A):
    * whether another file imports or paths into `ns` is not known here.
+   * Worked out once per name and namespace.
    */
   private chain(name: string, ns: string): string[] | null {
+    const memo = `${ns} ${name}`;
+    const known = this.chains.get(memo);
+    if (known) return known;
     const parts = segments(name);
+    let keys: string[] | null;
     if (parts.length > 1) {
       const q = qualify(parts[0] === '' ? '' : ns, name);
-      return q ? [keyIn(q.ns, q.name)] : null;
+      keys = q ? [keyIn(q.ns, q.name)] : null;
+    } else {
+      keys = [keyIn(ns, name)];
+      if (!this.facts!.paths.has(ns)) {
+        const index = this.importsOf(ns);
+        const exact = index.exact.get(name);
+        for (const { at, entry } of index.patterns) {
+          tclWalkWork.importChecks++;
+          if (exact && at > exact.at) break;
+          const key = keyIn(entry.ns, name);
+          if (entry.pattern!.test(name) && !keys.includes(key)) keys.push(key);
+        }
+        if (exact) {
+          const key = keyIn(exact.entry.ns, name);
+          if (!keys.includes(key)) keys.push(key);
+        }
+      }
     }
-    const keys = [keyIn(ns, name)];
-    if (this.facts!.paths.has(ns)) return keys;
-    for (const entry of this.importsOf(ns)) {
-      if (entry.exact !== null ? entry.exact !== name : !entry.pattern!.test(name)) continue;
-      const key = keyIn(entry.ns, name);
-      if (!keys.includes(key)) keys.push(key);
-      if (entry.exact !== null) break;
-    }
+    if (keys) this.chains.set(memo, keys);
     return keys;
   }
 
-  private importsOf(ns: string): ImportEntry[] {
-    let entries = this.importEntries.get(ns);
-    if (!entries) {
-      entries = [];
-      for (const key of this.facts!.imports.get(ns) ?? []) {
+  /** What the file imports into `ns`, indexed by name once. */
+  private importsOf(ns: string): ImportIndex {
+    let index = this.importIndexes.get(ns);
+    if (!index) {
+      index = { exact: new Map(), patterns: [] };
+      (this.facts!.imports.get(ns) ?? []).forEach((key, at) => {
+        tclWalkWork.importChecks++;
         const q = qualify('', key);
-        if (!q) continue;
-        const wild = /[*?[\\]/.test(q.name);
-        entries.push({ ns: q.ns, exact: wild ? null : q.name, pattern: wild ? globRegExp(q.name) : null });
-      }
-      this.importEntries.set(ns, entries);
+        if (!q) return;
+        if (/[*?[\\]/.test(q.name)) index!.patterns.push({ at, entry: { ns: q.ns, exact: null, pattern: globRegExp(q.name) } });
+        else if (!index!.exact.has(q.name)) index!.exact.set(q.name, { at, entry: { ns: q.ns, exact: q.name, pattern: null } });
+      });
+      this.importIndexes.set(ns, index);
     }
-    return entries;
+    return index;
   }
 }
 

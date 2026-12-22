@@ -494,4 +494,26 @@ describe('Tcl extraction work', () => {
     expect(large / small).toBeGreaterThan(3.8);
     expect(large / small).toBeLessThan(4.2);
   });
+
+  it('V2-8: a namespace\'s imports are looked at once per file, not once per call', () => {
+    const file = (n: number): string => {
+      const parts = ['namespace eval ::app {', '    namespace import ::util::*'];
+      for (let i = 0; i < n; i++) parts.push(`    namespace import ::lib${i % 5}::c${i}`);
+      parts.push('    proc r {} {');
+      for (let i = 0; i < n; i++) parts.push(`        c${i}`, '        zz');
+      parts.push('    }', '}', '');
+      return parts.join('\n');
+    };
+    const work = (n: number): number => {
+      tclWalkWork.importChecks = 0;
+      const result = extractFromSource('imports.tcl', file(n));
+      const last = result.unresolvedReferences.find((r) => r.referenceName === `c${n - 1}`);
+      expect(last?.candidates?.slice(1)).toEqual([`::app::c${n - 1}`, `::util::c${n - 1}`, `::lib${(n - 1) % 5}::c${n - 1}`]);
+      return tclWalkWork.importChecks;
+    };
+    const small = work(250);
+    const large = work(1000);
+    expect(small).toBeGreaterThan(0);
+    expect(large / small).toBeLessThan(4.5);
+  });
 });
