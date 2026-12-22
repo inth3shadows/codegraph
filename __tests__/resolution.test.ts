@@ -6690,10 +6690,16 @@ func (n *Node) Size() int {
     });
 
     it('composes a nested namespace, and reaches a proc declared with its own absolute path', async () => {
+      // An absolute level starts again at the root: `namespace eval ::a {
+      // namespace eval ::b { proc x } }` defines `::b::x`, and Tcl has no
+      // `::a::b::x` to call (#3568 review, T5); a relative level nests.
       fs.writeFileSync(path.join(tempDir, 'nested.tcl'), [
         'namespace eval ::a {',
         '    namespace eval ::b {',
         '        proc x {} { return 1 }',
+        '    }',
+        '    namespace eval c {',
+        '        proc y {} { return 3 }',
         '    }',
         '}',
         'proc ::abs::f {} { return 2 }',
@@ -6702,6 +6708,8 @@ func (n *Node) Size() int {
       fs.writeFileSync(path.join(tempDir, 'calls.tcl'), [
         'proc call_nested {} {',
         '    ::a::b::x',
+        '    ::b::x',
+        '    ::a::c::y',
         '    ::abs::f',
         '}',
         '',
@@ -6710,7 +6718,7 @@ func (n *Node) Size() int {
       cg = await CodeGraph.init(tempDir, { index: true });
       cg.resolveReferences();
 
-      expect(callees('calls.tcl', 'call_nested')).toEqual(['::a::b::x', '::abs::f']);
+      expect(callees('calls.tcl', 'call_nested')).toEqual(['::a::c::y', '::abs::f', '::b::x']);
     });
 
     it('mints no edge for a builtin, a dynamic command word or a name nothing declares', async () => {

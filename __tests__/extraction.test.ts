@@ -14841,8 +14841,10 @@ proc ::abs::f {} { return 1 }
 
     it('should compose every enclosing namespace, however each level is spelled', () => {
       // `namespace eval utils` is the root namespace `::utils` — a call writes
-      // the absolute path — and a nested level is cumulative, not the nearest
-      // name alone.
+      // the absolute path — and a nested relative level is cumulative. An
+      // absolute level starts again at the root, as Tcl's own `namespace eval`
+      // does: `namespace eval ::a { namespace eval ::b { proc x } }` defines
+      // `::b::x` (#3568 review, T5).
       const code = `
 namespace eval utils {
     proc ping {} { return 1 }
@@ -14852,12 +14854,16 @@ namespace eval ::a {
     namespace eval ::b {
         proc x {} { return 2 }
     }
+    namespace eval c {
+        proc y {} { return 3 }
+    }
 }
 `;
       const result = extractFromSource('main.tcl', code);
       const byName = (name: string) => result.nodes.find((n) => n.name === name);
       expect(byName('ping')?.qualifiedName).toBe('::utils::ping');
-      expect(byName('x')?.qualifiedName).toBe('::a::b::x');
+      expect(byName('x')?.qualifiedName).toBe('::b::x');
+      expect(byName('y')?.qualifiedName).toBe('::a::c::y');
     });
 
     it('should not qualify a proc by a `namespace` command that evaluates nothing', () => {
