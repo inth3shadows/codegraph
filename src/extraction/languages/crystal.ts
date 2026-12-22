@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText, getChildByField } from '../tree-sitter-helpers';
+import { getNodeText, getChildByField, namedChildrenOf } from '../tree-sitter-helpers';
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
 
 /**
@@ -36,13 +36,10 @@ const SCOPE_BOUNDARIES = new Set([
  * `get "/" do … end` routes, every `describe`/`it` spec — and its locals are
  * NOT file-level declarations: recording them would bury the file's actual
  * symbols under hundreds of one-shot names (57% of Kemal's nodes before this).
+ * Asked of an assignment (see syntaxFacts).
  */
 function insideBlock(node: SyntaxNode): boolean {
-  for (let p = node.parent; p; p = p.parent) {
-    if (p.type === 'block') return true;
-    if (SCOPE_BOUNDARIES.has(p.type)) return false;
-  }
-  return false;
+  return syntaxFacts(node.tree).inBlock.has(node.startIndex);
 }
 
 /**
@@ -65,8 +62,7 @@ const TYPE_SCOPES = new Set([
 function declaresParam(scope: SyntaxNode, name: string): boolean {
   const params = getChildByField(scope, 'params');
   if (!params) return false;
-  for (let i = 0; i < params.namedChildCount; i++) {
-    const param = params.namedChild(i);
+  for (const param of params.namedChildren) {
     if (param && getChildByField(param, 'name')?.text === name) return true;
   }
   return false;
@@ -112,13 +108,128 @@ function localsOf(container: SyntaxNode): Map<string, number> {
         if (seen === undefined || declared.startIndex < seen) locals.set(declared.text, declared.startIndex);
       }
     }
-    for (let i = 0; i < current.namedChildCount; i++) {
-      const child = current.namedChild(i);
+    for (const child of current.namedChildren) {
       if (child && child.type !== 'block' && !SCOPE_BOUNDARIES.has(child.type)) stack.push(child);
     }
   }
   byContainer.set(container.id, locals);
   return locals;
+}
+
+/** Node types whose direct children are statements (see extractBareCall). */
+const BLOCK_PARENTS = new Set([
+  'expressions', 'then', 'else', 'begin', 'rescue', 'ensure', 'when', 'in',
+]);
+
+/**
+ * What the extractor asks of a node's ancestors, read for the whole tree in
+ * one walk down it. `node.parent` walks down from the root on every read,
+ * past every sibling before the node's ancestor at each level: asked for each
+ * identifier, an assignment and a declaration, a module-wrapped file of n
+ * types read the module's body n times over.
+ *
+ * - `bareCalls`: each identifier that is a parenthesis-less, receiver-less
+ *   call, by its offset (see bareCallName).
+ * - `inBlock`: each assignment inside a block (see insideBlock).
+ * - `visibility`: the `private`/`protected` of each declaration a
+ *   `visibility_modifier` wraps, by its offset and type.
+ * - `enumMembers`: each `const_assign` written directly in an enum's body.
+ */
+interface SyntaxFacts {
+  bareCalls: Map<number, string>;
+  inBlock: Set<number>;
+  visibility: Map<number, { type: string; visibility: 'private' | 'protected' }>;
+  enumMembers: Set<number>;
+}
+
+const syntaxFactsCache = new WeakMap<object, SyntaxFacts>();
+
+/** The ancestor types a walk keeps the node of (isLocalName and the value checks read them). */
+const KEPT_ANCESTORS = new Set([
+  ...SCOPE_BOUNDARIES, 'block', 'proc', 'rescue', 'type_declaration', 'visibility_modifier',
+]);
+
+function syntaxFacts(tree: SyntaxNode['tree']): SyntaxFacts {
+  const cached = syntaxFactsCache.get(tree);
+  if (cached) return cached;
+  const facts: SyntaxFacts = { bareCalls: new Map(), inBlock: new Set(), visibility: new Map(), enumMembers: new Set() };
+  syntaxFactsCache.set(tree, facts);
+
+  // The ancestors of the cursor's node, outermost first: their types, and the
+  // node itself for the kinds KEPT_ANCESTORS names (null for the rest).
+  const types: string[] = [];
+  const kept: (SyntaxNode | null)[] = [];
+  const cursor = tree.walk();
+  try {
+    for (;;) {
+      const type = cursor.nodeType;
+      if (cursor.nodeIsNamed && types.length > 0) record(facts, cursor, type, types, kept);
+      const keep = types.length === 0 || KEPT_ANCESTORS.has(type) ? cursor.currentNode : null;
+      if (cursor.gotoFirstChild()) {
+        types.push(type);
+        kept.push(keep);
+        continue;
+      }
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) return facts;
+        types.pop();
+        kept.pop();
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+}
+
+/** What syntaxFacts keeps of the named node the cursor is on, its ancestors given. */
+function record(
+  facts: SyntaxFacts,
+  cursor: ReturnType<SyntaxNode['walk']>,
+  type: string,
+  types: string[],
+  kept: (SyntaxNode | null)[],
+): void {
+  const start = cursor.startIndex;
+  const parentType = types[types.length - 1]!;
+  const parent = kept[kept.length - 1];
+  if (parentType === 'visibility_modifier' && parent && cursor.currentFieldName !== 'visibility') {
+    const text = getChildByField(parent, 'visibility')?.text;
+    if (text === 'private' || text === 'protected') facts.visibility.set(start, { type, visibility: text });
+  }
+  if (ASSIGN_TYPES.has(type)) {
+    for (let i = types.length - 1; i >= 0; i--) {
+      if (types[i] === 'block') {
+        facts.inBlock.add(start);
+        break;
+      }
+      if (SCOPE_BOUNDARIES.has(types[i]!)) break;
+    }
+    if (type === 'const_assign' && types[types.length - 2] === 'enum_def') facts.enumMembers.add(start);
+    return;
+  }
+  if (type !== 'identifier') return;
+
+  // A call is a statement, or a value: an assignment's right-hand side, a
+  // typed declaration's initializer (`property cache : Int32 = build_cache`),
+  // what a `return` hands back.
+  let position = BLOCK_PARENTS.has(parentType);
+  if (!position) {
+    if (ASSIGN_TYPES.has(parentType)) position = cursor.currentFieldName === 'rhs';
+    else if (parentType === 'type_declaration') position = !!parent && getChildByField(parent, 'value')?.startIndex === start;
+    else position = parentType === 'argument_list' && types[types.length - 2] === 'return';
+  }
+  if (!position) return;
+  // The `ex` of `rescue ex` is a declaration, not a statement.
+  if (parentType === 'rescue' && parent && getChildByField(parent, 'variable')?.startIndex === start) return;
+
+  const node = cursor.currentNode;
+  const name = node.text;
+  if (BARE_CALL_SKIP.has(name)) return;
+  // A leading uppercase means a constant/type reference, not a call.
+  const first = name.charCodeAt(0);
+  if (first >= 65 && first <= 90) return;
+  if (isLocalName(node, name, types, kept)) return;
+  facts.bareCalls.set(start, name);
 }
 
 /**
@@ -128,49 +239,28 @@ function localsOf(container: SyntaxNode): Map<string, number> {
  * the grammar parses exactly like a parenthesis-less call. Scopes are checked
  * from the innermost block outwards to the def (or the file), which is what a
  * block sees: its own locals and every enclosing one, never a sibling's.
+ * `types` and `kept` are the node's ancestors (see syntaxFacts).
  */
-function isLocalName(node: SyntaxNode, name: string): boolean {
+function isLocalName(node: SyntaxNode, name: string, types: string[], kept: (SyntaxNode | null)[]): boolean {
   const assignedBefore = (scope: SyntaxNode): boolean => {
     const assignedAt = localsOf(scope).get(name);
     return assignedAt !== undefined && assignedAt < node.startIndex;
   };
-  let top: SyntaxNode = node;
-  for (let p = node.parent; p; p = p.parent) {
-    top = p;
-    if (TYPE_SCOPES.has(p.type)) return false;
+  for (let i = types.length - 1; i >= 0; i--) {
+    const type = types[i]!;
+    const p = kept[i];
+    if (TYPE_SCOPES.has(type)) return false;
+    if (!p) continue;
     // `rescue ex : Exception` binds `ex` for the rescue body.
-    if (p.type === 'rescue' && getChildByField(p, 'variable')?.text === name) return true;
+    if (type === 'rescue' && getChildByField(p, 'variable')?.text === name) return true;
     // A proc literal `->(v) { v }` carries its parameters like a block does.
-    const isScope = p.type === 'block' || p.type === 'proc' || SCOPE_BOUNDARIES.has(p.type);
+    const isScope = type === 'block' || type === 'proc' || SCOPE_BOUNDARIES.has(type);
     if (isScope && (declaresParam(p, name) || assignedBefore(p))) return true;
-    if (SCOPE_BOUNDARIES.has(p.type)) return false;
+    if (SCOPE_BOUNDARIES.has(type)) return false;
   }
   // No enclosing def: the file itself is the outermost scope.
-  return assignedBefore(top);
+  return !!kept[0] && assignedBefore(kept[0]);
 }
-
-/**
- * True when the identifier is a value rather than a statement: the right-hand
- * side of an assignment (`r = compute`) or what a `return` hands back
- * (`return compute`). Both parse the call as a bare identifier too.
- */
-function inValuePosition(node: SyntaxNode): boolean {
-  const parent = node.parent;
-  if (!parent) return false;
-  if (ASSIGN_TYPES.has(parent.type)) {
-    return parent.childrenForFieldName('rhs').some((rhs: SyntaxNode | null) => rhs?.startIndex === node.startIndex);
-  }
-  // `property cache : Int32 = build_cache` — a typed declaration's initializer.
-  if (parent.type === 'type_declaration') {
-    return getChildByField(parent, 'value')?.startIndex === node.startIndex;
-  }
-  return parent.type === 'argument_list' && parent.parent?.type === 'return';
-}
-
-/** Node types whose direct children are statements (see extractBareCall). */
-const BLOCK_PARENTS = new Set([
-  'expressions', 'then', 'else', 'begin', 'rescue', 'ensure', 'when', 'in',
-]);
 
 /**
  * Per-extraction index of node kinds by id, keyed by the context's node list.
@@ -242,10 +332,7 @@ function extractContainer(
   const body = getChildByField(node, 'body');
   if (body) {
     ctx.pushScope(created.id);
-    for (let i = 0; i < body.namedChildCount; i++) {
-      const child = body.namedChild(i);
-      if (child) ctx.visitNode(child);
-    }
+    for (const child of namedChildrenOf(body)) ctx.visitNode(child);
     ctx.popScope();
   }
   return true;
@@ -274,10 +361,7 @@ function extractFileAssignment(
     .map((lhs: SyntaxNode) => ctx.createNode(kind, getNodeText(lhs, ctx.source), node, { signature }))
     .find((n) => !!n);
   if (!created) {
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
-      if (child) ctx.visitNode(child);
-    }
+    for (const child of namedChildrenOf(node)) ctx.visitNode(child);
     return true;
   }
 
@@ -296,19 +380,7 @@ function extractFileAssignment(
  */
 function bareCallName(node: SyntaxNode): string | undefined {
   if (node.type !== 'identifier') return undefined;
-  if (!node.parent) return undefined;
-  if (!BLOCK_PARENTS.has(node.parent.type) && !inValuePosition(node)) return undefined;
-  // The `ex` of `rescue ex` is a declaration, not a statement.
-  if (node.parent.type === 'rescue'
-    && getChildByField(node.parent, 'variable')?.startIndex === node.startIndex) return undefined;
-
-  const name = node.text;
-  if (BARE_CALL_SKIP.has(name)) return undefined;
-  // A leading uppercase means a constant/type reference, not a call.
-  const first = name.charCodeAt(0);
-  if (first >= 65 && first <= 90) return undefined;
-  if (isLocalName(node, name)) return undefined;
-  return name;
+  return syntaxFacts(node.tree).bareCalls.get(node.startIndex);
 }
 
 /**
@@ -342,11 +414,8 @@ function walkValue(value: SyntaxNode | null, ctx: ExtractorContext, ownerId: str
  * `visibility_modifier` whose `visibility` field carries the keyword.
  */
 function visibilityOf(node: SyntaxNode): 'public' | 'private' | 'protected' {
-  const parent = node.parent;
-  if (parent?.type !== 'visibility_modifier') return 'public';
-  const text = getChildByField(parent, 'visibility')?.text;
-  if (text === 'private' || text === 'protected') return text;
-  return 'public';
+  const wrapped = syntaxFacts(node.tree).visibility.get(node.startIndex);
+  return wrapped && wrapped.type === node.type ? wrapped.visibility : 'public';
 }
 
 /**
@@ -363,9 +432,8 @@ function extractAccessorMacro(node: SyntaxNode, ctx: ExtractorContext, macro: st
 
   const visibility = visibilityOf(node);
   const accessors: string[] = [];
-  for (let i = 0; i < args.namedChildCount; i++) {
-    const arg = args.namedChild(i);
-    const accessor = arg ? extractAccessor(arg, ctx, macro, visibility) : undefined;
+  for (const arg of namedChildrenOf(args)) {
+    const accessor = extractAccessor(arg, ctx, macro, visibility);
     if (accessor) accessors.push(accessor);
   }
   // `getter cache : Cache { Cache.build }` computes the value on first read:
@@ -373,7 +441,7 @@ function extractAccessorMacro(node: SyntaxNode, ctx: ExtractorContext, macro: st
   const block = getChildByField(node, 'block');
   const body = block ? getChildByField(block, 'body') : null;
   if (body && accessors.length === 1) {
-    for (let i = 0; i < body.namedChildCount; i++) walkValue(body.namedChild(i), ctx, accessors[0]!);
+    for (const child of namedChildrenOf(body)) walkValue(child, ctx, accessors[0]!);
   }
   return accessors.length > 0;
 }
@@ -453,17 +521,15 @@ function extractRecord(node: SyntaxNode, ctx: ExtractorContext): boolean {
   if (!record) return false;
 
   ctx.pushScope(record.id);
-  for (let i = 1; i < args.namedChildCount; i++) {
-    const arg = args.namedChild(i);
-    if (arg) extractAccessor(arg, ctx, 'getter', 'public');
+  let field = 0;
+  for (const arg of namedChildrenOf(args)) {
+    // The first argument is the record's name.
+    if (field++ > 0) extractAccessor(arg, ctx, 'getter', 'public');
   }
   const block = getChildByField(node, 'block');
   const body = block ? getChildByField(block, 'body') : null;
   if (body) {
-    for (let i = 0; i < body.namedChildCount; i++) {
-      const child = body.namedChild(i);
-      if (child) ctx.visitNode(child);
-    }
+    for (const child of namedChildrenOf(body)) ctx.visitNode(child);
   }
   ctx.popScope();
   return true;
@@ -524,9 +590,7 @@ export const crystalExtractor: LanguageExtractor = {
         // A file-scope `include Helpers` mixes the module into the top level:
         // the file depends on it, but a file implements nothing.
         const referenceKind = atFileScope(ctx) ? 'references' : 'implements';
-        for (let i = 0; i < node.namedChildCount; i++) {
-          const arg = node.namedChild(i);
-          if (!arg) continue;
+        for (const arg of namedChildrenOf(node)) {
           // `Mod` is `constant`; `Enumerable(String)` is `generic_instance_type`
           // — reference the bare constant so it matches the module's own name.
           const target = arg.type === 'generic_instance_type' ? arg.namedChild(0) : arg;
@@ -548,7 +612,7 @@ export const crystalExtractor: LanguageExtractor = {
       case 'const_assign': {
         const lhs = getChildByField(node, 'lhs');
         if (!lhs) return false;
-        if (node.parent?.parent?.type === 'enum_def') {
+        if (syntaxFacts(node.tree).enumMembers.has(node.startIndex)) {
           return !!ctx.createNode('enum_member', getNodeText(lhs, ctx.source), node);
         }
         if (atFileScope(ctx) && !insideBlock(node)) {
@@ -558,10 +622,7 @@ export const crystalExtractor: LanguageExtractor = {
           // Inside a block (`describe … do LIMIT = compute end`) the constant
           // declares nothing at file level, but its value is still flow.
           if (!insideBlock(node)) return false;
-          for (let i = 0; i < node.namedChildCount; i++) {
-            const child = node.namedChild(i);
-            if (child) ctx.visitNode(child);
-          }
+          for (const child of namedChildrenOf(node)) ctx.visitNode(child);
           return true;
         }
         // `CONST = 42` at type scope — the core only extracts variables at file
@@ -602,10 +663,7 @@ export const crystalExtractor: LanguageExtractor = {
           if (!insideBlock(node)) {
             return atFileScope(ctx) ? extractFileAssignment(node, ctx, 'variable') : false;
           }
-          for (let i = 0; i < node.namedChildCount; i++) {
-            const child = node.namedChild(i);
-            if (child) ctx.visitNode(child);
-          }
+          for (const child of namedChildrenOf(node)) ctx.visitNode(child);
           return true;
         }
         const lhs = getChildByField(node, 'lhs');
@@ -646,8 +704,7 @@ export const crystalExtractor: LanguageExtractor = {
   isStatic: (node) => !!getChildByField(node, 'class'),
 
   /** Everything not explicitly `private` is reachable from outside the type. */
-  isExported: (node) => node.parent?.type !== 'visibility_modifier'
-    || getChildByField(node.parent, 'visibility')?.text !== 'private',
+  isExported: (node) => visibilityOf(node) !== 'private',
 
   /** The declaration line: everything up to the body (or the whole node if bodiless). */
   getSignature: (node, source) => {

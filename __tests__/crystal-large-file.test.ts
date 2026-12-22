@@ -1,0 +1,130 @@
+/**
+ * Extracting a Crystal file costs in proportion to its size, a module-wrapped
+ * one included: the extractor asks nothing of a node's ancestors through
+ * `node.parent`, which walks down from the root past every sibling before the
+ * node's ancestor at each level, and steps through no list of children by
+ * index. Both read a module's body once for each type in it, so a file of n
+ * types cost n squared. The work is counted, not timed: each `.parent` the
+ * Crystal extractor reads is weighted by how far into the module's body the
+ * node is, and each `namedChild(i)` by `i`. Four times the types must cost at
+ * most eight times the work, and the answers must be the ones a small file
+ * gives, four times over.
+ */
+import { describe, it, expect, beforeAll } from 'vitest';
+import { Node as TSNode } from 'web-tree-sitter';
+import { extractFromSource } from '../src/extraction';
+import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
+
+beforeAll(async () => {
+  await initGrammars();
+  await loadAllGrammars();
+});
+
+function moduleOf(types: number): string {
+  const out = ['module App'];
+  for (let i = 0; i < types; i++) {
+    out.push(`  enum Level${i}
+    Low = 1
+    High = 2
+  end
+
+  class Worker${i} < Base
+    getter name${i} : String = "x"
+    private property count${i} = build_count
+
+    def run${i}(arg)
+      total = arg
+      helper${i}
+      [1, 2].each do |x|
+        y = x
+        compute y
+      end
+      begin
+        work
+      rescue ex
+        ex
+      end
+      return finish
+    end
+
+    private def helper${i}
+      total
+    end
+  end
+`);
+  }
+  out.push('end', '');
+  return out.join('\n');
+}
+
+/** What extracting `source` costs the Crystal extractor, and what it finds. */
+function extractCounting(source: string) {
+  const proto = TSNode.prototype as unknown as Record<string, unknown>;
+  const parent = Object.getOwnPropertyDescriptor(proto, 'parent')!;
+  const namedChild = proto.namedChild as (this: TSNode, i: number) => TSNode | null;
+  const bodyStarts: number[] = [];
+  let work = 0;
+  // The frame that read: [1] is this function, [2] the wrapper below.
+  const fromCrystal = (): boolean => (new Error().stack ?? '').split('\n')[3]?.includes('languages/crystal.ts') ?? false;
+  /** How many of the module body's statements come before the one holding `at`. */
+  const depthInBody = (at: number): number => {
+    let lo = 0;
+    let hi = bodyStarts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (bodyStarts[mid]! <= at) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  Object.defineProperty(proto, 'parent', {
+    configurable: true,
+    get(this: TSNode) {
+      if (bodyStarts.length === 0) {
+        const body = this.tree.rootNode.namedChildren.find((n) => n?.type === 'module_def')?.childForFieldName('body');
+        for (const n of body?.namedChildren ?? []) if (n) bodyStarts.push(n.startIndex);
+      }
+      if (fromCrystal()) work += 1 + depthInBody(this.startIndex);
+      return parent.get!.call(this);
+    },
+  });
+  proto.namedChild = function (this: TSNode, i: number) {
+    if (fromCrystal()) work += 1 + i;
+    return namedChild.call(this, i);
+  };
+  try {
+    const result = extractFromSource('src/app.cr', source);
+    return { work, result };
+  } finally {
+    Object.defineProperty(proto, 'parent', parent);
+    proto.namedChild = namedChild;
+  }
+}
+
+describe('Crystal extraction of a module-wrapped file', () => {
+  it('costs at most eight times the work for four times the types, and finds four times as much', () => {
+    const small = extractCounting(moduleOf(100));
+    const large = extractCounting(moduleOf(400));
+    expect(large.work).toBeLessThanOrEqual(8 * small.work);
+
+    const refs = (r: typeof small.result) => r.unresolvedReferences ?? [];
+    // Each type brings the same nodes and references; the file and the module are there once.
+    expect(large.result.nodes.length - 2).toBe(4 * (small.result.nodes.length - 2));
+    expect(refs(large.result).length).toBe(4 * refs(small.result).length);
+
+    const r = large.result;
+    const callsOf = (method: string) => refs(r)
+      .filter((x) => x.referenceKind === 'calls' && x.fromNodeId === r.nodes.find((n) => n.name === method)?.id)
+      .map((x) => x.referenceName).sort();
+    // Bare calls, and the locals, parameters and rescue variable that are none.
+    expect(callsOf('run399')).toEqual(['[1, 2].each', 'compute', 'finish', 'helper399', 'work']);
+    expect(callsOf('helper399')).toEqual(['total']);
+    const node = (name: string) => r.nodes.find((n) => n.name === name);
+    expect(node('helper399')?.visibility).toBe('private');
+    expect(node('run399')?.visibility).not.toBe('private');
+    expect(node('count399')?.visibility).toBe('private');
+    expect(node('name399')?.visibility).not.toBe('private');
+    expect(r.nodes.filter((n) => n.kind === 'enum_member' && n.qualifiedName.startsWith('App::Level399::')).map((n) => n.name))
+      .toEqual(['Low', 'High']);
+  });
+});
