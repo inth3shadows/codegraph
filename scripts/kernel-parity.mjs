@@ -491,7 +491,7 @@ function documentParts(lang, source, rel) {
   if (docKind(lang) === 'dfm') return {};
   if (lang === 'razor') {
     const parts = { csharp: 0, javascript: 0, typescript: 0 };
-    for (const b of new RazorExtractor('view.razor', source).extractCodeBlocks()) if (b.content.trim()) parts.csharp++;
+    for (const b of new RazorExtractor('view.razor', source).codeBlocks()) if (b.content.trim()) parts.csharp++;
     const blanked = blankRazorComments(source);
     for (const m of blanked.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) {
       const attrs = m[1] ?? '';

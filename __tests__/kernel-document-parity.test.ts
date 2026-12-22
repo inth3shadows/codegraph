@@ -3083,7 +3083,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Razor', () => {
       let read = 0;
       let blocks = 0;
       for (const text of texts()) {
-        for (const block of (new RazorExtractor('Pages/Part.razor', text) as unknown as { extractCodeBlocks(): Array<{ content: string }> }).extractCodeBlocks()) {
+        for (const block of new RazorExtractor('Pages/Part.razor', text).codeBlocks()) {
           if (!block.content.trim()) continue;
           blocks++;
           const wrapped = `class __RazorCode__ {\n${block.content}\n}`;
@@ -3175,7 +3175,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Razor', () => {
     it("the code blocks equal RazorExtractor's", () => {
       for (const text of texts()) {
         for (const t of [text, crlf(text)]) {
-          const reference = (new RazorExtractor('a.razor', t) as unknown as { extractCodeBlocks(): Array<{ content: string; lineOffset: number }> }).extractCodeBlocks();
+          const reference = new RazorExtractor('a.razor', t).codeBlocks().map(({ content, lineOffset }) => ({ content, lineOffset }));
           expect(JSON.parse(kernel.debugDocument!('razorCodeBlocks', t, ''))).toEqual(reference);
         }
       }
