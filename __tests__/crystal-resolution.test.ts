@@ -203,3 +203,54 @@ end
     expect(out(cg, find(cg, 'User::inferred'), 'calls')).toEqual(['Sizer::empty?@14', 'Sizer::size@2']);
   });
 });
+
+describe('Crystal namespaced construction (C3)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/store.cr': `module A
+  class Store
+  end
+
+  def self.local
+    Store.new
+  end
+end
+
+module B
+  class Store
+  end
+end
+
+module Http
+  class Client
+  end
+end
+
+def make
+  A::Store.new
+  HTTP::Client.new
+end
+
+def make_b
+  B::Store.new
+  ::A::Store.new
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('instantiates the class the whole path names, or nothing the project declares', () => {
+    expect(out(cg, find(cg, 'make'), 'instantiates')).toEqual(['A::Store@2']);
+    expect(out(cg, find(cg, 'make_b'), 'instantiates')).toEqual(['A::Store@2', 'B::Store@11']);
+  });
+
+  it('still instantiates a bare class of the namespace it is written in', () => {
+    expect(out(cg, find(cg, 'A::local'), 'instantiates')).toEqual(['A::Store@2']);
+  });
+});

@@ -6342,10 +6342,13 @@ export class TreeSitterExtractor {
       // `Foo.new` / `Foo::Bar.new` is construction — emit an `instantiates` ref to
       // the class (last `::` segment), preserving the "what creates X" edge.
       if (methodName === 'new') {
-        const className = receiverName.includes('::')
+        // Crystal keeps the path as written (`A::Store`, `::A::Store`): the
+        // resolver finds the class Crystal's constant lookup finds there, where
+        // the last segment alone is any namespace's `Store`.
+        const className = receiverName.includes('::') && this.language !== 'crystal'
           ? receiverName.slice(receiverName.lastIndexOf('::') + 2)
           : receiverName;
-        if (/^[A-Z]/.test(className)) {
+        if (/^(?:::)?[A-Z]/.test(className)) {
           this.unresolvedReferences.push({ fromNodeId: callerId, referenceName: className, referenceKind: 'instantiates', line, column });
           return;
         }

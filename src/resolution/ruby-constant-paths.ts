@@ -55,6 +55,9 @@ const BARE_NAME_CALL = /^([a-z_]\w*)\.([A-Za-z_]\w*[?!=]?)$/;
 const NAMESPACE_KINDS: ReadonlySet<string> = new Set(['class', 'module']);
 const VALUE_KINDS: ReadonlySet<string> = new Set(['variable', 'constant']);
 const CONSTANT_KINDS: ReadonlySet<string> = new Set([...NAMESPACE_KINDS, ...VALUE_KINDS]);
+/** A Crystal constant names a struct or an enum as well. */
+const CRYSTAL_NAMESPACE_KINDS: ReadonlySet<string> = new Set([...NAMESPACE_KINDS, 'struct', 'enum']);
+const CRYSTAL_CONSTANT_KINDS: ReadonlySet<string> = new Set([...CRYSTAL_NAMESPACE_KINDS, ...VALUE_KINDS]);
 
 /**
  * What a Ruby `references` ref written as a constant path names, or the
@@ -64,6 +67,7 @@ const CONSTANT_KINDS: ReadonlySet<string> = new Set([...NAMESPACE_KINDS, ...VALU
  * of the name.
  */
 export function matchRubyConstantPathRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (ref.language === 'crystal') return matchCrystalConstantPathRef(ref, context);
   if (ref.language !== 'ruby') return undefined;
   if (ref.referenceKind === 'references') {
     const m = CONSTANT_PATH.exec(ref.referenceName);
@@ -112,6 +116,23 @@ export function matchRubyConstantPathRef(ref: UnresolvedRef, context: Resolution
   return undefined;
 }
 
+/**
+ * A Crystal constant path read as Ruby reads one: what `A::Store.new`
+ * constructs (the extractor keeps the path for Crystal) and what a
+ * `references` ref written as a path names, found by Crystal's constant
+ * lookup from where it is written — or nothing, for a path the project
+ * doesn't declare (`HTTP::Client` is the standard library's, not a project's
+ * `Http::Client`). A bare `Store` is left to the other strategies.
+ */
+function matchCrystalConstantPathRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (ref.referenceKind !== 'instantiates' && ref.referenceKind !== 'references') return undefined;
+  const m = CONSTANT_PATH.exec(ref.referenceName);
+  if (!m || !isNamespaced(m)) return undefined;
+  const found = constantsNamed(m[2]!, m[1] !== undefined, ref, context);
+  const target = ref.referenceKind === 'instantiates' ? found.find((n) => n.kind === 'class' || n.kind === 'struct') : found[0];
+  return target ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'qualified-name' } : null;
+}
+
 /** Whether a matched path is written with a `::`, which a bare `Foo` is not. */
 function isNamespaced(m: RegExpExecArray): boolean {
   return m[1] !== undefined || m[2]!.includes('::');
@@ -132,7 +153,8 @@ function constantsNamed(path: string, absolute: boolean, ref: UnresolvedRef, con
   for (;;) {
     const qn = prefix ? `${prefix}::${path}` : path;
     const found = context.getNodesByQualifiedName(qn).filter((n) =>
-      n.language === 'ruby' && CONSTANT_KINDS.has(n.kind) && isRubyDeclarationVisible(n, ref.filePath));
+      n.language === ref.language && (ref.language === 'crystal' ? CRYSTAL_CONSTANT_KINDS : CONSTANT_KINDS).has(n.kind) &&
+      isRubyDeclarationVisible(n, ref.filePath));
     if (found.length > 0) return ordered(found, ref);
     if (!prefix) return [];
     const cut = prefix.lastIndexOf('::');
@@ -149,7 +171,8 @@ function lexicalScope(ref: UnresolvedRef, context: ResolutionContext): string {
 function innermostNamespace(ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
   let inner: Node | undefined;
   for (const n of nodesAroundLine(context, ref.filePath, ref.line)) {
-    if (!NAMESPACE_KINDS.has(n.kind) || n.language !== 'ruby' || n.startLine > ref.line || n.endLine < ref.line) continue;
+    if (!(ref.language === 'crystal' ? CRYSTAL_NAMESPACE_KINDS : NAMESPACE_KINDS).has(n.kind) || n.language !== ref.language ||
+      n.startLine > ref.line || n.endLine < ref.line) continue;
     // Of the ranges around a point, the innermost starts last.
     if (!inner || n.startLine > inner.startLine || (n.startLine === inner.startLine && n.startColumn > inner.startColumn)) inner = n;
   }

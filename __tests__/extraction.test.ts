@@ -3153,7 +3153,8 @@ end
     expect(refs.find((r) => r.referenceKind === 'calls' && r.referenceName === 'warm_up')).toBeDefined();
 
     expect(result.nodes.find((n) => n.kind === 'variable' && n.name === 'server')).toBeDefined();
-    expect(refs.find((r) => r.referenceKind === 'instantiates' && r.referenceName === 'Server')).toBeDefined();
+    // The path as written: its last segment alone is any namespace's `Server`.
+    expect(refs.find((r) => r.referenceKind === 'instantiates' && r.referenceName === 'HTTP::Server')).toBeDefined();
     expect(refs.find((r) => r.referenceKind === 'calls' && r.referenceName === 'handle')).toBeDefined();
   });
 
@@ -3333,7 +3334,7 @@ end
     const has = (kind: string, name: string) =>
       refs.some((r) => r.referenceKind === kind && r.referenceName === name);
 
-    expect(has('instantiates', 'Client')).toBe(true);
+    expect(has('instantiates', 'HTTP::Client')).toBe(true);
     expect(has('calls', 'build_cache')).toBe(true);
     expect(has('instantiates', 'Registry')).toBe(true);
     expect(has('calls', 'build_pool')).toBe(true);
