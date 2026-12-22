@@ -59,6 +59,16 @@ function callees(graph: CodeGraph, file: string, name: string): string[] {
     .sort();
 }
 
+/** `calls` targets of the proc `name` in `file`, as `file:qualifiedName:startLine`, one per edge. */
+function calledAt(graph: CodeGraph, file: string, name: string): string[] {
+  const from = graph.getNodesInFile(file).find((n) => n.name === name && n.kind !== 'variable');
+  expect(from, `${name} in ${file}`).toBeDefined();
+  return graph.getCallees(from!.id)
+    .filter((c) => c.edge.kind === 'calls')
+    .map((c) => `${c.node.filePath}:${c.node.qualifiedName}:${c.node.startLine}`)
+    .sort();
+}
+
 describe('Tcl calls link the proc Tcl runs', () => {
   it('V2/T2: a global call never links a namespaced proc of the same name', async () => {
     const graph = await index({
@@ -132,7 +142,42 @@ describe('Tcl calls link the proc Tcl runs', () => {
       'd.tcl': 'if {$tk} {\n    proc draw {} { return 1 }\n} else {\n    proc draw {} { return 2 }\n}\nproc run {} { draw ; usage }\nproc usage {} { return 3 }\n',
     });
     expect(callees(graph, 'c.tcl', 'run')).toEqual([]);
-    expect(callees(graph, 'd.tcl', 'run')).toEqual(['d.tcl:draw', 'd.tcl:draw', 'd.tcl:usage']);
+    // V2-4: one edge, to the last definition in the file (a proc body runs after the file is read).
+    expect(calledAt(graph, 'd.tcl', 'run')).toEqual(['d.tcl:draw:4', 'd.tcl:usage:7']);
+  });
+
+  it('V2-4: of several definitions in the calling file, a file-scope call links the one before it, and a proc body the last', async () => {
+    const graph = await index({
+      't.tcl': [
+        'proc h {} { return 1 }',
+        'h',
+        'proc h {} { return 2 }',
+        'h',
+        'proc r {} { h }',
+        'proc h {} { return 3 }',
+        '',
+      ].join('\n'),
+    });
+    const fileCalls = graph.getCallees(graph.getNodesInFile('t.tcl').find((n) => n.kind === 'file')!.id)
+      .filter((c) => c.edge.kind === 'calls')
+      .map((c) => `@${c.edge.line} -> h:${c.node.startLine}`)
+      .sort();
+    expect(fileCalls).toEqual(['@2 -> h:1', '@4 -> h:3']);
+    expect(calledAt(graph, 't.tcl', 'r')).toEqual(['t.tcl:h:6']);
+  });
+
+  it('V2-4: K tcltest bodies that each define and call `p` make K edges, not K*K', async () => {
+    const edges = async (k: number): Promise<number> => {
+      const body = Array.from({ length: k }, (_, i) => `test a-${i} {d} -body {\n    proc p {} { return ${i} }\n    p\n} -result ${i}\n`).join('');
+      const graph = await index({ 't.tcl': `package require tcltest\nnamespace import ::tcltest::*\n${body}` });
+      const file = graph.getNodesInFile('t.tcl').find((n) => n.kind === 'file')!;
+      const calls = graph.getCallees(file.id).filter((c) => c.edge.kind === 'calls' && c.node.name === 'p');
+      // Each call links the `p` its own body defined, just above it.
+      expect(calls.every((c) => c.node.startLine === c.edge.line - 1)).toBe(true);
+      return calls.length;
+    };
+    expect(await edges(50)).toBe(50);
+    expect(await edges(200)).toBe(200);
   });
 
   it('Q2/U6: what a namespace imports in the same file follows its own procs', async () => {
