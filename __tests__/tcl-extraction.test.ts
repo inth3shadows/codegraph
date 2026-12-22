@@ -176,6 +176,11 @@ describe('Tcl calls and the names they are looked up by', () => {
     expect(called('set handler ::utils::log\n$handler go\n${ns}::f x\n[namespace current]::g\na$b x\n0 1\n.b configure -text x\n{*}[f] x\n'))
       .toEqual(['f']);
   });
+
+  it('a name with an apostrophe is a plain name (tk9 ttk.tcl `deprecated\'warning`)', () => {
+    expect(calls('namespace eval ttk {\n  proc do\'it {} { deprecated\'warning a b }\n  proc deprecated\'warning {a b} {}\n}\n'))
+      .toEqual(['::ttk::do\'it -> deprecated\'warning [::ttk::deprecated\'warning]']);
+  });
 });
 
 describe('Tcl builtins', () => {

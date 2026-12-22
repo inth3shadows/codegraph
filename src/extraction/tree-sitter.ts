@@ -37,6 +37,7 @@ import { RazorExtractor } from './razor-extractor';
 import { SvelteExtractor } from './svelte-extractor';
 import { AstroExtractor } from './astro-extractor';
 import { DfmExtractor } from './dfm-extractor';
+import { TclExtractor } from './languages/tcl';
 import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
@@ -11191,6 +11192,11 @@ export function extractFromSource(
       tryKernelExtract(filePath, source, detectedLanguage, 'cfml') ??
       new CfmlExtractor(filePath, source, detectedLanguage,
         (text, language) => extractWithGrammar(filePath, text, language)).extract();
+  } else if (detectedLanguage === 'tcl') {
+    // A Tcl file: read whole by Tcl's own rules for commands and words
+    // (tcl-lexer.ts), never by the grammar, which is loaded for the viewer's
+    // highlighting only. There is no kernel Tcl.
+    result = new TclExtractor(filePath, source).extract();
   } else if (isFileLevelOnlyLanguage(detectedLanguage)) {
     // No symbol extraction at this stage — files are tracked at the file-record
     // level only. Framework extractors (Drupal routing yml, Spring `@Value`

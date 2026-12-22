@@ -65,12 +65,17 @@ describe('Tcl proc placement, signature and docstring', () => {
       'proc bare_args x {return $x}',
       '',
     ].join('\n');
+    // Changed by the move to the lexer (plan v6.1 rule 4): a docstring is the
+    // run of comments directly above a proc, and a blank line ends it. The
+    // grammar's reading took every comment since the command before, so a
+    // file's header joined its first proc's docstring (`greet`) and a comment
+    // set apart by blank lines became `helper`'s.
     expect(pins(code)).toEqual([
-      'function greet @5:0-7 sig="{name {greeting hello}}" doc="Utility procs.\\nGreets a person.\\nSecond line of the comment."',
+      'function greet @5:0-7 sig="{name {greeting hello}}" doc="Greets a person.\\nSecond line of the comment."',
       'function indented @8:2-8 sig="args" doc=undefined',
       'function after_semi @9:10-9 sig="{}" doc=undefined',
       'method ::app::run @12:4-14 sig="{}" doc="Runs the app."',
-      'method ::app::helper @18:4-18 sig="{}" doc="Detached by a blank line."',
+      'method ::app::helper @18:4-18 sig="{}" doc=undefined',
       'method ::app::inner::deep @21:8-23 sig="{a b}" doc="# Double hash."',
       'method ::app::inner::nested @22:12-22 sig="{}" doc=undefined',
       'method ::abs::f @26:0-26 sig="{x}" doc=undefined',

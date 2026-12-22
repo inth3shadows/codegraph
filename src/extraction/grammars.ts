@@ -176,9 +176,9 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.tf': 'terraform',
   '.tfvars': 'terraform',
   '.tofu': 'terraform',
-  // Tcl: scripts (.tcl) and module/index files (.tm). Vendored grammar
-  // (tree-sitter-grammars/tree-sitter-tcl) — procs, generic command calls,
-  // `source` imports, `package require` imports.
+  // Tcl: scripts (.tcl) and module/index files (.tm). Extracted by Tcl's own
+  // splitting rules (tcl-lexer.ts); the vendored grammar is loaded for the
+  // viewer's highlighting only.
   '.tcl': 'tcl',
   '.tm': 'tcl',
 };
@@ -513,8 +513,8 @@ export async function initGrammars(): Promise<void> {
  * a `;` glued to a word a command terminator rather than word continuation.
  * That patch is closed unmerged upstream (issue #41 / PR #42), so it ships as
  * the patch file beside docs/grammars/tree-sitter-tcl.md, which also records
- * the artifact's sha256, the rebuild command and the grammar's measured limits
- * (array-element syntax `$arr(key)` is a parse error upstream).
+ * the artifact's sha256 and the rebuild command. Extraction does not use it
+ * (tcl-lexer.ts splits a Tcl file); the viewer highlights with it.
  *
  * TypeScript/TSX/JavaScript (+jsx, which shares the javascript grammar): the
  * tree-sitter-wasms builds are 2023-era (^0.20.x); we vendor wasm built from

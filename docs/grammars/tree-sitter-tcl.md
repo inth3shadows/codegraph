@@ -4,7 +4,10 @@
 [tree-sitter-grammars/tree-sitter-tcl](https://github.com/tree-sitter-grammars/tree-sitter-tcl)
 (MIT) at main commit `850a72ab6436e06645b33b11cfa60cbdb04b1f01`, plus the
 one-line change to `src/scanner.c` in `tree-sitter-tcl.patch` beside this file.
-Tcl has no kernel build: every Tcl file is read by this wasm.
+Tcl has no kernel build. Since #3568's round 4 the wasm is loaded only for the
+viewer's syntax highlighting: **extraction never reads it**. A Tcl file is split
+into commands and words by `src/extraction/tcl-lexer.ts`, which follows Tcl's
+own rules (Tcl.n's dodekalogue), and walked by `src/extraction/languages/tcl.ts`.
 
 | artifact | sha256 |
 |---|---|
@@ -47,34 +50,37 @@ rebuild is compared against, so record the toolchain and the new hash here
 whichever one is used. `scripts/add-lang/check-grammar.mjs` passes on the
 artifact as shipped (ABI 15, 20 clean parses, clean at the 1 MiB limit).
 
-## What it reads, measured
+## What the grammar read, measured (before round 4)
 
 269 `.tcl` files of Tcl 8.5's own library (`lib/tcl8.5`, `lib/tk8.5`,
-`lib/teapot`): **166 parse with an ERROR node (62%)**, and 14 of them (the
-`ttk` theme files and a few `pkgIndex.tcl`) yield no symbols at all. Extraction
-still finds 2,409 functions, 142 namespaced methods, 1,752 variables and 219
-imports across the corpus — the failures are local to the commands they occur
-in, which is why the extractor reports a file with no symbols rather than a
-failure.
+`lib/teapot`): **166 parsed with an ERROR node (62%)**, and 14 of them (the
+`ttk` theme files and a few `pkgIndex.tcl`) yielded no symbols at all. Two of
+its limits were the main sources: array-element substitution (`$arr(key)`,
+which the grammar attaches only to a bare word) and a last line with no
+terminator. Neither applies to extraction now: the splitter reads `$arr(key)`,
+`${a b}` and `{*}` as Tcl does, counts braces inside comments and quotes of a
+braced word as Tcl does, and needs no final newline.
 
-That is the grammar's own limit, not the extractor's; the extractor reports it
-honestly (`codegraph status` names such a file) and README lists Tcl as
-**partial** support.
+## The splitter, measured (round 4)
+
+On Tcl 8.6's library (13 files and its subdirectories) and Tk 9.0's (58 files),
+compared with tclsh 8.6.14 splitting the same files: every proc it defines has
+the name and the first and last line Tcl gives it, and every call it reports
+sits at a command Tcl starts there. What it does not define, on purpose:
+
+- a proc whose name is computed (`proc $name`, `proc ::ns::$cmd`), quoted or
+  braced (`proc "a b"`), or ends in `::` (`proc ::tk::dialog::file:: {…}`, a
+  command with an empty name): no node, and its body is not walked;
+- a script after a word with characters past its close (`set x {a}b`): Tcl
+  stops there, and so does the walk;
+- a `{`, `[` or `"` left open at the end of the file is closed there (a file
+  cut short mid-edit), where tclsh reports a missing close-brace.
 
 ## Known gaps
 
-1. **Array-element substitution — `$arr(key)`, `$::ns::arr(key)`.** The grammar
-   attaches `array_index` to a bare `simple_word` only, never to a
-   `variable_substitution`, so the subscript becomes an `ERROR` node. This is
-   the single largest error source above (Tk's themes are written as
-   `$colors(-frame)`), and it is upstream's to fix: the rule is
-   `_concat_word: choice(…, seq($.simple_word, optional($.array_index)), …)`.
-   `__tests__/extraction.test.ts` pins the bounded damage — a file's procs are
-   still extracted around such a command.
-2. **A last line with no terminator.** `proc f {} { return 1 }` at EOF without a
-   final newline leaves a `MISSING "\n"`, and a second command on that line
-   becomes an `ERROR`. Files ending in a newline (or in `;`) are unaffected; a
-   CRLF terminator is fine.
+1. **A proc whose name ends in `::`** (Tk's `::tk::dialog::file::`,
+   `::tk::dialog::color::`): no node, no calls from its body.
+2. **Proc names Tcl builds at run time** are not followed (see above).
 3. **TclOO, snit and itcl definitions are not extracted.** A class or type
    body (`oo::class create Foo { method bar … }`, `snit::type T { … }`) is one
    braced word, and the extractor reads no braced word outside a position

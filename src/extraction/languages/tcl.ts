@@ -1,25 +1,27 @@
-import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText, getChildByField, getPrecedingDocstring } from '../tree-sitter-helpers';
-import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
+import * as path from 'path';
+import type { Edge, ExtractionResult, Node, NodeKind, UnresolvedReference } from '../../types';
+import type { LanguageExtractor } from '../tree-sitter-types';
+import { NodeIdAllocator, cleanCommentMarkers } from '../tree-sitter-helpers';
 import { TCL_CHAIN_MARK } from '../tcl-chain';
+import { TclLexer, type TclCommand, type TclScript, type TclWord } from '../tcl-lexer';
 import { logDebug } from '../../errors';
 
-// Node names follow the tree-sitter-grammars/tree-sitter-tcl grammar. The
-// vendored wasm (`src/extraction/wasm/tree-sitter-tcl.wasm`) is built from
-// upstream main 850a72a + one line in `scanner.c` (a `;` glued to a word is
-// a command terminator, not word continuation) — that patch was offered upstream
-// as issue #41 / PR #42, which is closed unmerged, so the patch ships here.
-// Provenance, build command, license and the grammar's measured limits:
-// docs/grammars/tree-sitter-tcl.md.
+// A Tcl file is read by Tcl's own rules for where a command and a word begin
+// and end (../tcl-lexer.ts), not by the tree-sitter grammar, whose reading of
+// a brace in a comment, an array element (`$arr(key)`) or a multi-line `if`
+// misnamed procs, ran bodies on and lost calls (#3568 review, rounds 2-3).
+// The grammar is still shipped and loaded: the viewer highlights a Tcl file
+// with it (syntax-tokens.ts reads `tclExtractor` below for which nodes are
+// definitions).
 //
-// The grammar parses every braced word as a script, but Tcl runs a braced word
-// only where the command it is given to runs it: `puts {helper now}` prints,
-// `regexp {[helper]} $s` matches, and neither calls `helper`. So the whole file
-// is read here, by one walker, which reads a braced word as a script only where
-// one runs (a proc or `namespace eval` body, a branch or loop body, a switch
-// arm, `catch`, `try`, `eval`, `uplevel`, a tcltest body, a callback), only its
-// `[...]` in an expression (`expr`, a condition, `for`'s test, `subst`), and
-// nothing in any other braced word.
+// Tcl runs a braced word only where the command it is given to runs it: `puts
+// {helper now}` prints, `regexp {[helper]} $s` matches, and neither calls
+// `helper`. So the whole file is read here, by one walker, which reads a
+// braced word as a script only where one runs (a proc or `namespace eval`
+// body, a branch or loop body, a switch arm, `catch`, `try`, `eval`,
+// `uplevel`, a tcltest body, a callback), only its `[...]` in an expression
+// (`expr`, a condition, `for`'s test, `subst`), and nothing in any other
+// braced word.
 //
 // Each call carries the names Tcl looks the command up by, in order (see
 // ../tcl-chain.ts): the walker knows the namespace the call runs in, and what
@@ -28,10 +30,11 @@ import { logDebug } from '../../errors';
 // Known limits, silent by design (no node, no reference): snit/itcl/TclOO class
 // and type bodies, `interp eval`, `apply`, `trace`, `dict for/map/with/update`
 // bodies, `namespace code/inscope`, `rename`, `interp alias`, `$obj method`,
-// anything under `namespace eval $dynamic`, a builtin another file redefines
-// (a user `proc update`, `load` or `time` in `lib.tcl` gets no edge from a
-// call in `main.tcl`: docs/grammars/tree-sitter-tcl.md, gap 6), and an import
-// or `namespace path` written in another file.
+// anything under `namespace eval $dynamic`, a proc whose name is quoted,
+// braced or computed, a builtin another file redefines (a user `proc update`,
+// `load` or `time` in `lib.tcl` gets no edge from a call in `main.tcl`:
+// docs/grammars/tree-sitter-tcl.md), and an import or `namespace path`
+// written in another file.
 
 /** Core Tcl and Tk builtins. A call to one is claimed (no reference) unless
  *  the file defines a proc of that name in the namespace the call runs in.
@@ -61,7 +64,7 @@ const TCL_BUILTINS = new Set([
 ]);
 
 /** A command or callback name written as a plain word: no substitution, no quoting. */
-const PLAIN_NAME = /^[A-Za-z0-9_:.\-+!@%&*~<>=?/|,^]+$/;
+const PLAIN_NAME = /^[A-Za-z0-9_:.\-+!@%&*~<>=?/|,^']+$/;
 
 /** A name that is no command: a number, a Tk widget path (`.b`), an option (`-x`). */
 const NOT_A_COMMAND = /^[0-9.-]/;
@@ -132,17 +135,6 @@ function qualifyNamespace(ns: string, written: string): string | null {
   return path.length > 0 ? `::${path.join('::')}` : '';
 }
 
-/** A word's text when it substitutes nothing: a plain word, a braced one, or a quoted one without `$`, `[` or `\`. */
-function literalText(word: SyntaxNode, source: string): string | null {
-  if (word.type === 'simple_word') return getNodeText(word, source).trim();
-  if (word.type === 'braced_word' || word.type === 'braced_word_simple' || word.type === 'quoted_word') {
-    const text = getNodeText(word, source);
-    if (word.type === 'quoted_word' && /[$[\\]/.test(text)) return null;
-    return text.slice(1, -1).trim();
-  }
-  return null;
-}
-
 /** A Tcl glob pattern (`*`, `?`, `[chars]`) as a regular expression. */
 function globRegExp(glob: string): RegExp {
   let re = '';
@@ -160,59 +152,8 @@ function globRegExp(glob: string): RegExp {
   return new RegExp(`^${re}$`);
 }
 
-const BRACED = new Set(['braced_word', 'braced_word_simple']);
-
-/**
- * The statements the grammar gives a type of its own. Each is read as the
- * command its first word names, through the same table as any other command:
- * a `procedure` node is `proc` and its words.
- */
-const STATEMENTS = new Set([
-  'command', 'procedure', 'namespace', 'set', 'if', 'while', 'foreach', 'catch', 'try', 'expr_cmd', 'regexp', 'global',
-]);
-
-/** Nodes that only group a command's words, and an ERROR, the grammar's name for words it could not place: their children are the words. */
-const SPLICED = new Set(['word_list', 'ERROR', 'elseif', 'else', 'finally']);
-
-/** A Tcl word as the walker reads it. */
-interface Word {
-  /** What it is made of, in order: one node for a word the grammar read whole. */
-  nodes: SyntaxNode[];
-  /** Written in braces: it substitutes nothing. */
-  braced: boolean;
-  /** A braced word's content, as the tokens a script or a list is read from; null for any other word. */
-  body: SyntaxNode[] | null;
-  /** Where its first character is in the source, and where it ends. */
-  start: number;
-  end: number;
-}
-
-/** The command a word list was read from: the node a symbol it defines is placed at, and whether that node is the whole command. */
-interface Cmd {
-  anchor: SyntaxNode;
-  whole: boolean;
-  words: Word[];
-}
-
-/** An anonymous token of this type the source has (not one the grammar made up). */
-function isToken(t: SyntaxNode, type: string): boolean {
-  return !t.isNamed && !t.isMissing && t.type === type;
-}
-
-/** A newline or `;`: the end of a command in a script, a separator in a list. */
-function isTerminator(t: SyntaxNode): boolean {
-  return !t.isNamed && !t.isMissing && /^[\r\n;]+$/.test(t.type);
-}
-
-/** What is between a braced word's or a `[…]`'s own delimiters. */
-function innerTokens(node: SyntaxNode): SyntaxNode[] {
-  const kids = node.children;
-  let from = 0;
-  let to = kids.length;
-  if (from < to && !kids[from]!.isNamed && (kids[from]!.type === '{' || kids[from]!.type === '[')) from++;
-  if (from < to && !kids[to - 1]!.isNamed && (kids[to - 1]!.type === '}' || kids[to - 1]!.type === ']')) to--;
-  return kids.slice(from, to);
-}
+/** How many scripts deep the walker reads (a body in a body …); deeper, a script runs nothing. */
+const MAX_WALK_DEPTH = 200;
 
 /** An imported command or pattern, as `chain` matches a name against it. */
 interface ImportEntry {
@@ -228,273 +169,150 @@ interface ImportIndex {
   patterns: { at: number; entry: ImportEntry }[];
 }
 
+/** What a file's reading produces: its nodes, edges and references, and the stack of the node each is made from. */
+class TclOutput {
+  readonly nodes: Node[] = [];
+  readonly edges: Edge[] = [];
+  readonly refs: UnresolvedReference[] = [];
+  readonly stack: Node[] = [];
+  private readonly ids = new NodeIdAllocator();
+
+  constructor(readonly filePath: string) {}
+
+  /** The node a reference is made from: the proc being read, else the file. */
+  from(): string {
+    return this.stack[this.stack.length - 1]!.id;
+  }
+
+  /** A node placed at a command, contained by the node on top of the stack. */
+  add(kind: NodeKind, name: string, at: { line: number; column: number }, end: { line: number; column: number }, extra: Partial<Node>): Node {
+    const id = this.ids.generate(this.filePath, kind, name, at.line, at.column);
+    // Its qualified name, unless given: the names of the procs it is in, then its own.
+    const qualifiedName = [...this.stack.filter((n) => n.kind !== 'file').map((n) => n.name), name].join('::');
+    const node: Node = {
+      id,
+      kind,
+      name,
+      qualifiedName,
+      filePath: this.filePath,
+      language: 'tcl',
+      startLine: at.line,
+      endLine: end.line,
+      startColumn: at.column,
+      endColumn: end.column,
+      updatedAt: Date.now(),
+      ...extra,
+    };
+    this.nodes.push(node);
+    this.edges.push({ source: this.from(), target: id, kind: 'contains' });
+    return node;
+  }
+}
+
 /**
  * Reads one file. Run twice: first to collect (`facts` null) the procs, imports
  * and paths of each namespace, which a call needs from anywhere in the file (a
  * builtin the file redefines, an import written below the call); then to make
  * the nodes and references.
  *
- * Every command is read as words, whatever node the grammar gave it, and its
- * words go through one table by the name of the command (`command` below):
- * a `proc`, an `if`, a `try` the grammar typed, one it handed over as a plain
- * command, and one it could not read and left in an ERROR are the same
- * command. Where the grammar closed a braced word before the source's own
- * brace (a multi-line `if {…} then {` does that), the words after it, up to
- * that brace, are read as the rest of it.
+ * Every command goes through one table by its name (`command` below), at
+ * file scope and in every body alike.
  */
 class TclWalker {
   readonly collected: FileFacts = { procs: new Set(), imports: new Map(), paths: new Set() };
   private importIndexes = new Map<string, ImportIndex>();
   private chains = new Map<string, string[]>();
-  private openBraces = new Map<number, number>();
+  private depth = 0;
 
   constructor(
-    private readonly ctx: ExtractorContext,
-    private readonly source: string,
+    private readonly out: TclOutput,
+    private readonly lexer: TclLexer,
     private readonly facts: FileFacts | null,
   ) {}
 
-  private text(node: SyntaxNode): string {
-    return getNodeText(node, this.source);
-  }
-
-  /** The node a reference is made from: the proc being read, else the file. */
-  private from(): string | undefined {
-    const stack = this.ctx.nodeStack;
-    return stack.length > 0 ? stack[stack.length - 1] : undefined;
-  }
-
-  /** A script: the source file, a braced body, a `[…]`. */
-  walkScript(container: SyntaxNode, scope: Scope): void {
-    this.walkTokens(container.type === 'source_file' ? container.children : innerTokens(container), scope);
+  /** A script's commands, in order. */
+  walkScript(script: TclScript, scope: Scope): void {
+    if (scope.ns === null || this.depth >= MAX_WALK_DEPTH) return;
+    this.depth++;
+    try {
+      for (const cmd of script.commands) {
+        tclWalkWork.visits++;
+        this.command(cmd, scope);
+      }
+    } finally {
+      this.depth--;
+    }
   }
 
   // ---- reading words -------------------------------------------------------
 
-  /**
-   * How many braces `node` leaves open: its `{` less its `}`, a brace the
-   * grammar made up counting for nothing. Only a node with an error in it can
-   * leave one open, so a well-formed one costs nothing.
-   */
-  private bracesLeftOpen(node: SyntaxNode): number {
-    if (!node.isNamed) return isToken(node, '{') ? 1 : isToken(node, '}') ? -1 : 0;
-    if (!node.hasError) return 0;
-    const known = this.openBraces.get(node.id);
-    if (known !== undefined) return known;
-    let open = 0;
-    for (const c of node.children) open += this.bracesLeftOpen(c);
-    this.openBraces.set(node.id, open);
-    return open;
-  }
-
-  /** A braced word the grammar closed before the source does: what follows it is its content, up to the source's brace. */
-  private closedEarly(node: SyntaxNode): boolean {
-    return node.type === 'braced_word' && node.hasError && this.bracesLeftOpen(node) > 0;
-  }
-
-  /** Where a node's first character is: some carry the blank before them. */
-  private startOf(node: SyntaxNode): number {
-    let s = node.startIndex;
-    while (s < node.endIndex && /\s/.test(this.source[s]!)) s++;
-    return s;
-  }
-
-  /**
-   * The words `tokens` make: a statement or a grouping node outside any brace
-   * pair is opened up, so a command the grammar broke reads as the one command
-   * it is; nodes that touch are one word (`$state(x)` is three); a `{` and its
-   * `}` are one braced word around what is between them. In a list or a
-   * command, a newline separates words.
-   */
-  private words(tokens: SyntaxNode[]): Word[] {
-    const flat: SyntaxNode[] = [];
-    let depth = 0;
-    const add = (t: SyntaxNode): void => {
-      tclWalkWork.visits++;
-      if (depth === 0 && t.isNamed && (STATEMENTS.has(t.type) || SPLICED.has(t.type))) {
-        for (const c of t.children) if (c.type !== 'comment') add(c);
-        return;
-      }
-      if (isToken(t, '{')) depth++;
-      else if (isToken(t, '}') && depth > 0) depth--;
-      flat.push(t);
-    };
-    for (const t of tokens) add(t);
-
-    const out: Word[] = [];
-    let cur: Word | null = null;
-    for (let i = 0; i < flat.length; i++) {
-      const t = flat[i]!;
-      if (t.isMissing) continue;
-      if (t.type === 'comment' || isTerminator(t) || isToken(t, '}')) {
-        cur = null;
-        continue;
-      }
-      if (isToken(t, '{')) {
-        let open = 1;
-        let j = i + 1;
-        for (; j < flat.length; j++) {
-          if (isToken(flat[j]!, '{')) open++;
-          else if (isToken(flat[j]!, '}') && --open === 0) break;
-        }
-        const last = flat[Math.min(j, flat.length - 1)]!;
-        out.push({ nodes: flat.slice(i, j + 1), braced: true, body: flat.slice(i + 1, j), start: t.startIndex, end: last.endIndex });
-        cur = null;
-        i = j;
-        continue;
-      }
-      if (this.closedEarly(t)) {
-        // The grammar's `}` (or the one it made up) is not this word's: the
-        // source's comes after the words that follow, which are its content.
-        const rest = flat.slice(i + 1);
-        const last = rest.length > 0 ? rest[rest.length - 1]! : t;
-        out.push({ nodes: [t, ...rest], braced: true, body: [...t.children.slice(1), ...rest], start: t.startIndex, end: last.endIndex });
-        break;
-      }
-      const start = this.startOf(t);
-      if (cur && !cur.braced && !BRACED.has(t.type) && start === cur.end) {
-        cur.nodes.push(t);
-        cur.end = t.endIndex;
-        continue;
-      }
-      cur = { nodes: [t], braced: BRACED.has(t.type), body: t.type === 'braced_word' ? innerTokens(t) : null, start, end: t.endIndex };
-      out.push(cur);
-    }
-    return out;
-  }
-
-  /**
-   * A script's tokens, command by command: a newline or `;` outside braces
-   * ends one. A statement that leaves braces open (the grammar closed one of
-   * its braced words early) runs on through the tokens after it until the
-   * source closes them.
-   */
-  private walkTokens(tokens: SyntaxNode[], scope: Scope): void {
-    if (scope.ns === null) return;
-    let seg: SyntaxNode[] = [];
-    let depth = 0;
-    let owed = 0;
-    for (const t of tokens) {
-      tclWalkWork.visits++;
-      if (t.type === 'comment' || t.isMissing) continue;
-      if (owed > 0) {
-        seg.push(t);
-        owed = Math.max(0, owed + this.bracesLeftOpen(t));
-        continue;
-      }
-      if (isToken(t, '{')) depth++;
-      else if (isToken(t, '}') && depth > 0) depth--;
-      if (depth === 0 && isTerminator(t)) {
-        this.segment(seg, scope);
-        seg = [];
-        continue;
-      }
-      seg.push(t);
-      if (depth === 0 && t.isNamed && STATEMENTS.has(t.type)) owed = Math.max(0, this.bracesLeftOpen(t));
-    }
-    this.segment(seg, scope);
-  }
-
-  /** One command of a script. */
-  private segment(seg: SyntaxNode[], scope: Scope): void {
-    if (seg.length === 0) return;
-    const first = seg[0]!;
-    if (seg.length === 1 && first.isNamed && STATEMENTS.has(first.type)) return this.command(this.words(seg), scope, first, true, false);
-    // What the grammar could not read: the commands in it, each by its words.
-    if (seg.length === 1 && first.type === 'ERROR') return this.walkTokens(first.children, scope);
-    // A statement the grammar broke: its pieces are one command's words.
-    this.command(this.words(seg), scope, first, false, true);
-  }
-
   /** A word's text when it is one plain word: no substitution, no quoting. */
-  private plain(w: Word | undefined): string | null {
-    if (!w || w.nodes.length !== 1 || w.nodes[0]!.type !== 'simple_word') return null;
-    return this.text(w.nodes[0]!);
+  private plain(w: TclWord | undefined): string | null {
+    if (!w || w.kind !== 'bare' || w.expand || w.substitutes) return null;
+    return this.lexer.content(w);
   }
 
-  /** A word's text when it substitutes nothing (see literalText); a keyword the grammar kept as a token is its own text. */
-  private literal(w: Word | undefined): string | null {
-    if (!w || w.nodes.length !== 1) return null;
-    const n = w.nodes[0]!;
-    return n.isNamed ? literalText(n, this.source) : this.text(n);
+  /** A word's text when it substitutes nothing: a plain word, a braced one, or a quoted one without `$`, `[` or `\`; trimmed. */
+  private literal(w: TclWord | undefined): string | null {
+    if (!w || w.expand) return null;
+    if (w.kind === 'braced') return this.lexer.content(w).trim();
+    if (w.substitutes) return null;
+    return this.lexer.content(w).trim();
   }
 
-  /** The command a word names: a plain word, or a keyword the grammar kept as a token (`proc`, `if`). */
-  private commandName(w: Word | undefined): string | null {
-    if (!w || w.braced || w.nodes.length !== 1) return null;
-    const n = w.nodes[0]!;
-    if (n.type === 'simple_word' || (!n.isNamed && /^[a-z_]+$/.test(n.type))) return this.text(n).trim();
-    return null;
+  /** The command a word names: a plain word. */
+  private commandName(w: TclWord | undefined): string | null {
+    return this.plain(w)?.trim() ?? null;
   }
 
-  private wordText(w: Word): string {
-    return this.source.substring(w.start, w.end);
+  private wordText(w: TclWord): string {
+    return this.lexer.src.slice(w.start, w.end);
   }
 
   // ---- what a word runs ----------------------------------------------------
 
-  /** The `[...]` in a node, each a script run where the word is read; a braced word substitutes nothing. */
-  private substitutions(node: SyntaxNode, scope: Scope): void {
-    tclWalkWork.visits++;
-    if (BRACED.has(node.type)) return;
-    if (node.type === 'command_substitution') return this.walkScript(node, scope);
-    for (const c of node.namedChildren) this.substitutions(c, scope);
-  }
-
   /** A word given as data: its substitutions, run here; braced, nothing. */
-  private subs(w: Word | undefined, scope: Scope): void {
-    if (!w || w.braced) return;
-    for (const n of w.nodes) this.substitutions(n, scope);
+  private subs(w: TclWord | undefined, scope: Scope): void {
+    if (!w || w.kind === 'braced') return;
+    for (const script of w.subs) this.walkScript(script, scope);
   }
 
   /** The `[...]` of an expression; braces inside it quote again. */
-  private expression(w: Word | undefined, scope: Scope): void {
+  private expression(w: TclWord | undefined, scope: Scope): void {
     if (!w) return;
-    if (!w.braced) return this.subs(w, scope);
-    for (const n of w.body ?? innerTokens(w.nodes[0]!)) this.substitutions(n, scope);
-  }
-
-  /** Every `[...]` of a `subst` argument, for which no brace quotes. */
-  private substAll(node: SyntaxNode, scope: Scope): void {
-    tclWalkWork.visits++;
-    if (node.type === 'command_substitution') return this.walkScript(node, scope);
-    for (const c of node.namedChildren) this.substAll(c, scope);
+    if (w.kind !== 'braced') return this.subs(w, scope);
+    for (const script of this.lexer.expressionScripts(w)) this.walkScript(script, scope);
   }
 
   /** A word in a script position: braced, the script, run in `runsIn`; otherwise only its substitutions, here. */
-  private scriptWord(w: Word | undefined, scope: Scope, runsIn: Scope = scope): void {
+  private scriptWord(w: TclWord | undefined, scope: Scope, runsIn: Scope = scope): void {
     if (!w) return;
-    if (w.body) this.walkTokens(w.body, runsIn);
+    if (w.kind === 'braced' && !w.expand) this.walkScript(this.lexer.bracedScript(w), runsIn);
     else this.subs(w, scope);
   }
 
   // ---- commands ------------------------------------------------------------
 
-  /**
-   * One command, by its words. `whole`: `anchor` is the whole command (a node
-   * the grammar read). `broken`: the grammar broke it, so a first word that
-   * names no command makes it nothing at all.
-   */
-  private command(words: Word[], scope: Scope, anchor: SyntaxNode, whole: boolean, broken: boolean): void {
-    const head = words[0];
-    if (!head) return;
+  /** One command, by its words. */
+  private command(cmd: TclCommand, scope: Scope): void {
+    const words = cmd.words;
+    const head = words[0]!;
     const args = words.slice(1);
     const name = this.commandName(head);
     // A command word built at run time (`$cmd`, `[$obj m]`, `{*}[f]`, `a$b`), a
     // number, or a Tk widget path (`.b configure`): no reference, but what its
     // words substitute runs here, and a `-command` it is given is a callback.
     if (name === null || !PLAIN_NAME.test(name) || NOT_A_COMMAND.test(name)) {
-      if (broken) return;
       this.subs(head, scope);
       return this.dataWords(args, scope);
     }
     if (this.isBuiltin(name, scope.ns!)) {
-      this.builtinCommand(name.replace(/^::/, ''), { anchor, whole, words }, args, scope);
+      this.builtinCommand(name.replace(/^::/, ''), cmd, args, scope);
       return;
     }
     if (name === 'test' && !this.defines(scope.ns!, 'test')) this.tcltest(args, scope);
     else this.dataWords(args, scope);
-    this.call(name, head.nodes[0]!, scope);
+    this.call(name, head, scope);
   }
 
   /** The procs this file defines: the first pass's, or what it has read so far while it runs. */
@@ -517,8 +335,9 @@ class TclWalker {
   }
 
   /** Arguments given as data: a braced one is read for nothing, any other for its substitutions; `-command X` is a callback. */
-  private dataWords(words: Word[], scope: Scope, callbacksRunIn: Scope = { ns: '', deferred: true }): void {
+  private dataWords(words: TclWord[], scope: Scope, callbacksRunIn: Scope = { ns: '', deferred: true }): void {
     for (let i = 0; i < words.length; i++) {
+      tclWalkWork.visits++;
       if (this.plain(words[i]) === '-command' && i + 1 < words.length) {
         this.callback(words[++i]!, scope, callbacksRunIn);
         continue;
@@ -527,22 +346,31 @@ class TclWalker {
     }
   }
 
-  /** Where a symbol a command defines ends, when the node it is placed at is not the whole command. */
-  private span(cmd: Cmd): { endLine?: number; endColumn?: number } {
-    if (cmd.whole) return {};
-    const last = cmd.words[cmd.words.length - 1]!;
-    const end = last.nodes[last.nodes.length - 1]!.endPosition;
-    return { endLine: end.row + 1, endColumn: end.column };
+  /** The comments directly above a command, a blank line ending them, as its docstring. */
+  private docstringOf(cmd: TclCommand): string | undefined {
+    const comments = cmd.comments;
+    let line = this.lexer.position(cmd.start).line;
+    let first = comments.length;
+    while (first > 0) {
+      const [start, end] = comments[first - 1]!;
+      // A comment ends at its newline: the last line it is on is that of its last character.
+      if (this.lexer.position(Math.max(start, end - 1)).line !== line - 1) break;
+      line = this.lexer.position(start).line;
+      first--;
+    }
+    if (first === comments.length) return undefined;
+    return comments.slice(first)
+      .map(([start, end]) => cleanCommentMarkers(this.lexer.src.slice(start, end).replace(/\r\n/g, '\n')))
+      .join('\n')
+      .trim();
   }
 
-  /** The node a definition's comment is read before: an ERROR the definition starts. */
-  private docstringOf(cmd: Cmd): string | undefined {
-    let at = cmd.anchor;
-    while (!cmd.whole && at.parent && at.parent.type === 'ERROR' && at.parent.startIndex === at.startIndex) at = at.parent;
-    return getPrecedingDocstring(at, this.source);
+  /** A node placed at a whole command. */
+  private addNode(kind: NodeKind, name: string, cmd: TclCommand, extra: Partial<Node>): Node {
+    return this.out.add(kind, name, this.lexer.position(cmd.start), this.lexer.position(cmd.end), extra);
   }
 
-  private builtinCommand(name: string, cmd: Cmd, words: Word[], scope: Scope): void {
+  private builtinCommand(name: string, cmd: TclCommand, words: TclWord[], scope: Scope): void {
     const global: Scope = { ns: '', deferred: true };
     const here: Scope = { ns: scope.ns, deferred: true };
     switch (name) {
@@ -632,7 +460,10 @@ class TclWalker {
         return this.switchCommand(words, scope);
       case 'subst':
         if (words.some((w) => this.plain(w) === '-nocommands')) return this.dataWords(words, scope);
-        for (const w of words) for (const n of w.nodes) this.substAll(n, scope);
+        for (const w of words) {
+          if (w.kind === 'braced') for (const script of this.lexer.substScripts(w)) this.walkScript(script, scope);
+          else this.subs(w, scope);
+        }
         return;
       default:
         // `dict for`, `interp eval`, `apply`, `trace` …: their braced words are
@@ -641,33 +472,36 @@ class TclWalker {
     }
   }
 
-  private proc(cmd: Cmd, words: Word[], scope: Scope): void {
-    const [nameWord, params, body] = words;
-    // `proc $name`, `proc ${ns}::f`: a command only known at run time.
-    const nameNode = nameWord && nameWord.nodes.length === 1 && nameWord.nodes[0]!.type === 'simple_word' ? nameWord.nodes[0]! : null;
-    if (!nameNode) return;
-    const q = qualify(scope.ns!, this.text(nameNode).trim());
+  private proc(cmd: TclCommand, words: TclWord[], scope: Scope): void {
+    // `proc name args body`, or Tcl refuses it and defines nothing.
+    if (words.length !== 3) return;
+    const [nameWord, params, body] = words as [TclWord, TclWord, TclWord];
+    // `proc $name`, `proc ${ns}::f`, `proc "a b"`: no name known here.
+    const written = this.plain(nameWord);
+    if (written === null) return;
+    const q = qualify(scope.ns!, written);
     if (!q) return;
     const key = keyIn(q.ns, q.name);
     this.collected.procs.add(key);
-    let id: string | undefined;
+    let node: Node | undefined;
     if (this.facts) {
-      id = this.ctx.createNode(q.ns === '' ? 'function' : 'method', q.name, cmd.anchor, {
+      node = this.addNode(q.ns === '' ? 'function' : 'method', q.name, cmd, {
         qualifiedName: key,
-        signature: params ? this.wordText(params) : undefined,
+        signature: this.wordText(params),
         docstring: this.docstringOf(cmd),
-        ...this.span(cmd),
-      })?.id;
+      });
     }
-    if (!body) return;
     // A quoted body is substituted where the proc is defined.
-    if (!body.body) return this.subs(body, scope);
-    if (id) this.ctx.pushScope(id);
-    this.walkTokens(body.body, { ns: q.ns, deferred: true });
-    if (id) this.ctx.popScope();
+    if (body.kind !== 'braced' || body.expand) return this.subs(body, scope);
+    const script = this.lexer.bracedScript(body);
+    // A body Tcl cannot parse whole defines the proc, and runs nothing.
+    if (script.incomplete) return;
+    if (node) this.out.stack.push(node);
+    this.walkScript(script, { ns: q.ns, deferred: true });
+    if (node) this.out.stack.pop();
   }
 
-  private namespaceCommand(words: Word[], scope: Scope): void {
+  private namespaceCommand(words: TclWord[], scope: Scope): void {
     const ns = scope.ns!;
     switch (this.literal(words[0])) {
       case 'eval': {
@@ -701,24 +535,23 @@ class TclWalker {
     }
   }
 
-  private setCommand(cmd: Cmd, words: Word[], scope: Scope): void {
+  private setCommand(cmd: TclCommand, words: TclWord[], scope: Scope): void {
     for (const w of words) this.subs(w, scope);
     // A file-scope assignment is a symbol; a read (`set x`), or one in a proc
     // or a callback, is not.
     const [nameWord, valueWord] = words;
-    if (!this.facts || scope.deferred || !nameWord || !valueWord || nameWord.braced) return;
-    const nameNode = nameWord.nodes[0]!;
-    if (nameNode.type !== 'id' && nameNode.type !== 'simple_word') return;
+    if (!this.facts || scope.deferred || !nameWord || !valueWord) return;
+    const name = this.plain(nameWord);
+    if (!name) return;
     const initValue = this.wordText(valueWord).slice(0, 100);
-    this.ctx.createNode('variable', this.text(nameNode), cmd.anchor, {
+    this.addNode('variable', name, cmd, {
       docstring: this.docstringOf(cmd),
       signature: `= ${initValue}${initValue.length >= 100 ? '...' : ''}`,
-      ...this.span(cmd),
     });
   }
 
   /** `if expr ?then? body ?elseif expr ?then? body …? ?else? ?body?`: conditions are expressions, bodies scripts. */
-  private ifCommand(words: Word[], scope: Scope): void {
+  private ifCommand(words: TclWord[], scope: Scope): void {
     let i = 0;
     while (i < words.length) {
       this.expression(words[i++], scope);
@@ -736,7 +569,7 @@ class TclWalker {
   }
 
   /** `try body ?on code vars script? ?trap pattern vars script? … ?finally script?`: the variable lists are names. */
-  private tryCommand(words: Word[], scope: Scope): void {
+  private tryCommand(words: TclWord[], scope: Scope): void {
     this.scriptWord(words[0], scope);
     let i = 1;
     while (i < words.length) {
@@ -756,11 +589,11 @@ class TclWalker {
 
   /**
    * `switch ?options? string {pattern body …}`, or `switch ?options? string
-   * pattern body …`. A braced list is read as the words it holds, in order,
-   * whatever the grammar made of them: a pattern named like a command
-   * (`get`, `set`, `if`) is a pattern.
+   * pattern body …`. A braced list is read as the Tcl list it is: a pattern
+   * named like a command (`get`, `set`, `if`) is a pattern, and a `#` is a
+   * pattern too, as Tcl reads it. A list Tcl would refuse runs nothing.
    */
-  private switchCommand(words: Word[], scope: Scope): void {
+  private switchCommand(words: TclWord[], scope: Scope): void {
     let i = 0;
     for (; i < words.length; i++) {
       const opt = this.plain(words[i]);
@@ -774,26 +607,27 @@ class TclWalker {
     if (i >= words.length) return this.dataWords(words, scope);
     this.subs(words[i], scope);
     const rest = words.slice(i + 1);
-    let arms: Word[];
+    let arms: TclWord[];
     if (rest.length === 1) {
-      if (!rest[0]!.body) return this.subs(rest[0], scope);
-      arms = this.words(rest[0]!.body);
+      if (rest[0]!.kind !== 'braced' || rest[0]!.expand) return this.subs(rest[0], scope);
+      const list = this.lexer.listElements(rest[0]!);
+      if (!list) return;
+      arms = list;
     } else {
       arms = rest;
       for (let k = 0; k < rest.length; k += 2) this.subs(rest[k], scope);
     }
     // Every second word is a body; `-` falls through to the next one.
     for (let k = 1; k < arms.length; k += 2) {
-      const body = arms[k]!.body;
-      if (body) this.walkTokens(body, scope);
+      if (arms[k]!.kind === 'braced') this.scriptWord(arms[k], scope);
     }
   }
 
   /** tcltest's `test`: its `-setup`, `-body` and `-cleanup` scripts, or the body of `test name desc body result`. */
-  private tcltest(words: Word[], scope: Scope): void {
-    if (words.length === 4 && words[2]!.body) {
+  private tcltest(words: TclWord[], scope: Scope): void {
+    if (words.length === 4 && words[2]!.kind === 'braced') {
       this.subs(words[0], scope);
-      this.walkTokens(words[2]!.body, scope);
+      this.scriptWord(words[2], scope);
       return;
     }
     for (let i = 0; i < words.length; i++) {
@@ -812,26 +646,29 @@ class TclWalker {
    * `runsIn` (the global namespace for an event-loop or Tk callback); what the
    * word substitutes runs here.
    */
-  private callback(word: Word, scope: Scope, runsIn: Scope, scripts = true): void {
-    if (word.braced) {
-      if (scripts && word.body) this.walkTokens(word.body, runsIn);
+  private callback(word: TclWord, scope: Scope, runsIn: Scope, scripts = true): void {
+    if (word.kind === 'braced') {
+      if (scripts && !word.expand) this.walkScript(this.lexer.bracedScript(word), runsIn);
       return;
     }
-    let prefix: SyntaxNode | null = null;
+    let prefix: TclWord | null = null;
     let name = '';
-    const only = word.nodes.length === 1 ? word.nodes[0]! : null;
-    if (only?.type === 'simple_word') {
-      prefix = only;
-      name = this.text(only).trim();
-    } else if (only?.type === 'quoted_word') {
-      prefix = only;
-      name = this.text(only).slice(1).trimStart().split(/[\s"]/, 1)[0] ?? '';
-    } else if (only?.type === 'command_substitution') {
-      const inner = this.words(innerTokens(only));
-      const first = this.commandName(inner[0]) === 'list' && inner[1]?.nodes.length === 1 ? inner[1].nodes[0]! : null;
-      if (first?.type === 'simple_word') {
-        prefix = first;
-        name = this.text(first).trim();
+    const plain = this.plain(word);
+    if (plain !== null) {
+      prefix = word;
+      name = plain.trim();
+    } else if (word.kind === 'quoted' && !word.expand) {
+      prefix = word;
+      name = this.lexer.content(word).trimStart().split(/[\s"]/, 1)[0] ?? '';
+    } else if (word.kind === 'bare' && !word.expand && word.subs.length === 1 && this.lexer.src[word.at] === '[' && this.lexer.src[word.end - 1] === ']') {
+      // `[list X …]`, the whole word.
+      const inner = word.subs[0]!.commands[0]?.words;
+      if (inner && word.subs[0]!.commands.length === 1 && this.commandName(inner[0]) === 'list' && inner[1]) {
+        const first = this.plain(inner[1]);
+        if (first !== null) {
+          prefix = inner[1];
+          name = first.trim();
+        }
       }
     }
     if (prefix && PLAIN_NAME.test(name) && !NOT_A_COMMAND.test(name) && !this.isBuiltin(name, runsIn.ns!)) {
@@ -840,7 +677,7 @@ class TclWalker {
     this.subs(word, scope);
   }
 
-  private sourceCommand(cmd: Cmd, words: Word[], scope: Scope): void {
+  private sourceCommand(cmd: TclCommand, words: TclWord[], scope: Scope): void {
     let i = 0;
     while (i < words.length - 1 && this.literal(words[i]) === '-encoding') i += 2;
     const path = i === words.length - 1 ? this.literal(words[i]) : null;
@@ -849,7 +686,7 @@ class TclWalker {
     for (const w of words) this.subs(w, scope);
   }
 
-  private packageCommand(cmd: Cmd, words: Word[], scope: Scope): void {
+  private packageCommand(cmd: TclCommand, words: TclWord[], scope: Scope): void {
     if (this.literal(words[0]) === 'require') {
       let i = 1;
       while (i < words.length && this.literal(words[i]) === '-exact') i++;
@@ -859,37 +696,33 @@ class TclWalker {
     for (const w of words) this.subs(w, scope);
   }
 
-  private emitImport(refName: string, cmd: Cmd): void {
+  private emitImport(refName: string, cmd: TclCommand): void {
     if (!this.facts) return;
-    const node = cmd.anchor;
-    const last = cmd.words[cmd.words.length - 1]!;
-    const imp = this.ctx.createNode('import', refName, node, {
-      signature: this.source.substring(node.startIndex, cmd.whole ? node.endIndex : last.end).trim().slice(0, 100),
-      ...this.span(cmd),
+    const at = this.lexer.position(cmd.start);
+    this.addNode('import', refName, cmd, {
+      signature: this.lexer.src.slice(cmd.start, cmd.end).trim().slice(0, 100),
     });
-    const from = this.from();
-    if (!imp || !from) return;
-    this.ctx.addUnresolvedReference({
-      fromNodeId: from,
+    this.out.refs.push({
+      fromNodeId: this.out.from(),
       referenceName: refName,
       referenceKind: 'imports',
-      line: node.startPosition.row + 1,
-      column: node.startPosition.column,
+      line: at.line,
+      column: at.column,
     });
   }
 
   /** A call of command `name` from `scope`'s namespace, carrying the names Tcl looks it up by. */
-  private call(name: string, at: SyntaxNode, scope: Scope): void {
+  private call(name: string, at: TclWord, scope: Scope): void {
     if (!this.facts || scope.ns === null) return;
     const chain = this.chain(name, scope.ns);
-    const from = this.from();
-    if (!chain || !from) return;
-    this.ctx.addUnresolvedReference({
-      fromNodeId: from,
+    if (!chain) return;
+    const { line, column } = this.lexer.position(at.at);
+    this.out.refs.push({
+      fromNodeId: this.out.from(),
       referenceName: name,
       referenceKind: 'calls',
-      line: at.startPosition.row + 1,
-      column: at.startPosition.column,
+      line,
+      column,
       candidates: [TCL_CHAIN_MARK, ...chain],
     });
   }
@@ -951,7 +784,7 @@ class TclWalker {
       });
       if (dropped > 0) {
         logDebug('Tcl: pattern imports past the per-namespace bound are not followed', {
-          filePath: this.ctx.filePath, namespace: ns || '::', followed: TCL_PATTERN_IMPORT_CAP, dropped,
+          filePath: this.out.filePath, namespace: ns || '::', followed: TCL_PATTERN_IMPORT_CAP, dropped,
         });
       }
       this.importIndexes.set(ns, index);
@@ -960,6 +793,59 @@ class TclWalker {
   }
 }
 
+/**
+ * A Tcl file's nodes, edges and references, read by TclLexer and TclWalker
+ * (extractFromSource dispatches `.tcl` and `.tm` here, as it does a Delphi
+ * form to DfmExtractor). The file node is the one every extractor makes:
+ * `file:<path>`, which every symbol and reference hangs from.
+ */
+export class TclExtractor {
+  constructor(private readonly filePath: string, private readonly source: string) {}
+
+  extract(): ExtractionResult {
+    const startTime = Date.now();
+    const out = new TclOutput(this.filePath);
+    const lexer = new TclLexer(this.source);
+    const fileNode: Node = {
+      id: `file:${this.filePath}`,
+      kind: 'file',
+      name: path.basename(this.filePath),
+      qualifiedName: this.filePath,
+      filePath: this.filePath,
+      language: 'tcl',
+      startLine: 1,
+      endLine: lexer.lineCount(),
+      startColumn: 0,
+      endColumn: 0,
+      isExported: false,
+      updatedAt: Date.now(),
+    };
+    out.nodes.push(fileNode);
+    out.stack.push(fileNode);
+    const errors: ExtractionResult['errors'] = [];
+    try {
+      const script = lexer.top();
+      const scope: Scope = { ns: '', deferred: false };
+      const first = new TclWalker(out, lexer, null);
+      first.walkScript(script, scope);
+      new TclWalker(out, lexer, first.collected).walkScript(script, scope);
+    } catch (error) {
+      errors.push({
+        message: `Tcl extraction error: ${error instanceof Error ? error.message : String(error)}`,
+        filePath: this.filePath,
+        severity: 'error',
+        code: 'parse_error',
+      });
+    }
+    return { nodes: out.nodes, edges: out.edges, unresolvedReferences: out.refs, errors, durationMs: Date.now() - startTime };
+  }
+}
+
+/**
+ * What the viewer's highlighting reads of Tcl's grammar (syntax-tokens.ts):
+ * a `procedure` is a definition, named by its `name` field. Extraction never
+ * reaches the grammar (TclExtractor above).
+ */
 export const tclExtractor: LanguageExtractor = {
   functionTypes: ['procedure'],
   classTypes: [],
@@ -969,27 +855,9 @@ export const tclExtractor: LanguageExtractor = {
   enumTypes: [],
   typeAliasTypes: [],
   importTypes: [],
-  callTypes: ['command'],
-  variableTypes: ['set'],
+  callTypes: [],
+  variableTypes: [],
   nameField: 'name',
   bodyField: 'body',
   paramsField: 'arguments',
-
-  getSignature: (node, source) => {
-    const params = getChildByField(node, 'arguments');
-    return params ? getNodeText(params, source) : undefined;
-  },
-
-  // The whole file is read by TclWalker: its procs (`proc ::a::b::f` is `f`,
-  // qualified `::a::b::f`; a global proc's qualified name is its bare name),
-  // the file-scope `set` assignments, `source` and `package require` imports,
-  // and each call with the names Tcl looks it up by.
-  visitNode: (node, ctx) => {
-    if (node.type !== 'source_file') return false;
-    const scope: Scope = { ns: '', deferred: false };
-    const first = new TclWalker(ctx, ctx.source, null);
-    first.walkScript(node, scope);
-    new TclWalker(ctx, ctx.source, first.collected).walkScript(node, scope);
-    return true;
-  },
 };
