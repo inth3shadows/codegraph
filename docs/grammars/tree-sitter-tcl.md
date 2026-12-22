@@ -99,8 +99,11 @@ sits at a command Tcl starts there. What it does not define, on purpose:
    so no edge: a call from a namespace to a global proc (the global namespace
    is looked in only from itself, since another file may import or path into
    the namespace), `rename`, `interp alias`, `$obj method`, an import or
-   `namespace path` written in another file, and the bodies of `interp eval`,
-   `apply`, `trace`, `dict for/map/with/update` and `namespace code/inscope`.
+   `namespace path` written in another file, a relative name in an `uplevel`
+   script other than `uplevel #0` (it runs in the caller's namespace), a
+   script built as a string or with `list` (`namespace eval a [list proc f …]`),
+   and the bodies of `interp eval`, `apply`, `trace`,
+   `dict for/map/with/update` and `namespace code/inscope`.
    A builtin is claimed unless the calling file defines a proc of that name in
    the calling namespace, so one redefined only in another file loses its
    callers: a user `proc update`, `proc load` or `proc time` (any name in the
@@ -108,3 +111,13 @@ sits at a command Tcl starts there. What it does not define, on purpose:
    gets no edge from that call. Known limit by ruling (#3568 review, V2-7):
    telling the two apart needs every file's procs before any file's calls are
    read, which extraction, one file at a time, does not have.
+7. **An import links only a proc known to be exported**: its own file, or the
+   importing one above the import, has a literal `namespace export` of the name
+   (`namespace export` written in a third file, or with a computed name, is not
+   seen). Nothing is linked either where the import may not be what the call
+   runs: `-force` over a proc or an import of the same name, an import written
+   above the definition or export it needs in the same file, or a pattern past
+   the first eight of a namespace.
+8. **A `source` links the file beside the sourcing one**, else the one at that
+   path from the project root, else the only file whose path ends so; several
+   give no edge. `package require` links nothing.

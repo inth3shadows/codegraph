@@ -77,6 +77,29 @@ describe('Round 0 adversarial inputs: procs and their extents as tclsh reads the
     });
   }
 
+  it('D2: a byte order mark is no part of the first command, whatever that is', () => {
+    for (const first of ['# say "hi', '# open {', 'set x 1']) {
+      expect(read(`\ufeff${first}\nproc a {} {}\n`), first).toEqual(['a 2:0-2']);
+    }
+    expect(read('\ufeffproc a {} {}\na\n')).toEqual(['a 1:1-1', '<file> -> a 2:0']);
+  });
+
+  it('SK5-3: a backslash-newline separates the patterns and bodies of a switch list', () => {
+    expect(read('proc p {x} {\n switch $x {\n  a - \\\n  b { one }\n  c { two }\n }\n}\n')).toEqual(['p 1:0-7', 'p -> one 4:6', 'p -> two 5:6']);
+    expect(read('proc p {x} {\n switch $x {\n  a { one }\\\n  b { two }\n }\n}\n')).toEqual(['p 1:0-6', 'p -> one 3:6', 'p -> two 4:6']);
+  });
+
+  it('SK5-4: a body cut short at an unclosed quote or bracket keeps the commands before it', () => {
+    expect(read('proc p {} {\n  one\n  two "x\n}\nproc q {} { three }\n')).toEqual(['p 1:0-4', 'q 5:0-5', 'p -> one 2:2', 'q -> three 5:12']);
+    expect(read('proc p {} {\n  one\n  set x [two\n}\n')).toContain('p -> one 2:2');
+  });
+
+  it('D7: array indexes nested without end are read without running out of stack', () => {
+    const deep = `set x ${'$a('.repeat(200000)}\nproc b {} {}\n`;
+    expect(extractFromSource('main.tcl', deep).errors).toEqual([]);
+    expect(read(`set x ${'$a('.repeat(20)}1${')'.repeat(20)}\nproc b {} {}\n`)).toEqual(['b 2:0-2']);
+  });
+
   it('CRLF: a comment\'s carriage returns are not part of the docstring', () => {
     expect(procDoc('# first\r\n# second\r\nproc b {} {}\r\n', 'b')).toBe('first\nsecond');
   });

@@ -1052,11 +1052,11 @@ export class CodeGraph {
     return new Set(this.queries.getAllFilePaths().filter((f) => f.endsWith('.py')));
   }
 
-  /** A Tcl file's procs as the sync compares them: qualified names, sorted, repeats kept. */
+  /** A Tcl file as the sync compares it: that it is there, and its procs' qualified names, exported or not, sorted, repeats kept. */
   private tclProcKeys(filePath: string): string {
     return this.queries.getNodesByFile(filePath)
-      .filter((n) => n.language === 'tcl' && (n.kind === 'function' || n.kind === 'method'))
-      .map((n) => n.qualifiedName)
+      .filter((n) => n.language === 'tcl' && (n.kind === 'function' || n.kind === 'method' || n.kind === 'file'))
+      .map((n) => (n.kind === 'file' ? 'file' : n.isExported ? `${n.qualifiedName} exported` : n.qualifiedName))
       .sort()
       .join('\n');
   }
@@ -1443,8 +1443,10 @@ export class CodeGraph {
         // to another namespace in one file changes what calls in files the
         // sync never touched link. A move in place keeps the node's id and
         // its name, which is all the per-name retry and the dropped-edge
-        // rebind follow. When any changed file's set of Tcl procs (by
-        // qualified name, with repeats) moved, re-open every Tcl resolution
+        // rebind follow. An import links only an exported proc, and a
+        // `source` the one file its path can name. When any changed file's
+        // set of Tcl procs (by qualified name and export, with repeats)
+        // moved, or a Tcl file came or went, re-open every Tcl resolution
         // for the sweep below, as a fresh index would make them. An edit
         // that leaves every file's procs alone re-opens nothing.
         {

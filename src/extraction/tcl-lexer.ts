@@ -32,8 +32,8 @@
  * Each `{` is matched once, with every `{` inside it, on the first read of the
  * word it opens; a braced word's content is split into commands at most once,
  * on demand, and a `[…]` once, where it is. So a file costs work in proportion
- * to its size, however deeply it nests. Nesting past MAX_DEPTH brackets is
- * stepped over: such a `[…]` runs nothing.
+ * to its size, however deeply it nests. Nesting past MAX_DEPTH brackets and
+ * array indexes is stepped over: such a `[…]` runs nothing.
  *
  * CRLF: a carriage return is a blank, and a backslash before CR LF is a
  * backslash-newline, as Tcl reads such a file once its channel has translated
@@ -79,9 +79,10 @@ export interface TclScript {
 /** Characters the lexer steps over, for the tests that it reads a file in proportion to its size. */
 export const tclLexWork = { scanned: 0 };
 
-/** How many `[…]` deep a script is read; deeper, a `[…]` is stepped over. */
+/** How many `[…]` and `$a(…)` deep a script is read; deeper, one is stepped over. */
 const MAX_DEPTH = 200;
 
+const BOM = 0xfeff;
 const NL = 10;
 const CR = 13;
 const SP = 32;
@@ -131,10 +132,10 @@ export class TclLexer {
     this.braceClose = new Int32Array(src.length + 1);
   }
 
-  /** The file, as the script it is. */
+  /** The file, as the script it is; a byte order mark before it is no part of it, as `source` reads one. */
   top(): TclScript {
     let script = this.scripts.get(-1);
-    if (!script) this.scripts.set(-1, (script = this.parseScript(0, this.n, false).script));
+    if (!script) this.scripts.set(-1, (script = this.parseScript(this.src.charCodeAt(0) === BOM ? 1 : 0, this.n, false).script));
     return script;
   }
 
@@ -183,6 +184,13 @@ export class TclLexer {
       else hi = mid;
     }
     return { line: lo, column: offset - starts[lo - 1]! };
+  }
+
+  /** Whether only blanks stand before `offset` on its line. */
+  startsLine(offset: number): boolean {
+    let i = offset - 1;
+    while (i >= 0 && isBlank(this.src.charCodeAt(i))) i--;
+    return i < 0 || this.src.charCodeAt(i) === NL || (i === 0 && this.src.charCodeAt(0) === BOM);
   }
 
   /** How many lines the text has, as `split('\n')` counts them. */
@@ -372,6 +380,17 @@ export class TclLexer {
    * `subs`; or, negated, why it could not be read.
    */
   private parseVariable(at: number, to: number, subs: TclScript[]): number {
+    // An index in an index …, past the bound: the `$` is stepped over as a character.
+    if (this.depth >= MAX_DEPTH) return at + 1;
+    this.depth++;
+    try {
+      return this.readVariable(at, to, subs);
+    } finally {
+      this.depth--;
+    }
+  }
+
+  private readVariable(at: number, to: number, subs: TclScript[]): number {
     let j = at + 1;
     if (this.code(j) === LBRACE) {
       const close = this.src.indexOf('}', j + 1);
@@ -476,13 +495,15 @@ export class TclLexer {
   private parseList(from: number, to: number): TclWord[] | null {
     const out: TclWord[] = [];
     let j = from;
-    const space = (k: number): boolean => {
+    // A backslash-newline in a braced word is a blank before the list is read.
+    const space = (k: number): number => {
       const c = this.code(k);
-      return isBlank(c) || c === NL;
+      return isBlank(c) || c === NL ? 1 : this.bsNewline(k);
     };
     while (j < to) {
-      if (space(j)) {
-        j++;
+      const blank = space(j);
+      if (blank > 0) {
+        j += blank;
         continue;
       }
       const c = this.src.charCodeAt(j);
@@ -490,20 +511,20 @@ export class TclLexer {
         const close = this.matchBrace(j);
         if (close >= to) return null;
         const end = close + 1;
-        if (end < to && !space(end)) return null;
+        if (end < to && space(end) === 0) return null;
         out.push({ start: j, end, at: j, kind: 'braced', expand: false, subs: [], substitutes: false, close });
         j = end;
       } else if (c === QUOTE) {
         let k = j + 1;
         while (k < to && this.src.charCodeAt(k) !== QUOTE) k += this.src.charCodeAt(k) === BS ? this.escape(k) : 1;
         if (k >= to) return null;
-        if (k + 1 < to && !space(k + 1)) return null;
+        if (k + 1 < to && space(k + 1) === 0) return null;
         out.push({ start: j, end: k + 1, at: j, kind: 'quoted', expand: false, subs: [], substitutes: false, close: k });
         j = k + 1;
       } else {
         let k = j;
         let escaped = false;
-        while (k < to && !space(k)) {
+        while (k < to && space(k) === 0) {
           if (this.src.charCodeAt(k) === BS) {
             escaped = true;
             k += this.escape(k);

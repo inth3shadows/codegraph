@@ -69,14 +69,15 @@ describe('Tcl proc placement, signature and docstring', () => {
     // run of comments directly above a proc, and a blank line ends it. The
     // grammar's reading took every comment since the command before, so a
     // file's header joined its first proc's docstring (`greet`) and a comment
-    // set apart by blank lines became `helper`'s.
+    // set apart by blank lines became `helper`'s. A `##` comment's marks are no
+    // part of it (D3).
     expect(pins(code)).toEqual([
       'function greet @5:0-7 sig="{name {greeting hello}}" doc="Greets a person.\\nSecond line of the comment."',
       'function indented @8:2-8 sig="args" doc=undefined',
       'function after_semi @9:10-9 sig="{}" doc=undefined',
       'method ::app::run @12:4-14 sig="{}" doc="Runs the app."',
       'method ::app::helper @18:4-18 sig="{}" doc=undefined',
-      'method ::app::inner::deep @21:8-23 sig="{a b}" doc="# Double hash."',
+      'method ::app::inner::deep @21:8-23 sig="{a b}" doc="Double hash."',
       'method ::app::inner::nested @22:12-22 sig="{}" doc=undefined',
       'method ::abs::f @26:0-26 sig="{x}" doc=undefined',
       'function in_if @29:4-29 sig="{}" doc="In an if."',
@@ -87,13 +88,19 @@ describe('Tcl proc placement, signature and docstring', () => {
 
   it('CRLF lines, a tab indent, and comments after code on the lines above', () => {
     const code = '# one\r\n# two\r\nproc a {x} {\r\n  b\r\n}\r\n\tproc t {} {}\r\nset y 2 ;# trailing\nproc g {} {}\nproc w {} {}; # after\n# doc of k\nproc k {} {} ;# trail\n';
+    // D3: a comment after code is about that command, not the proc below it.
     expect(pins(code)).toEqual([
       'function a @3:0-5 sig="{x}" doc="one\\ntwo"',
       'function t @6:1-6 sig="{}" doc=undefined',
-      'function g @8:0-8 sig="{}" doc="trailing"',
+      'function g @8:0-8 sig="{}" doc=undefined',
       'function w @9:0-9 sig="{}" doc=undefined',
-      'function k @11:0-11 sig="{}" doc="after\\ndoc of k"',
+      'function k @11:0-11 sig="{}" doc="doc of k"',
     ]);
+  });
+
+  it('D3: a `#!` line is no docstring', () => {
+    expect(pins('#!/usr/bin/env tclsh\nproc a {} {}\n')).toEqual(['function a @2:0-2 sig="{}" doc=undefined']);
+    expect(pins('#!/usr/bin/env tclsh\n# Says a.\nproc a {} {}\n')).toEqual(['function a @3:0-3 sig="{}" doc="Says a."']);
   });
 
   it('procs in script positions: a tcltest body, a switch arm, a catch, a foreach', () => {

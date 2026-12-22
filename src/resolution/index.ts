@@ -55,7 +55,7 @@ import { clearCrystalReceiverMemos, matchCrystalCall } from './crystal-receivers
 import { importsBoundTo, importsReadBy } from './import-lookup';
 import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, resolveCrystalRequire, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { isBashRef, resolveBashRef, clearBashResolutionMemos } from './bash-resolution';
-import { isTclCallRef, resolveTclCall, clearTclResolutionMemos } from './tcl-resolution';
+import { isTclCallRef, isTclImportRef, resolveTclCall, resolveTclImport, clearTclResolutionMemos } from './tcl-resolution';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
@@ -1941,6 +1941,7 @@ export class ReferenceResolver {
     // A Tcl call is the command Tcl's lookup finds, by the names the extractor
     // recorded on the reference: never a guess by name (see ./tcl-resolution).
     if (isTclCallRef(ref)) return resolveTclCall(ref, this.context);
+    if (isTclImportRef(ref)) return resolveTclImport(ref, this.context);
     // A local C++ object construction (`T obj(args)`, ref `ns::T::T/1`)
     // resolves ONLY to a constructor of the lexically nearest `T` (#1839).
     if (isCppConstructorRef(ref)) return matchCppConstructor(ref, this.context);

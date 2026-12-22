@@ -9,15 +9,48 @@
  * looks up those and nothing else (resolution/tcl-resolution.ts).
  *
  * A key is a command's qualified name as the index stores it: a global proc's
- * bare name (`main`), a namespaced one's absolute path (`::app::run`).
+ * bare name (`main`), a namespaced one's absolute path (`::app::run`). Words
+ * before it say what is known of it (TclLookup): `import ::lib::f`. No key
+ * holds a blank.
  *
  * The edge a chain resolved to carries it too (`refCandidates`), so a sync
  * that re-opens the edge resolves the reference a full index would.
  */
 export const TCL_CHAIN_MARK = 'tcl-chain()';
 
+/** One name a call is looked up by, and what the calling file says of it. */
+export interface TclLookup {
+  key: string;
+  /** Brought by a `namespace import`: Tcl imports only what the namespace exports. */
+  import?: boolean;
+  /** The calling file itself exports it, above the import. */
+  exported?: boolean;
+  /** Imported with `-force`, which replaces a command already there. */
+  force?: boolean;
+  /** Whether the import brings it can't be told: if the project defines it, the call links nothing. */
+  unsure?: boolean;
+  /** The call is written at file scope and runs once the file has been read (an `after` or Tk callback). */
+  later?: boolean;
+}
+
+const FLAGS = ['import', 'exported', 'force', 'unsure', 'later'] as const;
+
+/** The key an import that was not followed stands under: it may bring any name. */
+export const TCL_ANY_KEY = '*';
+
+export function writeTclLookup(lookup: TclLookup): string {
+  return [...FLAGS.filter((f) => lookup[f]), lookup.key].join(' ');
+}
+
+function readTclLookup(entry: string): TclLookup {
+  const words = entry.split(' ');
+  const lookup: TclLookup = { key: words.pop()! };
+  for (const f of FLAGS) if (words.includes(f)) lookup[f] = true;
+  return lookup;
+}
+
 /** The lookup chain a Tcl call's reference records, or null for one that records none. */
-export function tclChain(ref: { candidates?: string[] }): string[] | null {
+export function tclChain(ref: { candidates?: string[] }): TclLookup[] | null {
   const c = ref.candidates;
-  return c && c[0] === TCL_CHAIN_MARK ? c.slice(1) : null;
+  return c && c[0] === TCL_CHAIN_MARK ? c.slice(1).map(readTclLookup) : null;
 }

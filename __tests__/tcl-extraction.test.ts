@@ -127,7 +127,7 @@ describe('Tcl calls and the names they are looked up by', () => {
     expect(calls('proc ::app::run {} { helper }\n')).toEqual(['::app::run -> helper [::app::helper]']);
     expect(calls('namespace eval ::a {\n    proc b::f {} { g }\n}\n')).toEqual(['::a::b::f -> g [::a::b::g]']);
     expect(calls('proc ::a::p {} {\n    namespace eval ::b { helper }\n}\n')).toEqual(['::a::p -> helper [::b::helper]']);
-    expect(calls('namespace eval ::app {\n    proc Init {} {}\n    Init\n}\n')).toEqual(['<file> -> Init [::app::Init]']);
+    expect(calls('namespace eval ::app {\n    proc Init {} {}\n    Init\n}\n')).toEqual(['<file> -> Init [::app::Init unsure Init]']);
   });
 
   it('R-A: from a namespace, a simple name is never looked for in the global namespace', () => {
@@ -160,16 +160,65 @@ describe('Tcl calls and the names they are looked up by', () => {
       '',
     ].join('\n');
     expect(calls(code)).toEqual([
-      '::app::run -> helper [::app::helper ::lib::helper]',
-      '::app::run -> mc [::app::mc ::lib::mc ::msgcat::mc]',
-      '::app::run -> other [::app::other ::lib::other ::more::other]',
-      '::p::r -> helper [::p::helper]',
+      '::app::run -> helper [::app::helper import ::lib::helper]',
+      '::app::run -> mc [::app::mc import ::lib::mc import ::msgcat::mc]',
+      '::app::run -> other [::app::other import ::lib::other import force ::more::other]',
+      '::p::r -> helper [::p::helper import ::lib::helper]',
     ]);
+  });
+
+  it('SK5-1: past the pattern bound an import may bring any name, and the lookup ends there', () => {
+    const pats = Array.from({ length: TCL_PATTERN_IMPORT_CAP + 1 }, (_, i) => `    namespace import ::l${i}::*`).join('\n');
+    const [call] = calls(`namespace eval ::app {\n${pats}\n    namespace import ::x::m\n    proc r {} { m }\n}\n`);
+    expect(call).toContain(`import ::l${TCL_PATTERN_IMPORT_CAP - 1}::m import unsure * import ::x::m]`);
+  });
+
+  it('RF-3: a relative name in an `uplevel` script is no call (it runs in the caller\'s namespace); an absolute one, and `uplevel #0`, are', () => {
+    expect(calls('proc p {} {\n    uplevel 1 { rel ; ::a::f }\n    uplevel { rel2 }\n    uplevel #0 { g }\n    uplevel 1 { namespace eval ::b { h } ; namespace eval c { i } }\n}\n')).toEqual([
+      'p -> ::a::f [::a::f]',
+      'p -> g [g]',
+      'p -> h [::b::h]',
+    ]);
+  });
+
+  it('RF-4: a script given as a bare word, or as words, is a call of its command', () => {
+    expect(called([
+      'proc run {} {',
+      '    time { in_time } 10',
+      '    eval ev_words $args',
+      '    uplevel #0 up_words 1',
+      '    uplevel 1 ::up::abs 1',
+      '    namespace eval ::n ns_words 1',
+      '    if {$x} if_bare else else_bare',
+      '    while {$x} while_bare',
+      '    for start_bare {$x} next_bare body_bare',
+      '    foreach a $l each_bare',
+      '    catch catch_bare',
+      '    try try_bare finally fin_bare',
+      '    switch $x a arm_bare b $computed',
+      '    switch $x { a braced_arm }',
+      '}',
+      'proc short {} body_only',
+      '',
+    ].join('\n'))).toEqual([
+      '::up::abs', 'arm_bare', 'body_bare', 'body_only', 'braced_arm', 'catch_bare', 'each_bare', 'else_bare', 'ev_words', 'fin_bare',
+      'if_bare', 'in_time', 'next_bare', 'ns_words', 'start_bare', 'try_bare', 'up_words', 'while_bare',
+    ].sort());
+  });
+
+  it('D6: a proc named with letters outside ASCII, or with `#` in its name, is called', () => {
+    expect(called('proc run {} { größe ; a#b ; #c }\n')).toEqual(['a#b', 'größe']);
+  });
+
+  it('a proc is exported when its own file exports its name from its namespace', () => {
+    const exported = (code: string): string[] => extract(code).nodes.filter((n) => n.isExported).map((n) => n.qualifiedName);
+    expect(exported('namespace eval ::a {\n    namespace export f g*\n    proc f {} {}\n    proc go {} {}\n    proc h {} {}\n}\nproc f {} {}\n')).toEqual(['::a::f', '::a::go']);
+    expect(exported('namespace eval ::a {\n    namespace export f\n    namespace export -clear g\n    proc f {} {}\n    proc g {} {}\n}\n')).toEqual(['::a::g']);
   });
 
   it('W2: an import into the global namespace adds to a global call\'s names, after its own', () => {
     expect(calls('namespace import ::tcltest::*\nproc run {} { helper }\n'))
-      .toEqual(['run -> helper [helper ::tcltest::helper]']);
+      .toEqual(['run -> helper [helper import ::tcltest::helper]']);
   });
 
   it('a command word built at run time mints no call', () => {
@@ -251,12 +300,10 @@ describe('Tcl braced words', () => {
       '    catch { in_catch } err',
       '    try { in_try } on error {e o} { in_handler } finally { in_finally }',
       '    eval { in_eval }',
-      '    uplevel 1 { in_uplevel }',
-      '    uplevel { in_uplevel_bare }',
       '}',
       '',
     ].join('\n');
-    expect(called(code)).toEqual(['in_catch', 'in_eval', 'in_finally', 'in_foreach', 'in_handler', 'in_lmap', 'in_try', 'in_uplevel', 'in_uplevel_bare']);
+    expect(called(code)).toEqual(['in_catch', 'in_eval', 'in_finally', 'in_foreach', 'in_handler', 'in_lmap', 'in_try']);
   });
 
   it('W7: a tcltest body is a script, unless the file defines its own `test`', () => {
@@ -437,6 +484,11 @@ describe('Tcl imports', () => {
     expect(imports('source -encoding utf-8 lib/util.tcl\nsource compat.tcl\n')).toEqual(['lib/util.tcl', 'compat.tcl']);
   });
 
+  it('SK5-2: an array\'s elements set at file scope are one variable, named as the array', () => {
+    const variables = (code: string): string[] => extract(code).nodes.filter((n) => n.kind === 'variable').map((n) => n.name);
+    expect(variables('set colors(-frame) red\nset colors($k) blue\nset plain 1\nnamespace eval ::a { set colors(x) 1 }\n')).toEqual(['colors', 'plain', 'colors']);
+  });
+
   it('T10/Q7: a computed `source` path is no import, and the call in it is a call', () => {
     const code = 'source [file join $dir lib.tcl]\nsource [path_of lib]\nsource $f\n';
     expect(imports(code)).toEqual([]);
@@ -513,7 +565,7 @@ describe('Tcl extraction work', () => {
       tclWalkWork.importChecks = 0;
       const result = extractFromSource('imports.tcl', file(n));
       const last = result.unresolvedReferences.find((r) => r.referenceName === `c${n - 1}`);
-      expect(last?.candidates?.slice(1)).toEqual([`::app::c${n - 1}`, `::util::c${n - 1}`, `::lib${(n - 1) % 5}::c${n - 1}`]);
+      expect(last?.candidates?.slice(1)).toEqual([`::app::c${n - 1}`, `import ::util::c${n - 1}`, `import ::lib${(n - 1) % 5}::c${n - 1}`]);
       return tclWalkWork.importChecks;
     };
     const small = work(250);
@@ -538,13 +590,13 @@ describe('Tcl extraction work', () => {
       const chains = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls');
       expect(chains).toHaveLength(n);
       // The first patterns are followed, in file order.
-      expect(chains.find((r) => r.referenceName === 'c0')?.candidates?.slice(1, 3)).toEqual(['::app::c0', '::lib0::c0']);
+      expect(chains.find((r) => r.referenceName === 'c0')?.candidates?.slice(1, 3)).toEqual(['::app::c0', 'import ::lib0::c0']);
       return { checks: tclWalkWork.importChecks, longest: Math.max(...chains.map((r) => r.candidates!.length)) };
     };
     const small = work(250);
     const large = work(1000);
     expect(large.checks / small.checks).toBeLessThan(4.5);
     expect(large.longest).toBe(small.longest);
-    expect(large.longest).toBeLessThanOrEqual(2 + TCL_PATTERN_IMPORT_CAP);
+    expect(large.longest).toBeLessThanOrEqual(3 + TCL_PATTERN_IMPORT_CAP);
   });
 });
