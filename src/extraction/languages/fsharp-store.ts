@@ -8,6 +8,16 @@
  * It follows `codegraph.db`: built for one database file, it empties itself
  * when that file is a new one — a full re-index — so it never holds what a
  * file no longer says.
+ *
+ * Known limit: which `codegraph.db` it was built for is told by the file's
+ * inode and creation time, and a copy of the project (its `.codegraph/` with
+ * it) is a new file to both. The copy's store reads as out of step, so F#
+ * resolution there reads no facts, and its first write empties the store:
+ * until the copy is fully re-indexed (`codegraph index`), F# names whose link
+ * needs a fact the store held (a call's arguments, a value's stated type)
+ * stay unlinked after a sync: an F# name whose site the store lacks links
+ * nothing. Edges already in the copied `codegraph.db` are kept until a sync
+ * re-resolves them.
  */
 import * as fs from 'fs';
 import * as path from 'path';
