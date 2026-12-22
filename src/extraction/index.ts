@@ -3988,6 +3988,19 @@ export class ExtractionOrchestrator {
   }
 
   /**
+   * Re-open the resolution edges a language made for references naming one of
+   * `names` (see `getResolutionEdgesNaming`), and re-queue its parked failures
+   * naming one: what a name means moved when a declaration of it appeared,
+   * went, or was renamed or hidden in a way the definition delta does not see.
+   * Returns the number of references re-opened.
+   */
+  resurrectResolutionEdgesNaming(language: Language, names: readonly string[]): number {
+    if (names.length === 0) return 0;
+    return this.reopenEdges(this.queries.getResolutionEdgesNaming(language, names)) +
+      this.queries.requeueFailedReferencesNaming(language, names);
+  }
+
+  /**
    * The narrow form, for modules or packages that appeared or vanished below
    * an unchanged set of roots: re-open the edges whose target lies in
    * `targetFiles` or whose source lies under `sourceDirs`, and re-queue the

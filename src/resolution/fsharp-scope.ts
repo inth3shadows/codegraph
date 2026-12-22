@@ -981,21 +981,6 @@ export function isFsharpDotnetName(name: string, context: ResolutionContext): bo
   return dotnetNames(context).names.has(name);
 }
 
-/**
- * The names .NET gives the F# declarations of `nodesInFile` (one file's nodes)
- * where F# names them otherwise: a `[<CompiledName>]`, `New<Case>`, `<M>Module`.
- * A C# reference parked under such a name waits for a sync to add it.
- */
-export function fsharpRenamedDotnetNames(nodesInFile: readonly Node[]): string[] {
-  const out = new Set<string>();
-  for (const n of nodesInFile) {
-    if (n.language !== 'fsharp' || !DOTNET_KINDS.has(n.kind)) continue;
-    const name = dotnetNameOf(n, nodesInFile);
-    if (name !== n.name) out.add(name);
-  }
-  return [...out];
-}
-
 /** Every name .NET gives an F# declaration, and every part of an F# namespace's path: what a C# or Razor name must be to mean F#. */
 export function fsharpDotnetNameList(context: ResolutionContext): string[] {
   return [...dotnetNames(context).names];
@@ -1621,8 +1606,40 @@ function isHiddenBySignature(candidate: Node, context: ResolutionContext): boole
     }
     byFile.set(signaturePath, names);
   }
-  // A declaration's name as the lexer spells it: ``a b`` without its backticks, `( +++ )` without spaces.
-  return names !== null && !names.has(candidate.name.replace(/^``([\s\S]*)``$/, '$1').replace(/^\((.*)\)$/, (_, op: string) => `(${op.replace(/\s+/g, '')})`));
+  return names !== null && !names.has(signatureSpelling(candidate.name));
+}
+
+/** A declaration's name as the lexer spells it in a signature: ``a b`` without its backticks, `( +++ )` without spaces. */
+function signatureSpelling(name: string): string {
+  return name.replace(/^``([\s\S]*)``$/, '$1').replace(/^\((.*)\)$/, (_, op: string) => `(${op.replace(/\s+/g, '')})`);
+}
+
+/**
+ * What F# file `filePath` shows other code by name, as one entry per name and
+ * declaration: each declaration .NET can name, under its F# name and under the
+ * name .NET gives it (a `[<CompiledName>]`, `New<Case>`, `<M>Module`), with
+ * where it is declared, what it is, how it is declared accessible and whether
+ * its signature file (whose names are `signature`, null without one) hides it.
+ * A sync compares a file's entries before and after an edit of the file or of
+ * its signature: the names of the entries that differ are the names whose
+ * meaning may have moved. Each entry starts with its name and a NUL.
+ */
+export function fsharpVisibleNameEntries(filePath: string, nodesInFile: readonly Node[], signature: ReadonlySet<string> | null): string[] {
+  const entries = new Set<string>();
+  const implicit = hasImplicitModule(filePath, nodesInFile);
+  for (const n of nodesInFile) {
+    if (n.language !== 'fsharp') continue;
+    if (n.kind === 'file') {
+      if (implicit) entries.add(`${implicitModule(filePath)}\0implicit`);
+      continue;
+    }
+    if (!DOTNET_KINDS.has(n.kind)) continue;
+    const hidden = signature !== null && !signature.has(signatureSpelling(n.name));
+    const place = `${n.qualifiedName}\0${n.kind}\0${n.visibility ?? ''}\0${hidden ? 'hidden' : 'shown'}`;
+    entries.add(`${n.name}\0fsharp\0${place}`);
+    entries.add(`${dotnetNameOf(n, nodesInFile)}\0dotnet\0${place}`);
+  }
+  return [...entries].sort();
 }
 
 /** Whether an `open` in effect where `ref` is written opens a path the project does not declare (`open System`). */

@@ -45,7 +45,7 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
-import { fsharpConfigFiles, fsharpDotnetNameList, fsharpRenamedDotnetNames, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
+import { fsharpConfigFiles, fsharpDotnetNameList, fsharpVisibleNameEntries, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
 import { isDotnetLookupReady, matchDotnetReferenceInFsharp, mayMeanFsharp, prepareDotnetLookup } from './dotnet-lookup';
 import { dotnetProjectFiles } from './dotnet-projects';
 import { msbuildDigestText, msbuildUsings } from './msbuild';
@@ -3742,9 +3742,20 @@ export class ReferenceResolver {
     this.readCargoCrates();
   }
 
-  /** The names .NET gives the F# declarations of `files` where F# names them otherwise (see ./fsharp-scope). */
-  fsharpRenamedDotnetNamesIn(files: readonly string[]): string[] {
-    return files.flatMap((file) => fsharpRenamedDotnetNames(this.queries.getNodesByFile(file)));
+  /**
+   * What indexed F# file `file` shows other code by name now, with its
+   * signature file as it is on disk (see `fsharpVisibleNameEntries`); empty
+   * for a file the index does not hold.
+   */
+  fsharpVisibleNameEntriesOf(file: string): string[] {
+    const nodes = this.queries.getNodesByFile(file);
+    if (nodes.length === 0) return [];
+    let signature: Set<string> | null = null;
+    if (/\.fs$/i.test(file)) {
+      const abs = path.join(this.projectRoot, `${file}i`);
+      if (fs.existsSync(abs)) signature = new Set(signatureNames(readTextOrEmpty(abs)));
+    }
+    return fsharpVisibleNameEntries(file, nodes, signature);
   }
 
   /**

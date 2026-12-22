@@ -152,6 +152,8 @@ const WORKSPACE_METADATA_KEY = 'js_workspace_fingerprint';
 const WORKSPACE_MANIFESTS_METADATA_KEY = 'js_workspace_manifests';
 /** The tsconfig / jsconfig and go.mod files the index was resolved by, with a digest of each (#2977). */
 const MODULE_CONFIG_METADATA_KEY = 'module_config_snapshot';
+/** Per F# file, what it shows other code by name (`fsharpVisibleNameEntries`, each entry its name, a NUL, then the rest), as a sync last saw it. */
+const FSHARP_NAMES_METADATA_PREFIX = 'fsharp_names:';
 /** Metadata key: the frameworks (sorted JSON names) the last full index extracted every file with. */
 const FRAMEWORKS_AT_INDEX_KEY = 'frameworks_at_index';
 /**
@@ -941,6 +943,7 @@ export class CodeGraph {
         if (result.success) this.stampWorkspaceFingerprint();
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
+        if (result.success) this.stampFsharpNames();
         if (result.success) this.stampIndexedFrameworks();
 
         if (result.success && result.filesIndexed > 0) {
@@ -1071,6 +1074,15 @@ export class CodeGraph {
     try {
       const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
       this.queries.setMetadata(MODULE_CONFIG_METADATA_KEY, JSON.stringify(this.resolver.getModuleConfigSnapshot(stored, true)));
+    } catch { /* metadata is advisory */ }
+  }
+
+  /** Record what each F# file shows other code by name, for a later sync to compare against (see sync). */
+  private stampFsharpNames(): void {
+    try {
+      for (const file of this.queries.getFilePathsOfLanguage('fsharp')) {
+        this.queries.setMetadata(`${FSHARP_NAMES_METADATA_PREFIX}${file}`, JSON.stringify(this.resolver.fsharpVisibleNameEntriesOf(file)));
+      }
     } catch { /* metadata is advisory */ }
   }
 
@@ -1418,6 +1430,8 @@ export class CodeGraph {
         // the ES-module imports. Cargo manifests and a compile database count
         // too. Looked at on every sync, read only when one's stamp moved.
         // An index stamped by an older engine has no snapshot: record one.
+        // The `.fs` files whose signature this sync saw change (see the F# names below).
+        const fsharpSignatureEdits: string[] = [];
         {
           const tConfig = Date.now();
           const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
@@ -1426,9 +1440,8 @@ export class CodeGraph {
           if (changed.length > 0) {
             this.resolver.resetModuleConfig();
             let reopened = 0;
-            // An F# signature decides only what its own `.fs` shows: re-open the edges into that file, from
-            // F# and C#, and the parked references naming what it declares — not every reference.
-            const signatures = changed.filter((rel) => /\.fsi$/i.test(rel));
+            // An F# signature decides only what its own `.fs` shows: that file's names, below.
+            for (const rel of changed) if (/\.fsi$/i.test(rel)) fsharpSignatureEdits.push(rel.slice(0, -1));
             const configured = moduleConfigLanguages(changed.filter((rel) => !/\.fsi$/i.test(rel)));
             for (const language of configured) {
               // A .NET project file decides only which F# a C# or Razor file sees: below.
@@ -1447,18 +1460,6 @@ export class CodeGraph {
               for (const language of ['csharp', 'razor'] as const) {
                 if (!configured.has(language)) continue;
                 reopened += this.orchestrator.resurrectResolutionEdgesTouching(language, { targetFiles: fsharpFiles, sourceDirs: [], moduleLeaves: names, targetNodeIds: namesakes }).length;
-              }
-            }
-            if (signatures.length > 0) {
-              const implementations = signatures.map((signature) => signature.slice(0, -1));
-              const declared = [...new Set(implementations.flatMap((file) => this.queries.getNodesByFile(file).map((n) => n.name)))];
-              // A name the signature now shows may mean its declaration where a namesake elsewhere was meant:
-              // re-open the edges into every .NET declaration of a name the file declares.
-              const namesakes = declared.flatMap((name) => this.queries.getNodesByName(name))
-                .filter((n) => n.language === 'fsharp' || n.language === 'csharp' || n.language === 'razor')
-                .map((n) => n.id);
-              for (const language of ['fsharp', 'csharp'] as const) {
-                reopened += this.orchestrator.resurrectResolutionEdgesTouching(language, { targetFiles: implementations, sourceDirs: [], moduleLeaves: declared, targetNodeIds: namesakes }).length;
               }
             }
             refreshSynthesis = true;
@@ -1551,13 +1552,8 @@ export class CodeGraph {
             // this is a few indexed lookups.
             const tRetry = Date.now();
             edgesBeforeRetry = this.queries.getMaxEdgeId();
-            const fsharpFiles = new Set(this.queries.getFilePathsOfLanguage('fsharp'));
-            const changedFsharp = fsharpFiles.size === 0 ? [] : result.changedFilePaths.filter((f) => fsharpFiles.has(f));
             const retryable = this.queries.getRetryableFailedReferences([...new Set([
               ...this.queries.getNodeNamesByFiles(result.changedFilePaths),
-              // And an F# declaration's name as .NET gives it, which a C# reference is parked under
-              // (`Apply` for `[<CompiledName("Apply")>] let apply`, `NewCircle` for a case `Circle of …`).
-              ...this.resolver.fsharpRenamedDotnetNamesIn(changedFsharp),
               ...result.changedFilePaths.flatMap(moduleReferenceKeys),
               // And through a whole-file `module.exports = require(...)`
               // forwarder of a changed file, which a member call through the
@@ -1813,6 +1809,50 @@ export class CodeGraph {
             console.error(
               `[phase-timing] sync-rebind: ${Date.now() - tRebind}ms (${result.definitionDelta.length} changed names, ${rebound} edges and ${reopenedFailed} failed refs re-opened)`
             );
+          }
+        }
+
+        // F#: what a file shows other code by name — its declarations under their F# names and the
+        // names .NET gives them (`[<CompiledName>]`, `New<Case>`, `<M>Module`), with what its
+        // signature file hides — is compared before and after for every F# file this sync
+        // re-read, removed or whose `.fsi` changed. A name whose entries differ may mean
+        // something else now, in F#, C# or Razor: their edges and parked failures naming it
+        // are re-opened for the sweep below. A reference naming none of them is left alone.
+        {
+          const tFsharp = Date.now();
+          const fsharpNow = new Set(this.queries.getFilePathsOfLanguage('fsharp'));
+          const touched = new Set<string>(fsharpSignatureEdits);
+          for (const f of result.changedFilePaths ?? []) if (fsharpNow.has(f)) touched.add(f);
+          for (const f of result.removedFilePaths ?? []) if (this.queries.getMetadata(`${FSHARP_NAMES_METADATA_PREFIX}${f}`) !== null) touched.add(f);
+          const moved = new Set<string>();
+          for (const file of touched) {
+            const key = `${FSHARP_NAMES_METADATA_PREFIX}${file}`;
+            const stored = this.queries.getMetadata(key);
+            const now = fsharpNow.has(file) ? this.resolver.fsharpVisibleNameEntriesOf(file) : [];
+            const before: string[] | null = stored === null ? null : (JSON.parse(stored) as string[]);
+            // A file the index recorded nothing for: each name it shows now may have moved.
+            if (before === null) for (const entry of now) moved.add(entry.slice(0, entry.indexOf('\0')));
+            else {
+              const was = new Set(before);
+              const is = new Set(now);
+              for (const entry of was) if (!is.has(entry)) moved.add(entry.slice(0, entry.indexOf('\0')));
+              for (const entry of is) if (!was.has(entry)) moved.add(entry.slice(0, entry.indexOf('\0')));
+            }
+            if (fsharpNow.has(file)) this.queries.setMetadata(key, JSON.stringify(now));
+            else if (stored !== null) this.queries.deleteMetadata(key);
+          }
+          if (moved.size > 0) {
+            let reopened = 0;
+            for (const language of ['fsharp', 'csharp', 'razor'] as const) {
+              reopened += this.orchestrator.resurrectResolutionEdgesNaming(language, [...moved]);
+            }
+            if (!refreshSynthesis) {
+              refreshSynthesis = true;
+              this.queries.setMetadata('synthesis_pending', '1');
+            }
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+              console.error(`[phase-timing] sync-fsharp-names: ${Date.now() - tFsharp}ms (${moved.size} names moved, ${reopened} refs re-opened)`);
+            }
           }
         }
 
