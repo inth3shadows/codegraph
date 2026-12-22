@@ -134,12 +134,15 @@ const BLOCK_PARENTS = new Set([
  * - `visibility`: the `private`/`protected` of each declaration a
  *   `visibility_modifier` wraps, by its offset and type.
  * - `enumMembers`: each `const_assign` written directly in an enum's body.
+ * - `localReceivers`: each identifier that is a call's receiver and names a
+ *   local (see isLocalReceiver).
  */
 interface SyntaxFacts {
   bareCalls: Map<number, string>;
   inBlock: Set<number>;
   visibility: Map<number, { type: string; visibility: 'private' | 'protected' }>;
   enumMembers: Set<number>;
+  localReceivers: Set<number>;
 }
 
 const syntaxFactsCache = new WeakMap<object, SyntaxFacts>();
@@ -152,7 +155,7 @@ const KEPT_ANCESTORS = new Set([
 function syntaxFacts(tree: SyntaxNode['tree']): SyntaxFacts {
   const cached = syntaxFactsCache.get(tree);
   if (cached) return cached;
-  const facts: SyntaxFacts = { bareCalls: new Map(), inBlock: new Set(), visibility: new Map(), enumMembers: new Set() };
+  const facts: SyntaxFacts = { bareCalls: new Map(), inBlock: new Set(), visibility: new Map(), enumMembers: new Set(), localReceivers: new Set() };
   syntaxFactsCache.set(tree, facts);
 
   // The ancestors of the cursor's node, outermost first: their types, and the
@@ -209,6 +212,13 @@ function record(
   }
   if (type !== 'identifier') return;
 
+  // `x.m`: a receiver is never a bare call, and the resolver types it only
+  // when it is no local (see isLocalReceiver).
+  if (parentType === 'call' && cursor.currentFieldName === 'receiver') {
+    if (isLocalReceiver(cursor.currentNode.text, types, kept)) facts.localReceivers.add(start);
+    return;
+  }
+
   // A call is a statement, or a value: an assignment's right-hand side, a
   // typed declaration's initializer (`property cache : Int32 = build_cache`),
   // what a `return` hands back.
@@ -260,6 +270,83 @@ function isLocalName(node: SyntaxNode, name: string, types: string[], kept: (Syn
   }
   // No enclosing def: the file itself is the outermost scope.
   return !!kept[0] && assignedBefore(kept[0]);
+}
+
+/**
+ * True when the receiver `name` of a call names a local where it is written,
+ * not the enclosing def's parameter or a method of self: a parameter of an
+ * enclosing block or proc, or a local one assigns, the variable of an
+ * enclosing `rescue`, or a name the enclosing def (or, outside any def, the
+ * file) assigns or declares anywhere, its blocks included, which reassigns
+ * a parameter as well. Read from the tree, so a block's scope, a binding on
+ * the call's own line and text in a string all count as Crystal counts them;
+ * a name assigned anywhere in the def is a local all through it, which gives
+ * up a call before the assignment rather than type a value the code
+ * replaced. `types` and `kept` are the receiver's ancestors (see syntaxFacts).
+ */
+function isLocalReceiver(name: string, types: string[], kept: (SyntaxNode | null)[]): boolean {
+  for (let i = types.length - 1; i >= 0; i--) {
+    const type = types[i]!;
+    const p = kept[i];
+    if (TYPE_SCOPES.has(type)) return false;
+    if (!p) continue;
+    if (type === 'rescue' && getChildByField(p, 'variable')?.text === name) return true;
+    if (type === 'block' || type === 'proc') {
+      if (declaresParam(p, name) || localsOf(p).has(name)) return true;
+      continue;
+    }
+    if (SCOPE_BOUNDARIES.has(type)) return assignedAnywhere(p).has(name);
+  }
+  return !!kept[0] && assignedAnywhere(kept[0]).has(name);
+}
+
+/** Per-tree cache of assignedAnywhere, by scope node id. */
+const assignedCache = new WeakMap<object, Map<number, Set<string>>>();
+
+/**
+ * Every local name `scope` (a def, or the file) binds: assigned, declared
+ * (`x : T`), a `rescue` variable or a block's parameter, in its own code and
+ * its blocks', not in the defs and types inside it. Walked once per scope.
+ */
+function assignedAnywhere(scope: SyntaxNode): Set<string> {
+  let byScope = assignedCache.get(scope.tree);
+  if (!byScope) assignedCache.set(scope.tree, (byScope = new Map()));
+  const cached = byScope.get(scope.id);
+  if (cached) return cached;
+  const names = new Set<string>();
+  const stack: SyntaxNode[] = [scope];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (ASSIGN_TYPES.has(current.type)) {
+      for (const lhs of current.childrenForFieldName('lhs')) if (lhs?.type === 'identifier') names.add(lhs.text);
+    } else if (current.type === 'type_declaration') {
+      const declared = getChildByField(current, 'var');
+      if (declared?.type === 'identifier') names.add(declared.text);
+    } else if (current.type === 'rescue') {
+      const variable = getChildByField(current, 'variable');
+      if (variable) names.add(variable.text);
+    } else if (current.type === 'block' || current.type === 'proc') {
+      const params = getChildByField(current, 'params');
+      for (const param of params?.namedChildren ?? []) {
+        const n = param && getChildByField(param, 'name');
+        if (n) names.add(n.text);
+      }
+    }
+    for (const child of current.namedChildren) {
+      if (child && !SCOPE_BOUNDARIES.has(child.type)) stack.push(child);
+    }
+  }
+  byScope.set(scope.id, names);
+  return names;
+}
+
+/**
+ * Whether the identifier `node`, a call's receiver, names a local where it
+ * is written (see isLocalReceiver): the extractor records it on the call, and
+ * the resolver types no such receiver.
+ */
+export function isCrystalLocalReceiver(node: SyntaxNode): boolean {
+  return node.type === 'identifier' && syntaxFacts(node.tree).localReceivers.has(node.startIndex);
 }
 
 /**
@@ -535,6 +622,50 @@ function extractRecord(node: SyntaxNode, ctx: ExtractorContext): boolean {
   return true;
 }
 
+/**
+ * A def's header on one line: its text from `def` to the end of the last
+ * part before the body (the parameters and their `)`, the return type,
+ * `forall`), each comment inside it left out and each run of whitespace
+ * read as one space.
+ */
+function defHeader(node: SyntaxNode, source: string, bodyStart: number): string {
+  let end = node.startIndex;
+  const parts: SyntaxNode[] = [];
+  const comments: [number, number][] = [];
+  for (const child of namedChildrenOf(node)) {
+    if (child.startIndex >= bodyStart) break;
+    if (child.type === 'comment') comments.push([child.startIndex, child.endIndex]);
+    else {
+      parts.push(child);
+      if (child.endIndex > end) end = child.endIndex;
+    }
+  }
+  // The grammar's parameter list holds the parameters, not the parentheses.
+  const params = getChildByField(node, 'params');
+  if (params && params.endIndex === end) {
+    const close = source.indexOf(')', end);
+    if (close >= 0 && close < bodyStart) end = close + 1;
+  }
+  while (parts.length > 0) {
+    const current = parts.pop()!;
+    for (const child of current.namedChildren) {
+      if (!child) continue;
+      if (child.type === 'comment') comments.push([child.startIndex, child.endIndex]);
+      else parts.push(child);
+    }
+  }
+  comments.sort((x, y) => x[0] - y[0]);
+  let text = '';
+  let at = node.startIndex;
+  for (const [from, to] of comments) {
+    if (from >= end) break;
+    text += source.substring(at, from);
+    at = to;
+  }
+  text += source.substring(at, Math.max(at, end));
+  return text.replace(/\s+/g, ' ').trim();
+}
+
 export const crystalExtractor: LanguageExtractor = {
   functionTypes: ['method_def', 'macro_def', 'fun_def'],
   classTypes: ['class_def'],
@@ -706,11 +837,18 @@ export const crystalExtractor: LanguageExtractor = {
   /** Everything not explicitly `private` is reachable from outside the type. */
   isExported: (node) => visibilityOf(node) !== 'private',
 
-  /** The declaration line: everything up to the body (or the whole node if bodiless). */
+  /**
+   * The declaration line: everything up to the body (or the whole node if
+   * bodiless). A def's whole header, which may take several lines (`def
+   * initialize(\n @db : Database,\n …)`), on one line without its comments:
+   * the resolver reads a def's parameters and their types from it.
+   */
   getSignature: (node, source) => {
     const body = getChildByField(node, 'body');
     const end = body ? body.startIndex : node.endIndex;
-    return (source.substring(node.startIndex, end).trim().split('\n')[0] ?? '').trim();
+    const header = source.substring(node.startIndex, end).trim();
+    if (node.type !== 'method_def' && node.type !== 'abstract_method_def') return (header.split('\n')[0] ?? '').trim();
+    return defHeader(node, source, end);
   },
 
   /**

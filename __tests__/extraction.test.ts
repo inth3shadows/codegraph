@@ -3594,8 +3594,7 @@ end
   end
 end
 
-def check
-  conf = Conf.new
+def check(conf : Conf)
   conf.valid?
   conf.save!
   Conf.make?
@@ -3631,14 +3630,12 @@ end
 class Child < Base
 end
 
-def check
-  conf = Conf.new
+def check(conf : Conf, child : Child)
   conf.plain
   conf.flag?
   conf.owner
   conf.owner?
   Conf.loaded?
-  child = Child.new
   child.label
 end
 `

@@ -204,13 +204,15 @@ end
     expect(out(cg, find(cg, 'User::check'), 'calls')).toEqual([]);
   });
 
-  it('links a method on a receiver whose class the code gives', () => {
-    expect(out(cg, find(cg, 'User::inferred'), 'calls')).toEqual(['Sizer::empty?@14', 'Sizer::size@2']);
+  it('links nothing on a local, whatever it is assigned or declared', () => {
+    // Round 4: a local is typed by nothing (`sizer = Sizer.new`, `c : Config = …`);
+    // only a declaration the syntax tree scopes types a receiver.
+    expect(out(cg, find(cg, 'User::inferred'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'User::typed_local'), 'calls')).toEqual([]);
   });
 
-  it('links an accessor and a method on a receiver of a declared type', () => {
+  it('links an accessor and a method on a parameter of a declared type', () => {
     const want = ['Config::name@27', 'Config::reload@29', 'Config::verbose?@26'];
-    expect(out(cg, find(cg, 'User::typed_local'), 'calls')).toEqual(want);
     expect(out(cg, find(cg, 'User::typed_param'), 'calls')).toEqual(want);
     // A ternary's `c : Config` is no declared type.
     expect(out(cg, find(cg, 'User::ternary'), 'calls')).toEqual([]);
@@ -407,6 +409,18 @@ end
 def top(l : Logger)
   l.info
 end
+
+module App
+  class Svc
+    def namespaced_param(y : B::Store)
+      y.put
+    end
+
+    def lexical_param(z : Store)
+      z.put
+    end
+  end
+end
 `,
     }));
   });
@@ -415,9 +429,12 @@ end
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it('types a local by the class its whole path names from where it is written', () => {
-    expect(out(cg, find(cg, 'App::Svc::namespaced'), 'calls')).toEqual(['B::Store::put@47']);
-    expect(out(cg, find(cg, 'App::Svc::lexical'), 'calls')).toEqual(['App::Store::put@3']);
+  it('types a parameter by the class its whole path names from where it is written', () => {
+    expect(out(cg, find(cg, 'App::Svc::namespaced_param'), 'calls')).toEqual(['B::Store::put@47']);
+    expect(out(cg, find(cg, 'App::Svc::lexical_param'), 'calls')).toEqual(['App::Store::put@3']);
+    // Round 4: locals (`y = B::Store.new`) give no edge.
+    expect(out(cg, find(cg, 'App::Svc::namespaced'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'App::Svc::lexical'), 'calls')).toEqual([]);
     expect(out(cg, find(cg, 'App::Svc::nested'), 'calls')).toEqual(['App::Logger::info@15']);
     expect(out(cg, find(cg, 'top'), 'calls')).toEqual(['Logger::info@54']);
   });
@@ -827,6 +844,389 @@ end
   });
 });
 
+describe("Crystal locals and block parameters type no receiver (round 4: CR3-7, agent same-line / chained / suffix-if / heredoc)", () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/app.cr': `class Foo
+  def go
+    1
+  end
+end
+
+class Other
+  def go
+    2
+  end
+end
+
+class Builder
+  def build
+    3
+  end
+
+  def put
+    4
+  end
+end
+
+class Svc
+  getter conf : Foo
+
+  def initialize(@conf : Foo)
+  end
+
+  def typed(x : Foo)
+    x.go
+  end
+
+  def block_param(x : Foo, list)
+    list.each { |x| x.go }
+  end
+
+  def same_line(store : Foo, others)
+    others.each { |store| store.go }
+  end
+
+  def reassigned(x : Foo)
+    x = Other.new
+    x.go
+  end
+
+  def reassigned_in_block(x : Foo, list)
+    list.each { x = Other.new }
+    x.go
+  end
+
+  def block_local(list)
+    list.each { conf = Other.new }
+    conf.go
+  end
+
+  def getter_call
+    conf.go
+  end
+
+  def chained
+    b = Builder.new
+      .build
+    b.put
+  end
+
+  def suffix_if(quiet)
+    n = Other.new if quiet
+    n.go
+  end
+
+  def heredoc
+    text = <<-TXT
+      c : Foo
+      TXT
+    c.go
+  end
+
+  def rescued
+    work
+  rescue c : Foo
+    c.go
+  end
+
+  def work
+  end
+end
+
+x = Foo.new
+x.go
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links a call on a typed parameter and on a typed getter', () => {
+    expect(out(cg, find(cg, 'Svc::typed'), 'calls')).toEqual(['Foo::go@2']);
+    expect(out(cg, find(cg, 'Svc::getter_call'), 'calls')).toEqual(['Foo::go@2']);
+  });
+
+  it('links nothing on a block parameter or a local that shadows a typed parameter', () => {
+    expect(out(cg, find(cg, 'Svc::block_param'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'Svc::same_line'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'Svc::reassigned'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'Svc::reassigned_in_block'), 'calls')).toEqual([]);
+  });
+
+  it('links nothing on a local, whatever its value, nor on a name a block assigns', () => {
+    expect(out(cg, find(cg, 'Svc::block_local'), 'calls')).toEqual([]);
+    // `.build` is on what `Builder.new` made; `b` is a local.
+    expect(out(cg, find(cg, 'Svc::chained'), 'calls')).toEqual(['Builder::build@14']);
+    expect(out(cg, find(cg, 'Svc::suffix_if'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'Svc::heredoc'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'Svc::rescued'), 'calls')).toEqual(['Svc::work@84']);
+    expect(out(cg, find(cg, 'src/app.cr'), 'calls')).toEqual([]);
+  });
+});
+describe("Crystal parameters read from the def itself (round 4: CR3-5)", () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/p.cr': `class Foo
+  def go
+    1
+  end
+end
+
+class Other
+  def go
+    2
+  end
+end
+
+class Svc
+  def multi(
+    a : Foo, # the first
+    b : Other
+  )
+    a.go
+    b.go
+  end
+
+  def defaulted(sep = ",", a : Foo = Foo.new)
+    a.go
+  end
+
+  def external(from a : Foo)
+    a.go
+  end
+
+  macro mac(a)
+    a.go
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('types the parameters of a header over several lines, with defaults and external names', () => {
+    expect(out(cg, find(cg, 'Svc::multi'), 'calls')).toEqual(['Foo::go@2', 'Other::go@8']);
+    expect(out(cg, find(cg, 'Svc::defaulted'), 'calls')).toEqual(['Foo::go@2']);
+    expect(out(cg, find(cg, 'Svc::external'), 'calls')).toEqual(['Foo::go@2']);
+  });
+
+  it('types no parameter of a macro', () => {
+    expect(out(cg, find(cg, 'Svc::mac'), 'calls')).toEqual([]);
+  });
+});
+describe("Crystal alias and type parameters stop the lookup (round 4: CR3-8)", () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/g.cr': `class Value
+  def dump
+    1
+  end
+end
+
+class Store
+  def put
+    2
+  end
+end
+
+class Other
+  def put
+    3
+  end
+end
+
+module App
+  alias Store = Other
+
+  class Svc
+    def aliased(s : Store)
+      s.put
+    end
+  end
+end
+
+class Holder(Value)
+  @v : Value
+  getter w : Value
+
+  def initialize(@v : Value, @w : Value)
+  end
+
+  def param(v : Value)
+    v.dump
+  end
+
+  def ivar
+    @v.dump
+  end
+
+  def getter_call
+    w.dump
+  end
+
+  def made
+    Value.new.dump
+  end
+end
+
+class Plain
+  def param(v : Value, s : Store)
+    v.dump
+    s.put
+  end
+end
+
+def gen(v : Value) forall Value
+  v.dump
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links nothing through an alias or a type parameter around the declaration', () => {
+    expect(out(cg, find(cg, 'App::Svc::aliased'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'Holder::param'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'Holder::ivar'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'Holder::getter_call'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'Holder::made'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'gen'), 'calls')).toEqual([]);
+  });
+
+  it('links the class a plain declaration names', () => {
+    expect(out(cg, find(cg, 'Plain::param'), 'calls')).toEqual(['Store::put@8', 'Value::dump@2']);
+  });
+});
+describe("Crystal getter typing stops at an override (round 4: CR3-9)", () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/o.cr': `class Cache
+  def put
+    1
+  end
+end
+
+class Store
+  def put
+    2
+  end
+end
+
+class Base
+  getter store : Store
+
+  def initialize(@store : Store)
+  end
+
+  def use
+    store.put
+  end
+end
+
+class Sub < Base
+  def store : Cache
+    Cache.new
+  end
+
+  def use_sub
+    store.put
+  end
+end
+
+class Sub2 < Base
+  def use_sub2
+    store.put
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links the typed getter of the class or an ancestor', () => {
+    expect(out(cg, find(cg, 'Base::use'), 'calls')).toEqual(['Store::put@8']);
+    expect(out(cg, find(cg, 'Sub2::use_sub2'), 'calls')).toEqual(['Store::put@8']);
+  });
+
+  it('links nothing when a subclass defines a method of the getter\'s name', () => {
+    expect(out(cg, find(cg, 'Sub::use_sub'), 'calls')).toEqual([]);
+  });
+});
+describe("Crystal untyped declarations are no veto (round 4: CR3-4, CR3-11)", () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/u.cr': `class Database
+  def query
+    1
+  end
+end
+
+class Untyped4
+  getter db
+
+  def initialize(@db : Database)
+  end
+
+  def ivar
+    @db.query
+  end
+
+  def getter_call
+    db.query
+  end
+end
+
+class Untyped11
+  getter db : Database
+
+  def initialize(@db)
+  end
+
+  def ivar
+    @db.query
+  end
+
+  def getter_call
+    db.query
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('types an instance variable and its getter by the one typed declaration', () => {
+    expect(out(cg, find(cg, 'Untyped4::ivar'), 'calls')).toEqual(['Database::query@2']);
+    expect(out(cg, find(cg, 'Untyped4::getter_call'), 'calls')).toEqual(['Database::query@2']);
+    expect(out(cg, find(cg, 'Untyped11::ivar'), 'calls')).toEqual(['Database::query@2']);
+    expect(out(cg, find(cg, 'Untyped11::getter_call'), 'calls')).toEqual(['Database::query@2']);
+  });
+});
 describe("Crystal class side holds macros and lib funs (round 4: CR3-1, CR3-2)", () => {
   let cg: CodeGraph;
   let root: string;
@@ -878,7 +1278,6 @@ end
     expect(out(cg, find(cg, 'User::open'), 'calls')).toEqual(['LibFoo::foo_open@2']);
   });
 });
-
 describe("Crystal getter blocks and field initializers run on an instance (round 4: CR3-3)", () => {
   let cg: CodeGraph;
   let root: string;
@@ -911,7 +1310,6 @@ end
     expect(out(cg, find(cg, 'Svc3::@n'), 'calls')).toEqual(['Svc3::compute@5']);
   });
 });
-
 describe("Crystal top-level include reaches top-level code (round 4: CR3-6)", () => {
   let cg: CodeGraph;
   let root: string;
@@ -972,5 +1370,101 @@ end
   it('keeps a spec\'s top-level include to its suite', () => {
     expect(out(cg, find(cg, 'prod'), 'calls')).toEqual([]);
     expect(out(cg, find(cg, 'spec/x_spec.cr'), 'calls')).toEqual(['Helpers::helper@2', 'SpecOnly::spec_h@2']);
+  });
+});
+describe("Crystal spec reopening a class keeps the production type (round 4: agent item 13)", () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/svc.cr': `class Config13
+  def reload
+    1
+  end
+end
+
+class Fake13
+  def reload
+    2
+  end
+end
+
+class Svc13
+  getter conf : Config13
+
+  def initialize(@conf : Config13)
+  end
+
+  def run
+    conf.reload
+  end
+
+  def run_ivar
+    @conf.reload
+  end
+end
+`,
+      'spec/svc_spec.cr': `class Svc13
+  getter conf : Fake13
+
+  def check
+    conf.reload
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('types the getter by the production declaration, from production code and from the spec', () => {
+    expect(out(cg, find(cg, 'Svc13::run'), 'calls')).toEqual(['Config13::reload@2']);
+    expect(out(cg, find(cg, 'Svc13::run_ivar'), 'calls')).toEqual(['Config13::reload@2']);
+    expect(out(cg, find(cg, 'Svc13::check'), 'calls')).toEqual(['Config13::reload@2']);
+  });
+});
+describe("Crystal type named both lexically and in a superclass (round 4: agent inherited Base::Config)", () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/k.cr': `class Config
+  def reload
+    1
+  end
+end
+
+class BaseK
+  class Config
+    def reload
+      2
+    end
+  end
+end
+
+class SubK < BaseK
+  def m(c : Config)
+    c.reload
+  end
+end
+
+class PlainK
+  def m(c : Config)
+    c.reload
+  end
+end
+`,
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links nothing when a superclass declares the name too, and the top-level class otherwise', () => {
+    expect(out(cg, find(cg, 'SubK::m'), 'calls')).toEqual([]);
+    expect(out(cg, find(cg, 'PlainK::m'), 'calls')).toEqual(['Config::reload@2']);
   });
 });

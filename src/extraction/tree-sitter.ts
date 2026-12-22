@@ -49,7 +49,8 @@ import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
 import { pushAll } from '../utils';
 import { indexedMemberName } from '../search/object-member-names';
-import { importTypeModule, importTypeRecord } from './import-type-record';
+import { importTypeModule, importTypeRecord, CRYSTAL_LOCAL_RECEIVER_MARK } from './import-type-record';
+import { isCrystalLocalReceiver } from './languages/crystal';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -6366,6 +6367,8 @@ export class TreeSitterExtractor {
         referenceKind: 'calls',
         line,
         column,
+        // A Crystal local, which the resolver types by nothing.
+        ...(this.language === 'crystal' && isCrystalLocalReceiver(receiverNode) ? { candidates: [CRYSTAL_LOCAL_RECEIVER_MARK] } : {}),
       });
       // A capitalized (constant) receiver — `Foo.bar`, a class/module method call
       // — is itself a dependency on that constant; emit a `references` ref so a

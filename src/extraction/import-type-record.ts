@@ -57,10 +57,21 @@ export function recordedImportType(ref: { referenceName: string; candidates?: st
 }
 
 /**
+ * A Crystal call whose receiver is a local (`x.m` where `x` is a block's
+ * parameter or a variable the def assigns): the Crystal extractor records
+ * `[CRYSTAL_LOCAL_RECEIVER_MARK]` as the reference's `candidates`, read from
+ * the syntax tree, and the resolver types no such receiver
+ * (resolution/crystal-receivers.ts).
+ */
+export const CRYSTAL_LOCAL_RECEIVER_MARK = 'crystal:local';
+
+/**
  * What of a stored reference's `candidates` the resolver is handed: an import
- * type's record, which it reads, and nothing else (the other lists a
- * reference may carry were never handed to it).
+ * type's record or a Crystal local receiver's mark, which it reads, and
+ * nothing else (the other lists a reference may carry were never handed to
+ * it).
  */
 export function resolverCandidates(ref: { candidates?: string[] }): { candidates?: string[] } {
-  return ref.candidates?.[0] === IMPORT_TYPE_MARK ? { candidates: ref.candidates } : {};
+  const first = ref.candidates?.[0];
+  return first === IMPORT_TYPE_MARK || first === CRYSTAL_LOCAL_RECEIVER_MARK ? { candidates: ref.candidates } : {};
 }

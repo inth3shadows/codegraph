@@ -1,33 +1,42 @@
 /**
  * A Crystal call on a receiver — `x.m`, `@x.m`, `getter_name.m`,
- * `A::Store.new.m`, `Foo.m` — reaches a method of the type the code gives
- * that receiver, or nothing. Crystal, like Ruby, writes no type at most call
- * sites, and a method found by its name alone is any class's: so a receiver
- * is typed only where the code declares it, and every type name is read one
- * way, by its whole constant path through Crystal's lookup from where it is
- * written (constantsNamed):
+ * `A::Store.new.m`, `Foo.m` — reaches a method of the type a declaration
+ * gives that receiver, or nothing. Crystal, like Ruby, writes no type at most
+ * call sites, and a method found by its name alone is any class's: so a
+ * receiver is typed only by a declaration the syntax tree states with an
+ * unambiguous scope, and every type name is read one way, by its whole
+ * constant path through Crystal's lookup from where it is written
+ * (constantsNamed):
  *
- * - a local or parameter: the last binding of the name before the call in
- *   the calling def, `x : T`, `def m(x : T)`, `x = T.new(…)` or
- *   `x = T(U).new`; any other binding (`x = build`, a block's `|x|`) leaves
- *   it untyped;
- * - an instance variable: the declaration of the class or an ancestor,
- *   `@x : T`, `getter x : T` / `property x : T`, or `def initialize(@x : T)`;
- * - a bare name the calling def doesn't bind, or `self.x`: the class's
- *   `getter x : T` / `property x : T`;
+ * - a parameter of the calling def, `def m(x : T)`, read from the def's own
+ *   header (the extractor writes the whole header, over as many lines as it
+ *   takes, as the def's signature);
+ * - an instance variable: the declarations of the first of the class and
+ *   its ancestors that types it, `@x : T`, `getter x : T` / `property x :
+ *   T`, `def initialize(@x : T)`; an untyped one (`getter x`,
+ *   `initialize(@x)`) is no declaration of a type, and is passed over;
+ * - a bare name the calling def doesn't bind, or `self.x`: the getter of
+ *   the first of the class and its ancestors that defines a method of the
+ *   name — its declared type, or an untyped getter's instance variable's —
+ *   and nothing when that method is a `def` (an override says nothing of
+ *   its value here);
  * - what `T.new` made (`new T().m`, as the extractor records it);
  * - a constant path itself, `Foo.m` / `A::B.m`: a class-side method,
  *   up the superclasses' `def self.` methods and the modules extended
  *   (crystalClassMethodOf), never an instance method or a getter.
  *
- * A type that is not a plain path (`Logger.class`, `Logger ->`, a union) or
- * that the project doesn't declare (`HTTP::Client`) gives no edge, nor does
- * an untyped receiver: silent beats wrong.
+ * A local or a block's parameter types nothing: the extractor marks a call on
+ * one, from the tree, and it gets no edge. Nor does a type that is not a
+ * plain path (`Logger.class`, `Logger ->`, a union), one the project doesn't
+ * declare (`HTTP::Client`), one an `alias` or a type parameter around the
+ * declaration names (`class Box(T)`, `forall T`), or one a superclass's
+ * namespace declares as well as the lexical scope: silent beats wrong.
  */
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
+import { CRYSTAL_LOCAL_RECEIVER_MARK } from '../extraction/import-type-record';
 import { constantsNamed, innermostNamespace } from './ruby-constant-paths';
-import { crystalClassMethodOf, rubyAncestry, rubyMethodsOf } from './name-matcher';
+import { crystalClassMethodOf, isRubyDeclarationVisible, isRubySuiteFile, rubyAncestry, rubyMethodsOf } from './name-matcher';
 
 /** A method name as Crystal writes one, `save`, `ready?`, `flush!`, `name=`. */
 const METHOD = '[A-Za-z_]\\w*[?!=]?';
@@ -39,30 +48,45 @@ const IVAR_CALL = new RegExp(`^@([a-z_]\\w*)\\.(${METHOD})$`);
 const NAME_CALL = new RegExp(`^(self\\.)?([a-z_]\\w*)\\.(${METHOD})$`);
 /** `Foo.m`, `::A::B.m`. */
 const CONSTANT_CALL = new RegExp(`^(::)?([A-Z]\\w*(?:::[A-Z]\\w*)*)\\.(${METHOD})$`);
+/** `class Box(K, V)`, `abstract struct Pair(T) < Base`: group 1 is the type parameters. */
+const GENERIC_HEADER = /^\s*(?:(?:private|abstract)\s+)*(?:class|struct|module)\s+[\w:]+\(([^)]*)\)/;
 
-/** A type written as a plain constant path, and where it is written (its lookup starts there). */
+/**
+ * A type written as a plain constant path, where it is written (its lookup
+ * starts there), and the type parameters of the def it is written in
+ * (`forall T`), which name no class.
+ */
 interface WrittenType {
   path: string;
   absolute: boolean;
   filePath: string;
   line: number;
+  free?: ReadonlySet<string>;
 }
 
-/** A binding of a local name in a def: its line, and the type it gives the name, or null for none. */
-interface Binding {
-  line: number;
+/** A def's parameter: its name, whether it assigns an instance variable (`@x : T`), whether a type is written, and that type when it is a plain path. */
+interface Parameter {
+  name: string;
+  ivar: boolean;
+  typed: boolean;
   type: WrittenType | null;
 }
 
-const LOCAL_BINDINGS = new WeakMap<ResolutionContext, Map<string, Map<string, Binding[]>>>();
+/** A declaration of a type: the type when it is a plain path (else null), and the file it is written in. */
+interface Declared {
+  type: WrittenType | null;
+  filePath: string;
+}
+
 const IVAR_TYPES = new WeakMap<ResolutionContext, Map<string, Node | null>>();
-const DEF_RANGES = new WeakMap<ResolutionContext, Map<string, Node[]>>();
+const DEF_PARAMETERS = new WeakMap<ResolutionContext, Map<string, Parameter[] | null>>();
+const TYPE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
 
 /** Drops what was read from the files of a context whose caches are cleared. */
 export function clearCrystalReceiverMemos(context: ResolutionContext): void {
-  LOCAL_BINDINGS.delete(context);
   IVAR_TYPES.delete(context);
-  DEF_RANGES.delete(context);
+  DEF_PARAMETERS.delete(context);
+  TYPE_PARAMETERS.delete(context);
 }
 
 /**
@@ -82,15 +106,22 @@ export function matchCrystalReceiverCall(ref: UnresolvedRef, context: Resolution
   if (ivar) return onInstance(ivarType(ivar[1]!, ref, context), ivar[2]!, ref, context);
   const local = NAME_CALL.exec(name);
   if (local) {
-    const bound = local[1] ? undefined : localBinding(local[2]!, ref, context);
-    const type = bound !== undefined ? (bound && typeNamed(bound, context)) : getterType(local[2]!, ref, context);
-    return onInstance(type, local[3]!, ref, context);
+    if (!local[1]) {
+      // A local or a block's parameter, as the extractor read it from the tree.
+      if (ref.candidates?.[0] === CRYSTAL_LOCAL_RECEIVER_MARK) return null;
+      const caller = context.getNodeById?.(ref.fromNodeId);
+      // A macro's parameters are code, typed by nothing here.
+      if (caller && /^macro\s/.test(caller.signature ?? '')) return null;
+      const param = caller ? parameterOf(caller, local[2]!, context) : undefined;
+      if (param !== undefined) return onInstance(param && typeNamed(param, context), local[3]!, ref, context);
+    }
+    return onInstance(getterType(local[2]!, ref, context), local[3]!, ref, context);
   }
   const constant = CONSTANT_CALL.exec(name);
   if (constant) {
-    const owner = constantsNamed(constant[2]!, constant[1] !== undefined, ref, context)[0];
-    const method = owner && owner.kind !== 'variable' && owner.kind !== 'constant'
-      ? crystalClassMethodOf(owner.qualifiedName, constant[3]!, context, ref.filePath) : null;
+    const at = { path: constant[2]!, absolute: constant[1] !== undefined, filePath: ref.filePath, line: ref.line };
+    const owner = typeNamed(at, context);
+    const method = owner ? crystalClassMethodOf(owner.qualifiedName, constant[3]!, context, ref.filePath) : null;
     return method ? { original: ref, targetNodeId: method.node.id, confidence: method.own ? 0.9 : 0.85, resolvedBy: 'qualified-name' } : null;
   }
   // A receiver of any other shape (a chain, a literal, a call's result) has no type here.
@@ -109,36 +140,75 @@ function onInstance(type: Node | null | undefined, name: string, ref: Unresolved
   return null;
 }
 
-/** The class, struct, enum or module a written type names, found from where it is written; null when the project declares none. */
+/**
+ * The class, struct, enum or module a written type names, found from where
+ * it is written; null when the project declares none, when what the lookup
+ * finds first is an `alias` (constantsNamed stops there), when its first
+ * name is a type parameter in scope there, or when an ancestor of the type
+ * around it declares the same path, which the lexical lookup does not see.
+ */
 function typeNamed(type: WrittenType, context: ResolutionContext): Node | null {
   const at: UnresolvedRef = {
     fromNodeId: '', referenceName: type.path, referenceKind: 'references',
     line: type.line, column: 0, filePath: type.filePath, language: 'crystal',
   };
+  const around = type.absolute ? undefined : innermostNamespace(at, context);
+  if (!type.absolute) {
+    const first = type.path.split('::')[0]!;
+    if (type.free?.has(first) || (around && typeParametersAround(around.qualifiedName, context).has(first))) return null;
+  }
   const found = constantsNamed(type.path, type.absolute, at, context)[0];
-  return found && (found.kind === 'class' || found.kind === 'struct' || found.kind === 'enum' || found.kind === 'module') ? found : null;
+  if (!found || (found.kind !== 'class' && found.kind !== 'struct' && found.kind !== 'enum' && found.kind !== 'module')) return null;
+  if (around) {
+    const lexical = new Set<string>();
+    for (let q = around.qualifiedName; q; q = q.includes('::') ? q.slice(0, q.lastIndexOf('::')) : '') lexical.add(q);
+    for (const ancestor of rubyAncestry(around.qualifiedName, context, true, type.filePath, 'crystal')) {
+      if (lexical.has(ancestor)) continue;
+      const other = `${ancestor}::${type.path}`;
+      if (other !== found.qualifiedName && context.getNodesByQualifiedName(other).some((n) => n.language === 'crystal')) return null;
+    }
+  }
+  return found;
+}
+
+/** The type parameters of the namespace `qn` and of those around it (`class Box(T)`), read from each declaration's header. */
+function typeParametersAround(qn: string, context: ResolutionContext): ReadonlySet<string> {
+  let memo = TYPE_PARAMETERS.get(context);
+  if (!memo) TYPE_PARAMETERS.set(context, (memo = new Map()));
+  const hit = memo.get(qn);
+  if (hit) return hit;
+  const names = new Set<string>();
+  for (let q = qn; q; q = q.includes('::') ? q.slice(0, q.lastIndexOf('::')) : '') {
+    for (const decl of context.getNodesByQualifiedName(q)) {
+      if (decl.language !== 'crystal' || (decl.kind !== 'class' && decl.kind !== 'struct' && decl.kind !== 'module')) continue;
+      const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
+      const generic = GENERIC_HEADER.exec(lines[decl.startLine - 1] ?? '');
+      if (generic) for (const p of generic[1]!.split(',')) names.add(p.trim().replace(/^\*/, ''));
+    }
+  }
+  memo.set(qn, names);
+  return names;
 }
 
 /**
- * The type of the instance variable `@name` where `ref` is written, an
- * instance method of a type: from the first of the type and its ancestors
- * that declares the variable, `@name : T`, a `getter name : T` / `property
- * name : T`, or an `initialize` parameter `@name : T`. Null when it is
- * declared untyped, typed otherwise, or not declared.
+ * The type of the instance variable `@name` where `ref` is written, in an
+ * instance method, a getter's block or an initializer of a type: from the
+ * typed declarations of the first of the type and its ancestors that has
+ * one, when they name one class. Null when none is typed, or they differ.
  */
 function ivarType(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
   const owner = instanceOwner(ref, context);
   if (!owner) return null;
   let memo = IVAR_TYPES.get(context);
   if (!memo) IVAR_TYPES.set(context, (memo = new Map()));
-  const key = `${ref.filePath}\0${owner.qualifiedName}\0@${name}`;
+  const key = `${isRubySuiteFile(ref.filePath) ? ref.filePath : ''}\0${owner.qualifiedName}\0@${name}`;
   let found = memo.get(key);
   if (found === undefined) {
     found = null;
     for (const qn of rubyAncestry(owner.qualifiedName, context, true, ref.filePath, 'crystal')) {
-      const declared = declaredTypes(qn, name, context, true);
-      if (declared === undefined) continue;
-      found = declared && typeNamed(declared, context);
+      const declared = ivarDeclarations(qn, name, ref.filePath, context);
+      if (declared.length === 0) continue;
+      found = agreed(declared, context);
       break;
     }
     memo.set(key, found);
@@ -146,175 +216,141 @@ function ivarType(name: string, ref: UnresolvedRef, context: ResolutionContext):
   return found;
 }
 
-/** The type of the getter or property `name` of the class around `ref` or an ancestor, where `ref` is in an instance method; null for none. */
-function getterType(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
-  const owner = instanceOwner(ref, context);
-  if (!owner) return null;
-  for (const qn of rubyAncestry(owner.qualifiedName, context, true, ref.filePath, 'crystal')) {
-    const declared = declaredTypes(qn, name, context, false);
-    if (declared === undefined) continue;
-    return declared && typeNamed(declared, context);
-  }
-  return null;
-}
-
-/** The type around `ref` when it is written in an instance method of one, else null. */
-function instanceOwner(ref: UnresolvedRef, context: ResolutionContext): Node | null {
-  const caller = context.getNodeById?.(ref.fromNodeId);
-  if (!caller || caller.kind !== 'method' || caller.isStatic === true) return null;
-  return innermostNamespace(ref, context) ?? null;
-}
-
 /**
- * What `owner` declares `name` as: for an instance variable (`ivar`), a
- * field `@name`, a getter or property `name`, or an `initialize` parameter
- * `@name`; else a getter or property `name`. The type they agree on, null
- * when one is untyped or they differ, undefined when `owner` declares none.
+ * The typed declarations `owner` makes of `@name` that a file `from` runs
+ * with: a field `@name : T`, a getter or property `name : T`, an
+ * `initialize` parameter `@name : T`. A spec's counts only where production
+ * code makes none.
  */
-function declaredTypes(owner: string, name: string, context: ResolutionContext, ivar: boolean): WrittenType | null | undefined {
-  const written: (WrittenType | null)[] = [];
+function ivarDeclarations(owner: string, name: string, from: string, context: ResolutionContext): Declared[] {
+  const out: Declared[] = [];
   const nodes = [
-    ...(ivar ? context.getNodesByQualifiedName(`${owner}::@${name}`) : []),
+    ...context.getNodesByQualifiedName(`${owner}::@${name}`),
     ...context.getNodesByQualifiedName(`${owner}::${name}`),
     ...context.getNodesByQualifiedName(`${owner}::${name}?`),
   ];
   for (const n of nodes) {
-    if (n.language !== 'crystal' || n.isStatic === true || (n.kind !== 'field' && n.kind !== 'property')) continue;
-    const sig = (n.signature ?? '').replace(/^@?[A-Za-z_]\w*[?!]?/, '');
-    written.push(/^\s*:\s/.test(sig) ? writtenType(sig.replace(/^\s*:\s*/, ''), n.filePath, n.startLine) : null);
+    if (n.language !== 'crystal' || n.isStatic === true || (n.kind !== 'field' && n.kind !== 'property') || !isRubyDeclarationVisible(n, from)) continue;
+    const declared = declaredType(n);
+    if (declared !== undefined) out.push({ type: declared, filePath: n.filePath });
   }
-  if (ivar) {
-    for (const init of context.getNodesByQualifiedName(`${owner}::initialize`)) {
-      if (init.language !== 'crystal' || init.kind !== 'method' || init.isStatic === true) continue;
-      for (const p of defParameters(init, context)) if (p.ivar && p.name === name) written.push(p.type);
-    }
+  for (const init of context.getNodesByQualifiedName(`${owner}::initialize`)) {
+    if (init.language !== 'crystal' || init.kind !== 'method' || init.isStatic === true || !isRubyDeclarationVisible(init, from)) continue;
+    for (const p of defParameters(init, context) ?? []) if (p.ivar && p.name === name && p.typed) out.push({ type: p.type, filePath: init.filePath });
   }
-  if (written.length === 0) return undefined;
-  const first = written[0]!;
-  return first && written.every((w) => w && w.path === first.path && w.absolute === first.absolute) ? first : null;
+  return productionFirst(out);
 }
 
 /**
- * The binding of the local `name` the calling def last makes before `ref`:
- * undefined when it makes none (the name is then a getter's, or nothing),
- * else the type it gives, or null.
+ * The type of the getter `name` called where `ref` is written, in an
+ * instance scope of a type: found at the first of the type and its
+ * ancestors that defines a method of the name. Its declared type, or an
+ * untyped getter's instance variable's (ivarType); null when that method is
+ * a `def`, or the types differ.
  */
-function localBinding(name: string, ref: UnresolvedRef, context: ResolutionContext): WrittenType | null | undefined {
+function getterType(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const owner = instanceOwner(ref, context);
+  if (!owner) return null;
+  for (const qn of rubyAncestry(owner.qualifiedName, context, true, ref.filePath, 'crystal')) {
+    const methods = rubyMethodsOf(qn, name, context, ref.filePath, 'crystal').filter((n) => n.isStatic !== true);
+    if (methods.length === 0) continue;
+    const kept = productionFirst(methods.map((node) => ({ node, filePath: node.filePath })));
+    if (kept.some((m) => m.node.kind !== 'property')) return null;
+    const typed: Declared[] = [];
+    for (const m of kept) {
+      const declared = declaredType(m.node);
+      if (declared !== undefined) typed.push({ type: declared, filePath: m.filePath });
+    }
+    return typed.length > 0 ? agreed(typed, context) : ivarType(name, ref, context);
+  }
+  return null;
+}
+
+/** The one class the declarations' types name, each found from where it is written; null when one is not a plain path or they differ. */
+function agreed(declared: Declared[], context: ResolutionContext): Node | null {
+  let found: Node | null = null;
+  for (const d of declared) {
+    const node = d.type && typeNamed(d.type, context);
+    if (!node || (found && found.id !== node.id)) return null;
+    found = node;
+  }
+  return found;
+}
+
+/** Of declarations production code makes, those; else all of them: a spec reopening a class declares for itself only where nothing else does. */
+function productionFirst<T extends { filePath: string }>(declared: T[]): T[] {
+  const production = declared.filter((d) => !isRubySuiteFile(d.filePath));
+  return production.length > 0 ? production : declared;
+}
+
+/**
+ * What the field or property `n` declares its type as, from its signature
+ * (`@x : T = v`, `x : T`): the type, null when it is not a plain path, or
+ * undefined when it declares none.
+ */
+function declaredType(n: Node): WrittenType | null | undefined {
+  const sig = (n.signature ?? '').replace(/^@?[A-Za-z_]\w*[?!]?/, '');
+  if (!/^\s*:\s/.test(sig)) return undefined;
+  return writtenType(sig.replace(/^\s*:\s*/, ''), n.filePath, n.startLine);
+}
+
+/** The type around `ref` when it is written in an instance scope of one (an instance method, a getter's block, an instance variable's initializer), else null. */
+function instanceOwner(ref: UnresolvedRef, context: ResolutionContext): Node | null {
   const caller = context.getNodeById?.(ref.fromNodeId);
-  if (!caller) return undefined;
-  let memo = LOCAL_BINDINGS.get(context);
-  if (!memo) LOCAL_BINDINGS.set(context, (memo = new Map()));
-  let bindings = memo.get(caller.id);
-  if (!bindings) memo.set(caller.id, (bindings = readBindings(caller, context)));
-  const of = bindings.get(name);
-  if (!of) return undefined;
-  // The last binding on a line before the call's.
-  let lo = 0;
-  let hi = of.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (of[mid]!.line < ref.line) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo === 0 ? undefined : of[lo - 1]!.type;
+  if (!caller || caller.isStatic === true || (caller.kind !== 'method' && caller.kind !== 'property' && caller.kind !== 'field')) return null;
+  return innermostNamespace(ref, context) ?? null;
+}
+
+/** The parameter `name` of the def `caller`: its type (null when none, or not a plain path); undefined when it has no such parameter. */
+function parameterOf(caller: Node, name: string, context: ResolutionContext): WrittenType | null | undefined {
+  if (caller.kind !== 'method' && caller.kind !== 'function') return undefined;
+  const p = defParameters(caller, context)?.find((q) => !q.ivar && q.name === name);
+  return p ? p.type : undefined;
 }
 
 /**
- * Every binding of a local name in `caller`'s own lines (a def's, or for code
- * outside any def, the lines no def of its file holds), by name, in line
- * order: its parameters, typed declarations, assignments, block parameters
- * and `rescue` variables. Read in one pass over those lines.
+ * A def's parameters, read from its signature, which the extractor writes as
+ * the def's whole header on one line; null for a signature that is no def's.
  */
-function readBindings(caller: Node, context: ResolutionContext): Map<string, Binding[]> {
-  const out = new Map<string, Binding[]>();
-  const bind = (name: string, line: number, type: WrittenType | null): void => {
-    const list = out.get(name);
-    if (list) list.push({ line, type });
-    else out.set(name, [{ line, type }]);
-  };
-  const lines = context.getFileLines?.(caller.filePath) ?? context.readFile(caller.filePath)?.split(/\r?\n/) ?? [];
-  const isDef = caller.kind === 'method' || caller.kind === 'function';
-  if (isDef) for (const p of defParameters(caller, context)) if (!p.ivar) bind(p.name, caller.startLine, p.type);
-  // Code outside a def skips the defs written inside its range.
-  const defs = isDef ? [] : defsInFile(caller.filePath, context).filter((d) => d.startLine >= caller.startLine && d.endLine <= caller.endLine);
-  let next = 0;
-  for (let line = isDef ? caller.startLine + 1 : caller.startLine; line <= caller.endLine && line <= lines.length; line++) {
-    while (next < defs.length && defs[next]!.endLine < line) next++;
-    if (next < defs.length && defs[next]!.startLine <= line) {
-      line = defs[next]!.endLine;
-      continue;
-    }
-    const text = codeOf(lines[line - 1]!);
-    if (text.length > 10_000) continue;
-    for (const statement of text.split(';')) {
-      const declared = /^\s*([a-z_]\w*)\s+:\s+(.*)$/.exec(statement);
-      if (declared) {
-        bind(declared[1]!, line, writtenType(declared[2]!, caller.filePath, line));
-        continue;
-      }
-      const assigned = /^\s*(?:(?:if|unless|while|until|elsif)\s+\(?\s*)?([a-z_]\w*)\s*(?:\|\||&&)?=(?![=~>])\s*(.*)$/.exec(statement);
-      if (assigned) {
-        bind(assigned[1]!, line, constructedType(assigned[2]!, caller.filePath, line));
-        continue;
-      }
-      const several = /^\s*((?:\*?[a-z_]\w*\s*,\s*)+\*?[a-z_]\w*)\s*=(?![=~>])/.exec(statement);
-      if (several) for (const n of several[1]!.split(',')) bind(n.trim().replace(/^\*/, ''), line, null);
-      const rescued = /^\s*rescue\s+([a-z_]\w*)(?:\s+:\s+(.*))?$/.exec(statement);
-      if (rescued) bind(rescued[1]!, line, rescued[2] ? writtenType(rescued[2], caller.filePath, line) : null);
-      for (const block of statement.matchAll(/(?:\bdo|\{)\s*\|([^|]*)\|/g)) {
-        for (const n of block[1]!.split(',')) {
-          const param = /^\s*\(?\s*\*?([a-z_]\w*)/.exec(n);
-          if (param) bind(param[1]!, line, null);
-        }
-      }
-    }
-  }
-  return out;
+function defParameters(def: Node, context: ResolutionContext): Parameter[] | null {
+  let memo = DEF_PARAMETERS.get(context);
+  if (!memo) DEF_PARAMETERS.set(context, (memo = new Map()));
+  const hit = memo.get(def.id);
+  if (hit !== undefined) return hit;
+  const params = readParameters(def);
+  memo.set(def.id, params);
+  return params;
 }
 
-/** The defs (methods and top-level functions) of a file, by start line. */
-function defsInFile(filePath: string, context: ResolutionContext): Node[] {
-  let memo = DEF_RANGES.get(context);
-  if (!memo) DEF_RANGES.set(context, (memo = new Map()));
-  let defs = memo.get(filePath);
-  if (!defs) {
-    defs = context.getNodesInFile(filePath).filter((n) => n.kind === 'method' || n.kind === 'function')
-      .sort((a, b) => a.startLine - b.startLine);
-    memo.set(filePath, defs);
-  }
-  return defs;
-}
-
-/** A def's parameters: each one's name, whether it assigns an instance variable (`@x : T`), and its type. */
-function defParameters(def: Node, context: ResolutionContext): { name: string; ivar: boolean; type: WrittenType | null }[] {
-  const lines = context.getFileLines?.(def.filePath) ?? context.readFile(def.filePath)?.split(/\r?\n/) ?? [];
-  // The header, over as many lines as its parentheses take.
-  let header = '';
-  for (let line = def.startLine; line <= def.endLine && line <= lines.length && line < def.startLine + 64; line++) {
-    header += `${codeOf(lines[line - 1]!)}\n`;
-    const open = header.indexOf('(');
-    if (open < 0 || closingParen(header, open) >= 0) break;
-  }
-  const open = /^\s*(?:(?:private|protected|abstract)\s+)*def\s+[^\s(]+\s*\(/.exec(header);
-  if (!open) return [];
-  const close = closingParen(header, open[0].length - 1);
-  if (close < 0) return [];
-  const params: { name: string; ivar: boolean; type: WrittenType | null }[] = [];
-  for (const raw of splitTopLevel(header.slice(open[0].length, close - 1))) {
+function readParameters(def: Node): Parameter[] | null {
+  const header = withoutLiterals(def.signature ?? '');
+  const head = /^(?:(?:private|protected|abstract)\s+)*def\s+[^\s(]+/.exec(header);
+  if (!head) return null;
+  const params: Parameter[] = [];
+  const open = /^\s*\(/.exec(header.slice(head[0].length));
+  if (!open) return params;
+  const start = head[0].length + open[0].length - 1;
+  const close = closingParen(header, start);
+  if (close < 0) return null;
+  const forall = /\bforall\s+([A-Z]\w*(?:\s*,\s*[A-Z]\w*)*)\s*$/.exec(header.slice(close));
+  const free = forall ? new Set(forall[1]!.split(',').map((s) => s.trim())) : undefined;
+  for (const raw of splitTopLevel(header.slice(start + 1, close - 1))) {
     const p = raw.replace(/\s+/g, ' ').trim();
     if (/^[*&]/.test(p)) {
       const splat = /^[*&]{1,2}([a-z_]\w*)/.exec(p);
-      if (splat) params.push({ name: splat[1]!, ivar: false, type: null });
+      if (splat) params.push({ name: splat[1]!, ivar: false, typed: false, type: null });
       continue;
     }
     // `external internal : T`: the internal name is the one bound.
-    const head = /^(?:[a-z_]\w* )?(@{1,2})?([a-z_]\w*)/.exec(p);
-    if (!head) continue;
-    const rest = p.slice(head[0].length);
+    const named = /^(?:[a-z_]\w* )?(@{1,2})?([a-z_]\w*)/.exec(p);
+    if (!named) continue;
+    const rest = p.slice(named[0].length);
+    const typed = /^ ?: /.test(rest);
     params.push({
-      name: head[2]!,
-      ivar: head[1] === '@',
-      type: /^ ?: /.test(rest) ? writtenType(rest.replace(/^ ?: /, ''), def.filePath, def.startLine) : null,
+      name: named[2]!,
+      ivar: named[1] === '@',
+      typed,
+      type: typed ? writtenType(rest.replace(/^ ?: /, ''), def.filePath, def.startLine, free) : null,
     });
   }
   return params;
@@ -349,12 +385,12 @@ function closingParen(s: string, open: number): number {
 }
 
 /**
- * The type a type expression written at `line` names when it is a plain
- * constant path, with type arguments (`Box(Int32)`) or nilable (`Logger?`),
- * and nothing after it but a default value: null for anything else
- * (`Logger.class`, `Logger ->`, `A | B`, `Pointer(A)*`).
+ * The type a type expression names when it is a plain constant path, with
+ * type arguments (`Box(Int32)`) or nilable (`Logger?`), and nothing after it
+ * but a default value: null for anything else (`Logger.class`, `Logger ->`,
+ * `A | B`, `Pointer(A)*`).
  */
-function writtenType(text: string, filePath: string, line: number): WrittenType | null {
+function writtenType(text: string, filePath: string, line: number, free?: ReadonlySet<string>): WrittenType | null {
   const m = /^\s*(::)?([A-Z]\w*(?:::[A-Z]\w*)*)/.exec(text);
   if (!m) return null;
   let i = m[0].length;
@@ -363,39 +399,11 @@ function writtenType(text: string, filePath: string, line: number): WrittenType 
     if (i < 0) return null;
   }
   if (text[i] === '?') i++;
-  return /^\s*(?:=(?![=~>])[\s\S]*)?$/.test(text.slice(i)) ? { path: m[2]!, absolute: m[1] !== undefined, filePath, line } : null;
+  return /^\s*(?:=(?![=~>])[\s\S]*)?$/.test(text.slice(i)) ? { path: m[2]!, absolute: m[1] !== undefined, filePath, line, free } : null;
 }
 
-/**
- * The type a value written at `line` constructs when it is a lone `T.new`,
- * `A::B.new(…)` or `Box(Int32).new`, arguments, a block, or arguments
- * without parentheses after it, and nothing it is passed through: null for
- * anything else (`T.build`, `T.new.tap {…}`, `x || T.new`).
- */
-function constructedType(value: string, filePath: string, line: number): WrittenType | null {
-  const m = /^\s*(::)?([A-Z]\w*(?:::[A-Z]\w*)*)/.exec(value);
-  if (!m) return null;
-  let i = m[0].length;
-  if (value[i] === '(') {
-    i = closingParen(value, i);
-    if (i < 0) return null;
-  }
-  const called = /^\s*\.\s*new(?![\w?!])/.exec(value.slice(i));
-  if (!called) return null;
-  i += called[0].length;
-  if (value[i] === '(') {
-    i = closingParen(value, i);
-    if (i < 0) return null;
-  }
-  const rest = value.slice(i);
-  return /^\s*$|^\s*(?:do\b|\{)|^[ \t]+[\w:@"'[(-]/.test(rest) && !/^\s*[.&|+*/%]/.test(rest)
-    ? { path: m[2]!, absolute: m[1] !== undefined, filePath, line } : null;
-}
-
-/** A line with its string and char literals emptied and its comment cut. */
-function codeOf(line: string): string {
-  if (!line.includes('"') && !line.includes("'") && !line.includes('#')) return line;
-  const code = line.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, (s) => `${s[0]}${s[0]}`);
-  const hash = code.indexOf('#');
-  return hash < 0 ? code : code.slice(0, hash);
+/** A header with its string and char literals emptied, so a `,` or `(` in a default value splits nothing. */
+function withoutLiterals(text: string): string {
+  if (!text.includes('"') && !text.includes("'")) return text;
+  return text.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, (s) => `${s[0]}${s[0]}`);
 }
