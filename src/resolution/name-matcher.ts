@@ -30,6 +30,7 @@ import { isTestFile, isTestPath } from '../search/query-utils';
 import { ambientModuleDeclarations, declaringFileAnswers, inBlock, isDeclarationFile, isMergedAmbientDeclaration, scanGlobalScope, type GlobalScopeScan } from './ambient-modules';
 import { leavesWorkspaceRoot } from './workspace-packages';
 import { isMinifiedContent } from '../extraction/generated-detection';
+import { readCrystalTypeRecord } from '../extraction/crystal-type-record';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
@@ -10424,9 +10425,6 @@ function isCrystalNamespace(n: Node): boolean {
   return n.language === 'crystal' && (n.kind === 'class' || n.kind === 'module' || n.kind === 'struct' || n.kind === 'enum');
 }
 
-/** `abstract class Box(T) < Base(T)`, `private struct P < Value`: group 2 is the superclass. */
-const CRYSTAL_SUPERCLASS = /^\s*(?:(?:private|abstract)\s+)*(?:class|struct)\s+[\w:]+(?:\([^)]*\))?\s*<\s*(::)?([A-Z][\w:]*)/;
-
 /**
  * Whether a bare Ruby call written inside a class body can mean `method`: a
  * receiver-less call is a call on `self`, so it reaches the class's own
@@ -10455,8 +10453,8 @@ function isRubyMethodInScope(method: Node, ref: UnresolvedRef, context: Resoluti
  * type, self is the type: its class side (crystalClassSide). Anywhere else
  * — a top-level def, a block at the top of a file (a Kemal route, a spec's
  * `it`) — self is the program, which answers only top-level defs, none of a
- * type's. A module's instance method runs on whatever includes it, and is
- * not judged.
+ * type's but those a top-level `include` mixes in. A module's instance method
+ * runs on whatever includes it, and is not judged.
  */
 function isCrystalMethodInScope(method: Node, owner: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (!isRubyDeclarationVisible(method, ref.filePath)) return false;
@@ -10465,7 +10463,7 @@ function isCrystalMethodInScope(method: Node, owner: string, ref: UnresolvedRef,
   // mixes into it, wherever that is written in the run.
   if (!here) {
     return method.isStatic !== true &&
-      crystalTopLevelMixins(context, ref.filePath).some((module) => rubyAncestry(module, context, true, ref.filePath, 'crystal').has(owner));
+      crystalTopLevelOwners(context, ref.filePath).has(owner);
   }
   const caller = context.getNodeById?.(ref.fromNodeId);
   // An instance method, a getter's block and an instance variable's
@@ -10487,42 +10485,44 @@ function isCrystalClassCallable(method: Node): boolean {
   return method.kind === 'method' && /^(?:macro|fun)\s/.test(method.signature ?? '');
 }
 
-const CRYSTAL_TOP_LEVEL_MIXINS = new WeakMap<ResolutionContext, { module: string; filePath: string }[]>();
+/** What the top-level `include`s of a project name, by the run they are written in ('' is production code's), and what each run answers through them. */
+interface CrystalTopLevel {
+  included: Map<string, string[]>;
+  owners: Map<string, Set<string>>;
+}
+
+const CRYSTAL_TOP_LEVEL = new WeakMap<ResolutionContext, CrystalTopLevel>();
 
 /**
- * The modules a top-level `include` mixes into the program, for code in a
- * file `from` (a test suite's include is its own): read once, from the
- * Crystal files that write `include`, at lines no type or def of theirs
- * holds.
+ * The modules, their ancestors included, whose methods the top level answers
+ * for code in a file `from`: those a top-level `include` mixes into the
+ * program, wherever it is written, a test suite's own only in that suite's
+ * runs. The includes are read once, from what the extractor recorded on each
+ * file (extraction/crystal-type-record.ts), and looked up once for each run.
  */
-function crystalTopLevelMixins(context: ResolutionContext, from: string): string[] {
-  let all = CRYSTAL_TOP_LEVEL_MIXINS.get(context);
-  if (!all) {
-    all = [];
-    CRYSTAL_TOP_LEVEL_MIXINS.set(context, all);
-    for (const filePath of context.getAllFiles()) {
-      if (!filePath.endsWith('.cr') || context.fileContains?.(filePath, 'include') === false) continue;
-      const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
-      const held = context.getNodesInFile(filePath).filter((n) => n.kind !== 'file' && n.endLine > n.startLine)
-        .map((n): [number, number] => [n.startLine, n.endLine]).sort((a, b) => a[0] - b[0]);
-      // Lines held by a type or a def, merged, in order.
-      const ranges: [number, number][] = [];
-      for (const r of held) {
-        const last = ranges[ranges.length - 1];
-        if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
-        else ranges.push([r[0], r[1]]);
-      }
-      let next = 0;
-      for (let i = 0; i < lines.length; i++) {
-        const mix = /^\s*include\s+(::)?([A-Z][\w:]*)/.exec(withoutTypeArguments(lines[i]!));
-        if (!mix) continue;
-        while (next < ranges.length && ranges[next]![1] < i + 1) next++;
-        if (next < ranges.length && ranges[next]![0] <= i + 1) continue;
-        all.push({ module: rubyConstantQn(mix[2]!, '', context, 'crystal'), filePath });
-      }
+function crystalTopLevelOwners(context: ResolutionContext, from: string): Set<string> {
+  let top = CRYSTAL_TOP_LEVEL.get(context);
+  if (!top) {
+    CRYSTAL_TOP_LEVEL.set(context, (top = { included: new Map(), owners: new Map() }));
+    for (const file of context.getNodesByKind('file')) {
+      if (file.language !== 'crystal' || !file.signature) continue;
+      const run = rubyRunOf(file.filePath);
+      const names = top.included.get(run) ?? [];
+      for (const mix of readCrystalTypeRecord(file.signature).mixins) if (mix.verb === 'include') names.push(mix.name);
+      top.included.set(run, names);
     }
   }
-  return all.filter((m) => rubyTestSuite(m.filePath) === null || rubyTestSuite(m.filePath) === rubyTestSuite(from)).map((m) => m.module);
+  const run = rubyRunOf(from);
+  let owners = top.owners.get(run);
+  if (!owners) {
+    top.owners.set(run, (owners = new Set()));
+    const names = new Set([...(top.included.get('') ?? []), ...(top.included.get(run) ?? [])]);
+    for (const name of names) {
+      const module = rubyConstantQn(name.replace(/^::/, ''), '', context, 'crystal');
+      for (const owner of rubyAncestry(module, context, true, from, 'crystal')) owners.add(owner);
+    }
+  }
+  return owners;
 }
 
 /** Whether a file is a test suite's (`spec/`, `test/`): what it declares, only that suite runs with. */
@@ -10631,12 +10631,23 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
   if (hit) return hit;
   const q = decl.qualifiedName;
   const found: RubyMixins = { prepended: [], included: [], extended: [], extendedWhenIncluded: [], superclass: null };
+  if (decl.language === 'crystal') {
+    // What the extractor recorded from the tree (extraction/crystal-type-record.ts).
+    const record = readCrystalTypeRecord(decl.signature);
+    const named = (name: string, scope: string): string => name.startsWith('::')
+      ? rubyConstantQn(name.slice(2), '', context, 'crystal') : rubyConstantQn(name, scope, context, 'crystal');
+    if (record.superclass) found.superclass = named(record.superclass, q.includes('::') ? q.slice(0, q.lastIndexOf('::')) : '');
+    for (const mix of record.mixins) {
+      // A module that `extend self`s answers its own methods on itself.
+      (mix.verb === 'include' ? found.included : found.extended).unshift(mix.name === 'self' ? q : named(mix.name, q));
+    }
+    memo.set(decl.id, found);
+    return found;
+  }
   const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
-  const crystal = decl.language === 'crystal';
-  // Crystal writes `abstract class Box(T) < Base(T)` and `struct P < Value`.
-  const sup = (crystal ? CRYSTAL_SUPERCLASS : /^\s*class\s+[\w:]+\s*<\s*(::)?([A-Z][\w:]*)/).exec(lines[decl.startLine - 1] ?? '');
-  if (sup) found.superclass = rubyConstantQn(sup[2]!, sup[1] || !q.includes('::') ? '' : q.slice(0, q.lastIndexOf('::')), context, decl.language);
-  const nested = context.getNodesInFile(decl.filePath).filter((n) => (n.kind === 'class' || n.kind === 'module' || (crystal && (n.kind === 'struct' || n.kind === 'enum'))) && n.id !== decl.id &&
+  const sup = /^\s*class\s+[\w:]+\s*<\s*(::)?([A-Z][\w:]*)/.exec(lines[decl.startLine - 1] ?? '');
+  if (sup) found.superclass = rubyConstantQn(sup[2]!, sup[1] || !q.includes('::') ? '' : q.slice(0, q.lastIndexOf('::')), context);
+  const nested = context.getNodesInFile(decl.filePath).filter((n) => (n.kind === 'class' || n.kind === 'module') && n.id !== decl.id &&
     n.startLine > decl.startLine && n.endLine < decl.endLine);
   const inNested = (i: number): boolean => nested.some((n) => n.startLine <= i + 1 && n.endLine >= i + 1);
   // The `end` of the `included do` block the loop is in, -1 outside one: a
@@ -10659,49 +10670,15 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
     }
     // A module a call returns (`include RouteSet.new.tap { … }.url_helpers`,
     // actionpack's tests) is no mixin of the constant the call starts at.
-    // Crystal mixes a generic module in with its arguments, `include Enumerable(T)`,
-    // nested as deep as the type is (`include Repo(Array(Hash(String, User)))`),
-    // and a module `extend self` to answer its own methods on itself.
-    const line = crystal ? withoutTypeArguments(lines[i]!) : lines[i]!;
-    if (crystal && /^\s*extend\s+self\s*(?:#.*)?$/.test(line) && !inNested(i)) {
-      found.extended.unshift(q);
-      continue;
-    }
-    const mix = /^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/.exec(line);
+    const mix = /^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/.exec(lines[i]!);
     if (!mix || inNested(i)) continue;
-    const names = mix[2]!.split(/\s*,\s*/).map((name) => name.startsWith('::') ? rubyConstantQn(name.slice(2), '', context, decl.language) : rubyConstantQn(name, q, context, decl.language));
+    const names = mix[2]!.split(/\s*,\s*/).map((name) => name.startsWith('::') ? rubyConstantQn(name.slice(2), '', context) : rubyConstantQn(name, q, context));
     const list = mix[1] === 'include' ? found.included : mix[1] === 'prepend' ? found.prepended : found.extended;
     list.unshift(...names);
     if (mix[1] === 'extend' && includedEnd > i) found.extendedWhenIncluded.unshift(...names);
   }
   memo.set(decl.id, found);
   return found;
-}
-
-/**
- * A line with every parenthesized group that follows a constant's name taken
- * out, nested groups included — `include Repo(Array(User))` read as `include
- * Repo` — in one pass over the line. A group left open is left as written.
- */
-function withoutTypeArguments(line: string): string {
-  if (!line.includes('(')) return line;
-  let out = '';
-  for (let i = 0; i < line.length; i++) {
-    if (line[i] === '(' && /[A-Z]\w*$/.test(out.slice(-64))) {
-      let depth = 0;
-      let j = i;
-      for (; j < line.length; j++) {
-        if (line[j] === '(') depth++;
-        else if (line[j] === ')' && --depth === 0) break;
-      }
-      if (j < line.length) {
-        i = j;
-        continue;
-      }
-    }
-    out += line[i];
-  }
-  return out;
 }
 
 const CRYSTAL_CLASS_SIDES = new WeakMap<ResolutionContext, Map<string, CrystalClassSide[]>>();
@@ -26410,7 +26387,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   RUBY_CONSTANTS_ENDING.delete(context);
   RUBY_CLASS_METHODS.delete(context);
   CRYSTAL_CLASS_SIDES.delete(context);
-  CRYSTAL_TOP_LEVEL_MIXINS.delete(context);
+  CRYSTAL_TOP_LEVEL.delete(context);
   RUBY_TEST_SUITES.clear();
   CSHARP_TYPE_ARITY.delete(context);
   CSHARP_EXTENSION_METHODS.delete(context);

@@ -1700,3 +1700,64 @@ end
     });
   });
 });
+
+describe("Crystal includes come from the tree (round 5: CR4-4, V2)", () => {
+  const HELP = 'module Help\n  def check(x)\n  end\nend\nmodule Used\n  def used(x)\n  end\nend\n';
+
+  it('counts no `include` in a heredoc, a string, a comment or a macro as a top-level one', async () => {
+    const texts: Record<string, string> = {
+      heredoc: 'puts <<-CR\n  class Foo\n    include Help\n  end\n  CR',
+      heredocAlone: 'CODE = <<-CR\n  include Help\n  CR',
+      string: 'CODE = "\ninclude Help\n"',
+      percent: 'CODE = %q(\ninclude Help\n)',
+      comment: '# such as\n# include Help',
+      macro: '{% if flag?(:x) %}\n  include Help\n{% end %}',
+      macroDef: 'macro mix\n  include Help\nend',
+    };
+    for (const [shape, text] of Object.entries(texts)) {
+      await calls({ 'src/help.cr': HELP, 'src/text.cr': `include Used\n${text}\n`, 'src/top.cr': 'check 1\nused 1\n' }, (callsOf) => {
+        expect(callsOf('src/top.cr'), shape).toEqual(['Used::used@6']);
+      });
+    }
+  });
+
+  it('reads a type\'s mixins and superclass from the tree too', async () => {
+    await calls({
+      'src/help.cr': HELP,
+      'src/k.cr': `class K <
+    Up
+  include Used
+  CODE = <<-CR
+    include Help
+    CR
+  def m
+    check 1
+    used 1
+    up 1
+  end
+end
+class Up
+  def up(x)
+  end
+end
+`,
+    }, (callsOf) => {
+      expect(callsOf('K::m')).toEqual(['Up::up@14', 'Used::used@6']);
+    });
+  });
+
+  it('keeps a spec\'s include to its own suite, whichever suite asks first', async () => {
+    await calls({
+      'src/help.cr': HELP,
+      'spec/a_spec.cr': 'include Help\ncheck 1\n',
+      'spec/b_spec.cr': 'check 1\n',
+      'src/a.cr': 'check 1\n',
+      'test/c.cr': 'check 1\n',
+    }, (callsOf) => {
+      expect(callsOf('spec/a_spec.cr')).toEqual(['Help::check@2']);
+      expect(callsOf('spec/b_spec.cr')).toEqual(['Help::check@2']);
+      expect(callsOf('src/a.cr')).toEqual([]);
+      expect(callsOf('test/c.cr')).toEqual([]);
+    });
+  });
+});

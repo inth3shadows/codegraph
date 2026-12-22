@@ -169,6 +169,18 @@ async function resolveCounting(files: Record<string, string>): Promise<{ work: n
 }
 
 describe('Crystal resolution', () => {
+  it('reads the top-level includes once, not once for each call', async () => {
+    const suite = (n: number): Record<string, string> => ({
+      'src/help.cr': 'module Help\n  def check(x)\n  end\nend\n',
+      ...Object.fromEntries(Array.from({ length: n }, (_, i) => [`spec/s${i}_spec.cr`, 'include Help\n' + 'check 1\n'.repeat(5)])),
+    });
+    const small = await resolveCounting(suite(50));
+    const large = await resolveCounting(suite(200));
+    expect(large.calls).toBe(4 * small.calls);
+    expect(small.calls).toBeGreaterThan(0);
+    expect(large.work).toBeLessThanOrEqual(8 * small.work);
+  });
+
   it('reads a type\'s record once, however many instance variables and calls it has', async () => {
     const wide = (n: number): Record<string, string> => ({
       'src/dep.cr': 'class Dep\n  def go(x)\n  end\nend\n',
