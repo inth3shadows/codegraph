@@ -3894,6 +3894,46 @@ registerHostHelper('tsImportedTypeFile', (a, ref, context) => {
   return asJson(tsImportedTypeFile(written, { ...ref, filePath, language }, context));
 });
 
+/**
+ * A Crystal `require` names a FILE, found the way the compiler finds it, and
+ * never a symbol: a relative `require "./models/user"` is `models/user.cr`,
+ * else `models/user/user.cr`; any other is the standard library's or a
+ * shard's, looked for in a `lib/` (the compiler's default require path) of
+ * the requiring file's directory or one above it — `require "kemal"` is
+ * `lib/kemal.cr`, `lib/kemal/kemal.cr` or `lib/kemal/src/kemal.cr`, and
+ * `require "foo/bar"` is `lib/foo/bar.cr`, `lib/foo/bar/bar.cr`, or in the
+ * shard's `src/`, `bar.cr`, `bar/bar.cr`, `foo/bar.cr` or `foo/bar/bar.cr`.
+ * Null when no such file is
+ * indexed: `require "json"` is no project `def json`.
+ */
+export function resolveCrystalRequire(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  const fileRef = (file: string | null | undefined): ResolvedRef | null => {
+    const fileNode = file && file !== ref.filePath ? context.getNodesInFile(file).find((n) => n.kind === 'file') : undefined;
+    return fileNode ? { original: ref, targetNodeId: fileNode.id, confidence: 0.9, resolvedBy: 'import' } : null;
+  };
+  const name = ref.referenceName;
+  if (name.startsWith('.')) return fileRef(resolveImportPath(name, ref.filePath, 'crystal', context));
+  if (!/^[\w-]+(?:\/[\w-]+)*$/.test(name)) return null;
+  const segments = name.split('/');
+  const base = segments[segments.length - 1]!;
+  const rest = segments.slice(1).join('/');
+  const shard = segments[0]!;
+  const candidates = [`${name}.cr`, `${name}/${base}.cr`, rest ? `${shard}/src/${rest}.cr` : `${shard}/src/${shard}.cr`];
+  if (rest) {
+    candidates.push(`${shard}/src/${rest}/${base}.cr`, `${shard}/src/${shard}/${rest}.cr`, `${shard}/src/${shard}/${rest}/${base}.cr`);
+  }
+  for (let dir = path.posix.dirname(ref.filePath); ; dir = path.posix.dirname(dir)) {
+    const lib = dir === '.' || dir === '' ? 'lib' : `${dir}/lib`;
+    for (const candidate of candidates) {
+      if (context.fileExists(`${lib}/${candidate}`)) {
+        const found = fileRef(`${lib}/${candidate}`);
+        if (found) return found;
+      }
+    }
+    if (dir === '.' || dir === '' || dir === '/') return null;
+  }
+}
+
 export function resolveViaImportReference(
   ref: UnresolvedRef,
   context: ResolutionContext
@@ -3916,13 +3956,7 @@ export function resolveViaImportReference(
     const fileNode = file && file !== ref.filePath ? context.getNodesInFile(file).find((n) => n.kind === 'file') : undefined;
     return fileNode ? { original: ref, targetNodeId: fileNode.id, confidence: 0.9, resolvedBy: 'import' } : null;
   }
-  // A Crystal relative `require "./models/user"` names a FILE, found the way
-  // the compiler finds it: `models/user.cr`, else `models/user/user.cr`.
-  if (ref.language === 'crystal' && ref.referenceKind === 'imports' && ref.referenceName.startsWith('.')) {
-    const file = resolveImportPath(ref.referenceName, ref.filePath, 'crystal', context);
-    const fileNode = file && file !== ref.filePath ? context.getNodesInFile(file).find((n) => n.kind === 'file') : undefined;
-    return fileNode ? { original: ref, targetNodeId: fileNode.id, confidence: 0.9, resolvedBy: 'import' } : null;
-  }
+  if (ref.language === 'crystal' && ref.referenceKind === 'imports') return resolveCrystalRequire(ref, context);
   // C/C++ #include references — resolve directly to the included file
   // (file→file edge), bypassing symbol lookup. The extractor emits these
   // with `referenceKind: 'imports'` and `referenceName: <include path>`

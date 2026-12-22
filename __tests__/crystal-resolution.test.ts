@@ -254,3 +254,40 @@ end
     expect(out(cg, find(cg, 'A::local'), 'instantiates')).toEqual(['A::Store@2']);
   });
 });
+
+describe('Crystal require of a library or shard (C4)', () => {
+  let cg: CodeGraph;
+  let root: string;
+  beforeAll(async () => {
+    ({ cg, root } = await indexFiles({
+      'src/app.cr': `require "json"
+require "db"
+require "kemal"
+require "kemal/router"
+require "./helpers"
+
+def json
+  1
+end
+
+def db
+  2
+end
+`,
+      'src/helpers.cr': 'def helper\n  1\nend\n',
+      'lib/kemal/src/kemal.cr': 'module Kemal\nend\n',
+      'lib/kemal/src/kemal/router.cr': 'module Kemal\n  class Router\n  end\nend\n',
+    }));
+  });
+  afterAll(() => {
+    cg?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('links a relative require and a shard the project vendors, never a symbol named like the library', () => {
+    const app = cg.getNodesByKind('file').find((n) => n.filePath === 'src/app.cr')!;
+    expect(app).toBeDefined();
+    expect(cg.getCallees(app.id).filter((c) => c.edge.kind === 'imports').map((c) => `${c.node.kind} ${c.node.filePath}`).sort())
+      .toEqual(['file lib/kemal/src/kemal.cr', 'file lib/kemal/src/kemal/router.cr', 'file src/helpers.cr']);
+  });
+});
