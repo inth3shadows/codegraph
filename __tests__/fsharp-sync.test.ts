@@ -335,6 +335,16 @@ describe('round 4: whatever an F# file declares that another file is resolved by
     );
   });
 
+  it('a type that gains a type parameter, or a unit-of-measure one, moves the names written with that many', async () => {
+    const use = 'module Use\n\nopen Shop\nopen Shop.Sub\n\nlet one (x: Mass<int>) = 1\nlet none (x: Mass) = 1\n';
+    const lib = (list: string): string => `namespace Shop\n\ntype Mass${list}() =\n    member _.Go() = 1\n`;
+    const sub = 'namespace Shop.Sub\n\ntype Mass() =\n    member _.Go() = 1\n';
+    const { synced, full } = await syncedAndFull({ 'Lib.fs': lib(''), 'Sub.fs': sub, 'Use.fs': use }, { 'Lib.fs': lib("<[<Measure>] 'u>") });
+    expect(full).toContain('references Use::one -> Shop::Mass');
+    expect(full).toContain('references Use::none -> Shop.Sub::Mass');
+    expect(synced).toEqual(full);
+  });
+
   it('F3-1: a C# file that declares the namespace an F# file opens', async () => {
     await ends(
       { 'Use.fs': 'module App.Use\n\nopen Vendor.Tools\n\nlet make () = List()\n', 'Global.cs': 'public class List { }\n', 'Tool.cs': 'public class Tool { }\n' },

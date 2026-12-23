@@ -123,6 +123,21 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
 - **An `open` of a namespace outside the project hides C# types declared in no namespace.** After
   `open Vendor.Tools`, a bare `List` may be the vendor's, so it links nothing, even when the project
   has a global C# `List`. Writing `global.List` links it.
+- **Overloads the arguments don't settle link to one of them.** An overload is chosen by how many
+  arguments are passed and by the types written in the source. Where only type inference tells them
+  apart (`state.Cons x` on a `char` and a `string` overload), the link may go to the wrong one.
+- **An extension of a type outside the project can stand in for that type's own member.** The index
+  does not hold the members of `Async`, so `Async.AwaitTask t` links to a project's
+  `type Async with static member AwaitTask`, also where the call means FSharp.Core's.
+- **`Error`, `Ok` and other FSharp.Core names a project case shadows stay shadowed**, also after a
+  later `open` that brings FSharp.Core's back.
+- **Two types of one name that differ only in type arguments share their members** (`Repo` and
+  `Repo<'a>`), when a member is written on a value whose type is stated without them.
+- **A function the grammar moves out of its module is found only in its own file.** A few
+  constructs, such as `try … finally …` on one line in a `match`, end a module early in the tree.
+  What follows sits in the namespace, where F# allows no `let`, so nothing in other files links to it.
+- **A union whose cases follow a comment on the `=` line can lose cases**, and a name that means one
+  of them may link to a case of the same name in another type.
 - **A sync re-resolves the project's F# when a declaration moves.** Editing what an F# or C# file
   declares (a name, type, attribute, parameter, base type or `open`) re-opens every F# reference.
   An edit inside a body re-opens nothing outside its file.

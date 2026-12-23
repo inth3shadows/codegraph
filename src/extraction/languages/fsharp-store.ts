@@ -81,6 +81,8 @@ export interface FsharpSite {
   /** Written on a local value; `receiverType` is that value's type when the source states it. */
   onValue: boolean;
   receiverType?: string;
+  /** How many type arguments the name is written with: `Id<int>` 1, a type written bare 0. Absent when the tree does not show it, and for a call written with none. */
+  typeArgs?: number;
   /** A call's arguments, in order: `[]` for `f ()`. */
   args?: FsharpArgument[];
   /** A record expression's labels, each a path (`Dom.Customer.Name`). */
@@ -103,8 +105,8 @@ export interface SiteKey {
 export interface FileFacts {
   sites: Array<{ key: SiteKey; site: FsharpSite }>;
   parameters: Array<{ nodeId: string; parameters: FsharpParameter[] }>;
-  /** How many type parameters each type of the file has as .NET compiles it (`Box<'T>` 1), where the tree shows it. */
-  typeParameters: Array<{ nodeId: string; count: number }>;
+  /** How many type parameters each type of the file has as .NET compiles it (`Box<'T>` 1), and as F# declares it, units of measure included, where the tree shows it. */
+  typeParameters: Array<{ nodeId: string; count: number; declared: number }>;
 }
 
 const SCHEMA = `
@@ -118,7 +120,7 @@ CREATE INDEX IF NOT EXISTS parameters_file ON parameters(file);
 CREATE TABLE IF NOT EXISTS sites (
   id INTEGER PRIMARY KEY, file TEXT NOT NULL, line INTEGER NOT NULL, col INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
   path TEXT NOT NULL, position TEXT NOT NULL, on_value INTEGER NOT NULL, receiver_type TEXT, has_args INTEGER NOT NULL,
-  is_copy INTEGER NOT NULL, copy_type TEXT, label_line INTEGER, label_col INTEGER, label_name TEXT,
+  is_copy INTEGER NOT NULL, copy_type TEXT, label_line INTEGER, label_col INTEGER, label_name TEXT, type_args INTEGER,
   UNIQUE (file, line, col, kind, name)
 );
 CREATE TABLE IF NOT EXISTS site_labels (site INTEGER NOT NULL, idx INTEGER NOT NULL, path TEXT NOT NULL);
@@ -128,7 +130,7 @@ CREATE TABLE IF NOT EXISTS site_args (
   type_kind TEXT, written_kind TEXT, type_text TEXT, field_index INTEGER
 );
 CREATE INDEX IF NOT EXISTS site_args_site ON site_args(site);
-CREATE TABLE IF NOT EXISTS type_parameters (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, count INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS type_parameters (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, count INTEGER NOT NULL, declared INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS type_parameters_file ON type_parameters(file);
 `;
 
@@ -188,8 +190,8 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
     db.prepare('DELETE FROM parameters WHERE file = ?').run(file);
     db.prepare('DELETE FROM type_parameters WHERE file = ?').run(file);
 
-    const addTypeParameters = db.prepare('INSERT OR REPLACE INTO type_parameters (file, node_id, count) VALUES (?, ?, ?)');
-    for (const { nodeId, count } of facts.typeParameters) addTypeParameters.run(file, nodeId, count);
+    const addTypeParameters = db.prepare('INSERT OR REPLACE INTO type_parameters (file, node_id, count, declared) VALUES (?, ?, ?, ?)');
+    for (const { nodeId, count, declared } of facts.typeParameters) addTypeParameters.run(file, nodeId, count, declared);
 
     const addParameter = db.prepare(
       'INSERT OR REPLACE INTO parameters (file, node_id, idx, name, type_kind, type_name, optional, param_array) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
@@ -199,13 +201,13 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
     }
 
     const addSite = db.prepare(`INSERT OR IGNORE INTO sites (file, line, col, kind, name, path, position, on_value, receiver_type, has_args,
-      is_copy, copy_type, label_line, label_col, label_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      is_copy, copy_type, label_line, label_col, label_name, type_args) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     const addLabel = db.prepare('INSERT INTO site_labels (site, idx, path) VALUES (?, ?, ?)');
     const addArg = db.prepare(
       'INSERT INTO site_args (site, idx, named, type_kind, written_kind, type_text, field_index) VALUES (?, ?, ?, ?, ?, ?, ?)');
     for (const { key, site } of facts.sites) {
       const inserted = addSite.run(file, key.line, key.column, key.kind, key.name, joinPath(site.path), site.position, site.onValue ? 1 : 0, site.receiverType ?? null,
-        site.args ? 1 : 0, site.copy ? 1 : 0, site.copy?.type ?? null, site.labelOf?.line ?? null, site.labelOf?.column ?? null, site.labelOf?.name ?? null);
+        site.args ? 1 : 0, site.copy ? 1 : 0, site.copy?.type ?? null, site.labelOf?.line ?? null, site.labelOf?.column ?? null, site.labelOf?.name ?? null, site.typeArgs ?? null);
       if (inserted.changes === 0) continue;
       const id = Number(inserted.lastInsertRowid);
       (site.labels ?? []).forEach((label, idx) => addLabel.run(id, idx, joinPath(label)));
@@ -262,6 +264,8 @@ export interface StoredFacts {
   parameters: Map<string, FsharpParameter[]>;
   /** The type parameter count of its types, by node id. */
   typeParameters: Map<string, number>;
+  /** The same as F# declares it, units of measure included. */
+  declaredTypeParameters: Map<string, number>;
 }
 
 /** What the store holds for `file` (see `StoredFacts`). */
@@ -269,19 +273,21 @@ export function readFileFacts(root: string, file: string): StoredFacts {
   const sites = new Map<string, FsharpSite>();
   const parameters = new Map<string, FsharpParameter[]>();
   const typeParameters = new Map<string, number>();
+  const declaredTypeParameters = new Map<string, number>();
   readStore(root, (db) => {
     readSites(db, file, sites);
     readParameters(db, file, parameters);
-    for (const r of db.prepare('SELECT node_id, count FROM type_parameters WHERE file = ?').all(file) as Array<{ node_id: string; count: number }>) {
+    for (const r of db.prepare('SELECT node_id, count, declared FROM type_parameters WHERE file = ?').all(file) as Array<{ node_id: string; count: number; declared: number }>) {
       typeParameters.set(r.node_id, r.count);
+      declaredTypeParameters.set(r.node_id, r.declared);
     }
   });
-  return { sites, parameters, typeParameters };
+  return { sites, parameters, typeParameters, declaredTypeParameters };
 }
 
 function readSites(db: SqliteDatabase, file: string, out: Map<string, FsharpSite>): void {
   type SiteRow = { id: number; line: number; col: number; kind: string; name: string; path: string; position: FsharpPosition; on_value: number; receiver_type: string | null;
-    has_args: number; is_copy: number; copy_type: string | null; label_line: number | null; label_col: number | null; label_name: string | null };
+    has_args: number; is_copy: number; copy_type: string | null; label_line: number | null; label_col: number | null; label_name: string | null; type_args: number | null };
   const rows = db.prepare('SELECT * FROM sites WHERE file = ?').all(file) as SiteRow[];
   if (rows.length === 0) return;
   const labels = db.prepare(`SELECT l.site, l.idx, l.path FROM site_labels l JOIN sites s ON s.id = l.site
@@ -295,6 +301,7 @@ function readSites(db: SqliteDatabase, file: string, out: Map<string, FsharpSite
       position: r.position,
       onValue: r.on_value === 1,
       ...(r.receiver_type !== null ? { receiverType: r.receiver_type } : {}),
+      ...(r.type_args !== null ? { typeArgs: r.type_args } : {}),
       ...(r.has_args === 1 ? { args: [] } : {}),
       ...(r.is_copy === 1 ? { copy: r.copy_type !== null ? { type: r.copy_type } : {} } : {}),
       ...(r.label_line !== null && r.label_col !== null && r.label_name !== null ? { labelOf: { line: r.label_line, column: r.label_col, name: r.label_name } } : {}),

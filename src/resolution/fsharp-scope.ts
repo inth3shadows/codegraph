@@ -89,8 +89,15 @@ const GLOBAL_NAMESPACE = 'global';
 export interface FsharpRefScope {
   /** The file the reference is written in. */
   filePath?: string;
+  /** The reference itself: what its file declares below it is not in scope yet. */
+  at?: UnresolvedRef;
   /** Dotted path of the scopes around the reference. */
   container: string;
+  /**
+   * Dotted path of the module or namespace around the reference, where that is not `container`: a
+   * type beside a module of its name (`type Box`, `module Box`) has the module's path, not its scope.
+   */
+  module?: string;
   /** The namespace the reference's file declares it in. */
   namespace: string;
   /** Paths the file opens. */
@@ -309,7 +316,7 @@ function resolvedScopes(ref: FsharpRefScope): { prefixes: string[]; opens: Set<s
   const key: object = ref.openedPaths ?? ref;
   const cached = RESOLVED_SCOPES.get(key);
   if (cached) return cached;
-  const prefixes = scopePrefixes(ref.container);
+  const prefixes = scopePrefixes(ref.module ?? ref.container);
   const opened = ref.openedPaths ?? openedPaths(prefixes, ref.opens.map((name) => ({ name, line: 0 })));
   const opens = new Set<string>(opened.map(({ path }) => path));
   // `open type T` names `T` as written, relative to the scopes around the reference and to what is opened.
@@ -360,7 +367,7 @@ export function isFsharpCandidateReachable(ref: FsharpRefScope, candidate: Fshar
   // through the self identifier (`this.M`) — but a class's `let` is, inside that type;
   // anything else only through an enclosing scope or an opened one.
   if (isMember) return (candidate.classLet === true && sameFile && isPathPrefix(c, ref.container)) || (candidate.isStatic === true && openTypes.has(c));
-  return openTypes.has(c) || candidate.holders.some((h) => opens.has(h) || isPathPrefix(h, ref.container));
+  return openTypes.has(c) || candidate.holders.some((h) => opens.has(h) || isPathPrefix(h, ref.module ?? ref.container));
 }
 
 /**
@@ -527,6 +534,13 @@ function isExternalPath(qualifier: string, onValue: boolean, context: Resolution
   });
 }
 
+/** The dotted path of the module or namespace whose contents are around `node`, itself one or not; its file's implicit module at the top of one. */
+function moduleAround(node: Node, context: ResolutionContext): string {
+  let at: Node | null = node;
+  while (at && at.kind !== 'module' && at.kind !== 'namespace') at = holderNodeOf(at, context);
+  return at ? at.qualifiedName.split('::').join('.') : implicitModule(node.filePath);
+}
+
 /** What a reference says about where it is written, read once for all of its candidates. */
 const REF_SCOPES = new WeakMap<UnresolvedRef, FsharpRefScope>();
 
@@ -541,6 +555,7 @@ function scopeOfRef(ref: UnresolvedRef, context: ResolutionContext): FsharpRefSc
     : OWN_SCOPE_KINDS.has(from.kind)
       ? from.qualifiedName.split('::').join('.')
       : containerOfNode(from);
+  const around = from && from.kind !== 'file' ? moduleAround(from, context) : container;
   const opens = file.opens.filter((entry) => importApplies(entry, ref));
   const aliases = new Map(file.aliases.filter((entry) => importApplies(entry, ref)).map(({ node }) => [node.name, node.signature!]));
   const { qualifiers, rooted } = writtenQualifiers(ref, aliases, context);
@@ -548,11 +563,13 @@ function scopeOfRef(ref: UnresolvedRef, context: ResolutionContext): FsharpRefSc
   const onValue = written?.onValue === true;
   const scope: FsharpRefScope = {
     filePath: ref.filePath,
+    at: ref,
     container,
+    module: around,
     namespace: from && from.kind !== 'file' ? declaredNamespace(from, context) : '',
     opens: opens.map(({ node }) => node.name),
     openTypes: file.openTypes.filter((entry) => importApplies(entry, ref)).map(({ node }) => node.name),
-    openedPaths: openedPaths(scopePrefixes(container), opens.map(({ node }) => ({ name: node.name, line: node.endLine })), declaredScopes(context)),
+    openedPaths: openedPaths(scopePrefixes(around), opens.map(({ node }) => ({ name: node.name, line: node.endLine })), declaredScopes(context)),
     qualifiers,
     onValue,
     externalQualifier: qualifiers.length > 0 && qualifiers.every((q) => isExternalPath(q, onValue, context)),
@@ -604,7 +621,7 @@ function receiversOf(written: FsharpSite | null, qualifier: string, scope: Fshar
   const extended = new Set<string>();
   for (const owner of owners) {
     const types = typesOfPath(owner, scope, context, 0);
-    for (const path of typeAndAncestors(types, context)) add(path);
+    for (const path of typeAndAncestors(types, context, true)) add(path);
     for (const type of types) extended.add(type.name);
     if (types.length === 0) extended.add(lastSegmentOf(owner));
   }
@@ -614,8 +631,13 @@ function receiversOf(written: FsharpSite | null, qualifier: string, scope: Fshar
   return paths.length > 0 ? paths : null;
 }
 
-/** The dotted paths of `types` and of what they inherit or implement, each type before its ancestors. */
-function typeAndAncestors(types: readonly Node[], context: ResolutionContext): string[] {
+/**
+ * The dotted paths of `types` and of what they inherit or implement, each type
+ * before its ancestors. With `membersOnly`, those whose members a value of one
+ * of `types` has: not an interface a class implements, which F# reaches only
+ * through the interface.
+ */
+function typeAndAncestors(types: readonly Node[], context: ResolutionContext, membersOnly = false): string[] {
   const paths: string[] = [];
   let level = [...types];
   for (let depth = 0; level.length > 0 && depth <= 8; depth++) {
@@ -624,7 +646,7 @@ function typeAndAncestors(types: readonly Node[], context: ResolutionContext): s
       const path = type.qualifiedName.split('::').join('.');
       if (paths.includes(path)) continue;
       paths.push(path);
-      next.push(...(context.getSupertypeNodes?.(type.id) ?? []));
+      next.push(...(context.getSupertypeNodes?.(type.id) ?? []).filter((t) => !membersOnly || t.kind !== 'interface' || type.kind === 'interface'));
     }
     level = next;
   }
@@ -633,6 +655,11 @@ function typeAndAncestors(types: readonly Node[], context: ResolutionContext): s
 
 /** Declarations a path can stand for as a value: what they hold, or what a call of them returns, is their `returnType`. */
 const VALUE_KINDS: ReadonlySet<string> = new Set(['function', 'method', 'property', 'field', 'variable', 'constant', 'enum_member']);
+
+/** `scope` for another name than its reference's, written there through the modules or types `qualifiers`. */
+function forPath(scope: FsharpRefScope, qualifiers: string[]): FsharpRefScope {
+  return { ...scope, qualifiers, receivers: null, onValue: false, externalQualifier: false, rooted: false };
+}
 
 /**
  * The project types `path` evaluates to where `scope` is: the type it names,
@@ -652,8 +679,8 @@ function typesOfPath(path: string, scope: FsharpRefScope, context: ResolutionCon
 
 /** The declarations named `name` that `prefix.name` (bare when `prefix` is empty) can mean as a value where `scope` is. */
 function valuesAt(name: string, prefix: string, scope: FsharpRefScope, context: ResolutionContext, depth: number): Node[] {
-  const named = context.getNodesByName(name).filter((n) => SCOPED_LANGUAGES.has(n.language) && VALUE_KINDS.has(n.kind));
-  const at = (qualifiers: string[]): FsharpRefScope => ({ ...scope, qualifiers, receivers: null });
+  const named = context.getNodesByName(name).filter((n) => SCOPED_LANGUAGES.has(n.language) && VALUE_KINDS.has(n.kind) && !isNameless(n, scope.filePath, context));
+  const at = (qualifiers: string[]): FsharpRefScope => forPath(scope, qualifiers);
   const reach = (qualifiers: string[]) => (n: Node): boolean =>
     isFsharpCandidateReachable(at(qualifiers), scopeOfCandidate(n, context), n.filePath === scope.filePath);
   if (prefix === '') return named.filter((n) => n.language === 'fsharp' && reach([])(n));
@@ -661,7 +688,7 @@ function valuesAt(name: string, prefix: string, scope: FsharpRefScope, context: 
   const through = named.filter(reach([prefix]));
   if (through.length > 0) return through;
   // On a value: a member of what the prefix evaluates to, the nearest type's first.
-  const owners = typeAndAncestors(typesOfPath(prefix, scope, context, depth + 1), context);
+  const owners = typeAndAncestors(typesOfPath(prefix, scope, context, depth + 1), context, true);
   const members = named.filter((n) => MEMBER_KINDS.has(n.kind) && owners.includes(containerOfNode(n)));
   const nearest = Math.min(...members.map((n) => owners.indexOf(containerOfNode(n))));
   return members.filter((n) => owners.indexOf(containerOfNode(n)) === nearest);
@@ -713,7 +740,7 @@ function isTypeExtension(node: Node): boolean {
 function visibleExtensions(name: string, scope: FsharpRefScope, context: ResolutionContext): string[] {
   const simple = name.replace(/<.*$/, '');
   const extended = FSHARP_TYPE_ABBREVIATIONS[simple] ?? simple;
-  const local = { ...scope, qualifiers: [], receivers: null };
+  const local = forPath(scope, []);
   return (extensionsByName(context).get(extended) ?? [])
     .filter((n) => isFsharpCandidateReachable(local, { ...scopeOfCandidate(n, context), kind: 'module' }))
     .map((n) => n.qualifiedName.split('::').join('.'));
@@ -735,14 +762,31 @@ function extensionsByName(context: ResolutionContext): Map<string, Node[]> {
   return byName;
 }
 
+/** Whether F# reads `candidate` after the place `at`: in a file compiled later, or further down `at`'s own. */
+function isDeclaredLater(candidate: Node, at: UnresolvedRef | undefined, context: ResolutionContext): boolean {
+  if (at === undefined) return false;
+  return candidate.filePath === at.filePath ? isNotYetInScope(candidate, at, context) : isCompiledLater(candidate, at, context);
+}
+
 /** The project types a type name written at a reference can mean, by F#'s scope rules for that reference. */
 function reachableTypes(written: string, scope: FsharpRefScope, context: ResolutionContext): Node[] {
   const name = lastSegmentOf(written);
   const qualifier = written.length > name.length ? written.slice(0, written.length - name.length - 1) : '';
-  const local = { ...scope, qualifiers: qualifier === '' ? [] : [qualifier], receivers: null };
-  return context.getNodesByName(name).filter((n) =>
+  const local = forPath(scope, qualifier === '' ? [] : [qualifier]);
+  const reached = context.getNodesByName(name).filter((n) =>
     SCOPED_LANGUAGES.has(n.language) && TYPE_KINDS.has(n.kind) && n.kind !== 'module' && !isTypeExtension(n) &&
-    (n.language !== 'fsharp' || isFsharpCandidateReachable(local, scopeOfCandidate(n, context))));
+    (n.language !== 'fsharp' || (isFsharpCandidateReachable(local, scopeOfCandidate(n, context)) && !isDeclaredLater(n, scope.at, context))));
+  if (qualifier !== '' || reached.length < 2 || reached.some((n) => n.language !== 'fsharp')) return reached;
+  // A bare name means the type that came into scope last.
+  const visibleFrom = visibilityIn(scope);
+  const lines = reached.map((n) => Math.max(...scopeOfCandidate(n, context).holders.map((h) => visibleFrom(h, n.startLine, n.filePath === scope.filePath)), -1));
+  // One `open` brings in a namespace's own and then what its `[<AutoOpen>]` modules hold, written below.
+  const latest = reached.reduce((best, n, i) => {
+    const than = reached.indexOf(best);
+    return lines[i]! > lines[than]! || (lines[i] === lines[than] && n.filePath === best.filePath && n.startLine > best.startLine) ? n : best;
+  });
+  // Two of one path are one name's types by how many arguments they take.
+  return reached.filter((n) => n.qualifiedName === latest.qualifiedName);
 }
 
 function lastSegmentOf(path: string): string {
@@ -879,7 +923,7 @@ function readDotnetDeclaration(node: Node, context: ResolutionContext): DotnetDe
       ? { namespace: '', owner: null, name: implicitModule(node.filePath), isType: true, typeParameters: 0, isStatic: true }
       : null;
   }
-  if (!DOTNET_KINDS.has(node.kind) || isTypeExtension(node)) return null;
+  if (!DOTNET_KINDS.has(node.kind) || isTypeExtension(node) || isNameless(node, undefined, context)) return null;
   if (isHiddenBySignature(node, context) || isAssemblyInternal(node, context)) return null;
   const segments = node.qualifiedName.split('::').slice(0, -1);
   const namespace: string[] = [];
@@ -1108,6 +1152,23 @@ function isAssemblyInternal(candidate: Node, context: ResolutionContext): boolea
 const ASSEMBLY_INTERNAL = new WeakMap<ResolutionContext, Map<string, boolean>>();
 
 /**
+ * The line from which what the path `path` holds is in scope by its bare name
+ * where `scope` is: where an `open` brought it in, or, for a scope around the
+ * reference, where the declaration is written. -1 when it is not.
+ */
+function visibilityIn(scope: FsharpRefScope): (path: string, declaredAt: number, sameFile: boolean, within?: string) => number {
+  // Where each path became visible through an `open` read relative to the scopes around the reference.
+  const openedAt = new Map<string, number>();
+  for (const { path, line } of scope.openedPaths ?? []) openedAt.set(path, Math.max(openedAt.get(path) ?? -1, line));
+  return (path, declaredAt, sameFile, within = scope.module ?? scope.container) => {
+    if (path === '' || path === GLOBAL_NAMESPACE) return 0;
+    const opened = openedAt.get(path) ?? -1;
+    const around = isPathPrefix(path, within) ? (sameFile ? declaredAt : 0) : -1;
+    return Math.max(opened, around);
+  };
+}
+
+/**
  * Of the declarations an F# name can mean, the ones F# takes: the name binds to
  * what became visible last before it. An `open` makes what it opens visible from
  * its line — so of two opened modules that both define `pick`, the one opened
@@ -1118,27 +1179,31 @@ const ASSEMBLY_INTERNAL = new WeakMap<ResolutionContext, Map<string, boolean>>()
 export function latestFsharpBindings(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
   if (ref.language !== 'fsharp' || candidates.length < 2) return candidates;
   const scope = scopeOfRef(ref, context);
-  // Where each path became visible through an `open` read relative to the scopes around the reference.
-  const openedAt = new Map<string, number>();
-  for (const { path, line } of scope.openedPaths ?? []) openedAt.set(path, Math.max(openedAt.get(path) ?? -1, line));
-  const visibleFrom = (path: string, declaredAt: number, sameFile: boolean): number => {
-    if (path === '' || path === GLOBAL_NAMESPACE) return 0;
-    const opened = openedAt.get(path) ?? -1;
-    const around = isPathPrefix(path, scope.container) ? (sameFile ? declaredAt : 0) : -1;
-    return Math.max(opened, around);
-  };
+  const visibleFrom = visibilityIn(scope);
   const qualifier = scope.onValue ? undefined : scope.qualifiers[0];
+  // Every member of a type is in scope with the type, wherever in it it is written.
+  const declaredAt = (n: Node): number => (isTypeMember(n) ? (holderNodeOf(n, context)?.startLine ?? n.startLine) : n.startLine);
   const lines = candidates.map((n) => {
     const target = scopeOfCandidate(n, context);
     const sameFile = n.filePath === ref.filePath;
-    if (qualifier === undefined) return Math.max(...target.holders.map((h) => visibleFrom(h, n.startLine, sameFile)), -1);
+    if (qualifier === undefined) return Math.max(...target.holders.map((h) => visibleFrom(h, declaredAt(n), sameFile, target.classLet ? scope.container : undefined)), -1);
     // `Calc.helper`: the module the qualifier starts at is what became visible.
     if (target.container === qualifier) return 0;
-    const head = target.container.slice(0, target.container.length - qualifier.length - 1);
-    return target.container.endsWith(`.${qualifier}`) ? visibleFrom(head, n.startLine, sameFile) : -1;
+    if (!target.container.endsWith(`.${qualifier}`)) return -1;
+    // What an `[<AutoOpen>]` module holds became visible with the scope around that module.
+    let head = target.container.slice(0, target.container.length - qualifier.length - 1);
+    let from = visibleFrom(head, declaredAt(n), sameFile);
+    while (target.autoOpened.includes(head)) from = Math.max(from, visibleFrom((head = parentPath(head)), declaredAt(n), sameFile));
+    return from;
   });
   const latest = Math.max(...lines);
-  const visible = candidates.filter((_, i) => lines[i] === latest);
+  let visible = candidates.filter((_, i) => lines[i] === latest);
+  // `Seqs.lift` where one `open` brought in two modules `Seqs` of one file: the later one shadows.
+  if (qualifier !== undefined && visible.length > 1 && !visible.some(isTypeMember) && visible.every((n) => n.filePath === visible[0]!.filePath)) {
+    const heldAt = visible.map((n) => holderNodeOf(n, context)?.startLine ?? -1);
+    const last = Math.max(...heldAt);
+    visible = visible.filter((_, i) => heldAt[i] === last);
+  }
   // Declared side by side, as one module or namespace's in one file: the later declaration shadows the
   // earlier. Not a type's members: two of one name are overloads, which the arguments choose between.
   const holder = (n: Node): string => `${n.filePath}|${scopeOfCandidate(n, context).holders[0] ?? ''}`;
@@ -1147,8 +1212,53 @@ export function latestFsharpBindings(candidates: Node[], ref: UnresolvedRef, con
     return visible.filter((n) => n.startLine === last);
   }
   return visible.length > 1 && visible.every((n) => isTypeMember(n) && n.qualifiedName === visible[0]!.qualifiedName)
-    ? overloadsFitting(visible, ref, context)
+    ? (overloadsFitting(visible, ref, context) ?? visible)
     : visible;
+}
+
+/** The innermost module or type `node` is written in, of those its qualified name names; null for one at the top of its file. */
+function holderNodeOf(node: Node, context: ResolutionContext): Node | null {
+  const segments = node.qualifiedName.split('::').slice(0, -1);
+  if (segments.length === 0) return null;
+  const around = nodesNamedIn(context.getNodesInFile(node.filePath), segments.join('::'))
+    .filter((n) => OWN_SCOPE_KINDS.has(n.kind) && containsPosition(n, node.startLine, node.startColumn));
+  return around.length > 0 ? around.reduce((a, b) => (b.startLine > a.startLine ? b : a)) : null;
+}
+
+/** Whether `node` is a member an optional extension adds to a type: one beside its type, under the type's own path, is part of the type. */
+function isExtensionMember(node: Node, context: ResolutionContext): boolean {
+  if (node.language !== 'fsharp' || !isTypeMember(node)) return false;
+  const holder = holderNodeOf(node, context);
+  return holder !== null && isTypeExtension(holder) &&
+    !context.getNodesByQualifiedName(holder.qualifiedName).some((t) => TYPE_DEFINITION_KINDS.has(t.kind) && !isTypeExtension(t));
+}
+
+/**
+ * Of the members a name written on a value can mean, the ones F# takes: those
+ * of the value's type, then of each type it inherits, then those its optional
+ * extensions add (`type Repo with …` in a module), which are one set of
+ * overloads whatever modules they are written in. The first of these with an
+ * overload the arguments fit is the one; the nearest when none of them does.
+ */
+function membersOfValue(candidates: Node[], receivers: readonly string[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  const EXTENSIONS_LAST = receivers.length;
+  const depths = candidates.map((n) => (isExtensionMember(n, context) ? EXTENSIONS_LAST : receivers.indexOf(containerOfNode(n))));
+  const levels = [...new Set(depths.filter((d) => d >= 0))].sort((a, b) => a - b);
+  if (levels.length === 0) return candidates;
+  const at = levels.map((level) => {
+    const members = candidates.filter((_, i) => depths[i] === level);
+    // `Log` and `Log<'a>` share a path: written inside one of them, it is that one's member.
+    const around = members.filter((n) => {
+      const holder = n.filePath === ref.filePath ? holderNodeOf(n, context) : null;
+      return holder !== null && !isTypeExtension(holder) && containsPosition(holder, ref.line, ref.column);
+    });
+    return around.length > 0 ? around : members;
+  });
+  for (const members of at) {
+    const fitting = overloadsFitting(members, ref, context);
+    if (fitting !== null) return fitting;
+  }
+  return at[0]!;
 }
 
 /** What a type is, for matching an argument to a parameter: a .NET primitive by its name, the project's declarations, or nothing known. */
@@ -1187,7 +1297,7 @@ function shapeOfArgument(type: ArgumentType | undefined, scope: FsharpRefScope, 
       const dot = type.casePath.lastIndexOf('.');
       const qualifier = dot < 0 ? '' : type.casePath.slice(0, dot);
       const cases = context.getNodesByName(type.casePath.slice(dot + 1)).filter((n) => n.kind === 'enum_member' &&
-        isFsharpCandidateReachable({ ...scope, qualifiers: qualifier === '' ? [] : [qualifier], receivers: null }, scopeOfCandidate(n, context)));
+        isFsharpCandidateReachable(forPath(scope, qualifier === '' ? [] : [qualifier]), scopeOfCandidate(n, context)));
       const fields = cases.map((c) => parametersOf(c, context)?.[type.index]?.type);
       const field = fields[0];
       const sameType = (a: WrittenType | undefined): boolean =>
@@ -1223,9 +1333,9 @@ function argumentFits(arg: ArgumentTypeShape | 'any', param: ArgumentTypeShape |
  * Of a type's overloads of one method, the ones the call's arguments fit, as
  * F# picks between them: by how many arguments the call passes, by the names
  * it passes some by, then by the arguments' types. All of them when the call
- * says too little.
+ * says too little; null when it fits none.
  */
-function overloadsFitting(overloads: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
+function overloadsFitting(overloads: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] | null {
   const args = writtenOf(ref, context)?.args;
   if (!args) return overloads;
   const scope = scopeOfRef(ref, context);
@@ -1252,7 +1362,7 @@ function overloadsFitting(overloads: Node[], ref: UnresolvedRef, context: Resolu
     return { n, score };
   });
   const best = Math.max(...scored.map((s) => s.score));
-  if (best < 0) return overloads;
+  if (best < 0) return null;
   return scored.filter((s) => s.score === best).map((s) => s.n);
 }
 
@@ -1311,17 +1421,31 @@ export function matchFsharpReference(ref: UnresolvedRef, context: ResolutionCont
       case 'value': return n.kind !== 'union';
     }
   };
-  const reached = context.getNodesByName(written.path[written.path.length - 1]!).filter((n) => meant(n) && isFsharpCandidateInScope(n, ref, context));
-  let ranked = latestFsharpBindings(reached, ref, context);
+  const reached = ofWrittenArity(context.getNodesByName(written.path[written.path.length - 1]!)
+    .filter((n) => meant(n) && isFsharpCandidateInScope(n, ref, context)), written.typeArgs ?? 0, context);
   // A member on a value is looked up in the value's type, then in what that type inherits.
-  const receivers = scopeOfRef(ref, context).receivers;
-  if (receivers && ranked.length > 1) {
-    const depth = (n: Node): number => (MEMBER_KINDS.has(n.kind) ? receivers.indexOf(containerOfNode(n)) : -1);
-    const nearest = Math.min(...ranked.map(depth).filter((d) => d >= 0));
-    if (Number.isFinite(nearest)) ranked = ranked.filter((n) => depth(n) === nearest);
-  }
+  const receivers = reached.length > 1 && reached.every((n) => MEMBER_KINDS.has(n.kind)) ? scopeOfRef(ref, context).receivers : null;
+  // Through the type's name (`Repo.Load`), what extensions add are overloads of one another too.
+  const extending = !receivers && reached.length > 1 ? reached.filter((n) => isExtensionMember(n, context)) : [];
+  const ranked = receivers ? membersOfValue(reached, receivers, ref, context)
+    : extending.length === reached.length ? (overloadsFitting(extending, ref, context) ?? extending)
+      : latestFsharpBindings(reached.filter((n) => !extending.includes(n)), ref, context);
   if (ranked.length === 0 || ranked.some((n) => n.qualifiedName !== ranked[0]!.qualifiedName)) return null;
   return { original: ref, targetNodeId: ranked[0]!.id, confidence: 0.9, resolvedBy: 'exact-match' };
+}
+
+/**
+ * Of `candidates`, the types that take as many type arguments as are written:
+ * F# keeps `Id`, `Id<'t>` and `Id<'a, 'b>` apart as three types. A type
+ * written with none may still be a generic one whose arguments F# infers
+ * (`Box(1)`), where no type of the name takes none. What is no type, and a
+ * type the index does not count the parameters of, stay.
+ */
+function ofWrittenArity(candidates: Node[], typeArgs: number, context: ResolutionContext): Node[] {
+  const arity = (n: Node): number | undefined =>
+    (TYPE_DEFINITION_KINDS.has(n.kind) && n.language === 'fsharp' ? factsOf(n.filePath, context).declaredTypeParameters.get(n.id) : undefined);
+  if (typeArgs === 0 && !candidates.some((n) => arity(n) === 0)) return candidates;
+  return candidates.filter((n) => (arity(n) ?? typeArgs) === typeArgs);
 }
 
 /**
@@ -1371,12 +1495,12 @@ export function matchFsharpRecordConstruction(ref: UnresolvedRef, context: Resol
       .filter((n) => n.language === 'fsharp' && n.kind === 'field')
       .map((n) => n.qualifiedName.slice(0, n.qualifiedName.lastIndexOf('::'))));
     types = [...owners].flatMap((qn) => context.getNodesByQualifiedName(qn))
-      .filter((t) => t.language === 'fsharp' && TYPE_KINDS.has(t.kind) && t.kind !== 'module' &&
-        isFsharpCandidateReachable({ ...scope, qualifiers: [], receivers: null }, scopeOfCandidate(t, context)));
+      .filter((t) => t.language === 'fsharp' && TYPE_KINDS.has(t.kind) && t.kind !== 'module' && !isTypeExtension(t) &&
+        isFsharpCandidateReachable(forPath(scope, []), scopeOfCandidate(t, context)));
   }
   const hasField = (type: Node, label: string): boolean =>
     context.getNodesByName(label).some((f) => f.kind === 'field' && f.qualifiedName === `${type.qualifiedName}::${label}`);
-  const built = latestFsharpBindings(types.filter((t) => labels.every((label) => hasField(t, label))), ref, context);
+  const built = latestFsharpBindings(types.filter((t) => t.kind !== 'type_alias' && labels.every((label) => hasField(t, label))), ref, context);
   if (built.length === 0 || built.some((t) => t.qualifiedName !== built[0]!.qualifiedName)) return null;
   return { original: ref, targetNodeId: built[0]!.id, confidence: 0.9, resolvedBy: 'exact-match' };
 }
@@ -1623,6 +1747,20 @@ export function fsharpNamesIn(filePath: string, nodesInFile: readonly Node[]): s
   return [...names];
 }
 
+/**
+ * Whether no name written in `from` reaches `candidate` as the index holds it:
+ * a member of an `interface I with`, which only `I` leads to, or — from another
+ * file — a `let` straight in a namespace. F# allows none there: it is a
+ * module's, whose tree broke off before it, and which module's is not known.
+ */
+function isNameless(candidate: Node, from: string | undefined, context: ResolutionContext): boolean {
+  if (candidate.language !== 'fsharp') return false;
+  if (candidate.decorators?.includes('explicit')) return true;
+  if (candidate.filePath === from || !LET_BOUND_KINDS.has(candidate.kind)) return false;
+  const namespace = declaredNamespace(candidate, context);
+  return namespace !== '' && containerOfNode(candidate) === namespace;
+}
+
 /** Whether an `open` in effect where `ref` is written opens a path the project does not declare (`open System`). */
 function opensExternalNamespace(ref: FsharpRefScope, context: ResolutionContext): boolean {
   const declared = declaredScopes(context);
@@ -1646,6 +1784,7 @@ export function isFsharpCandidateInScope(candidate: Node, ref: UnresolvedRef, co
   if (ref.referenceKind === 'calls' && candidate.kind === 'module') return false;
   // `type System.String with …` adds members; it declares no type a name could mean.
   if (isTypeExtension(candidate)) return false;
+  if (isNameless(candidate, ref.filePath, context)) return false;
   // A file sees only what the files compiled before it declare, and of a file with a
   // signature, only what the signature declares.
   if (candidate.language === 'fsharp' && isCompiledLater(candidate, ref, context)) return false;
@@ -1657,6 +1796,11 @@ export function isFsharpCandidateInScope(candidate: Node, ref: UnresolvedRef, co
   if (candidate.language === 'fsharp' && !isPrivateAccessible(candidate, ref, refScope.container, context)) return false;
 
   const scope = scopeOfCandidate(candidate, context);
+  // A class's `let` is the class's alone: `module Repo` beside `type Repo` has its path, not its scope.
+  if (scope.classLet) {
+    const holder = holderNodeOf(candidate, context);
+    if (!sameFile || (holder !== null && !containsPosition(holder, ref.line, ref.column))) return false;
+  }
   // A C# declaration outside every namespace is global: a bare name or `global.N` reaches it, a path
   // (`System.Collections.Generic.List`) names something else. An `open` of a namespace outside the
   // project, which may hold a type of the name, comes after the global namespace and shadows it

@@ -3797,7 +3797,7 @@ export class ReferenceResolver {
     const facts = fsharp ? readFileFacts(this.projectRoot, file) : null;
     const declared = nodes.map((n) => JSON.stringify([
       n.kind, n.name, n.qualifiedName, n.visibility, n.isStatic, n.signature, n.returnType, n.decorators, n.typeParameters,
-      facts?.parameters.get(n.id), facts?.typeParameters.get(n.id),
+      facts?.parameters.get(n.id), facts?.typeParameters.get(n.id), facts?.declaredTypeParameters.get(n.id),
     ]));
     return {
       text: [...declared, ...this.queries.getSupertypeNamesWrittenIn(file)].join('\n'),

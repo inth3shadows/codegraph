@@ -27,23 +27,43 @@ function recordParameters(at: SyntaxNode, nodeId: string, parameters: FsharpPara
   FILE_FACTS.get(at.tree)?.parameters.push({ nodeId, parameters });
 }
 
-/** Keep how many type parameters the type `nodeId`, written at `at`, has as .NET compiles it. */
-function recordTypeParameters(at: SyntaxNode, nodeId: string, count: number): void {
-  FILE_FACTS.get(at.tree)?.typeParameters.push({ nodeId, count });
+/** Keep how many type parameters the type `nodeId`, written at `at`, has: as .NET compiles it, and as F# declares it. */
+function recordTypeParameters(at: SyntaxNode, nodeId: string, { count, declared }: { count: number; declared: number }): void {
+  FILE_FACTS.get(at.tree)?.typeParameters.push({ nodeId, count, declared });
 }
 
 /**
- * How many type parameters a type's `type_name` declares as .NET compiles it:
- * `Box<'T>` and the postfix `'T Tree` 1, none 0. A unit-of-measure parameter
- * (`[<Measure>] 'u`) is erased, so it is not counted. Null when the tree does
- * not show the list whole.
+ * How many type parameters a type's `type_name` declares: `Box<'T>` and the
+ * postfix `'T Tree` 1, none 0. .NET erases a unit-of-measure parameter
+ * (`[<Measure>] 'u`), so `count` leaves it out; F# writes an argument for it,
+ * so `declared` has it. Null when the tree does not show the list whole.
  */
-function dotnetTypeParameterCount(typeName: SyntaxNode, source: string): number | null {
+function typeParameterCounts(typeName: SyntaxNode, source: string): { count: number; declared: number } | null {
   if (typeName.hasError) return null;
   const list = childOfTypes(typeName, 'type_arguments');
-  if (!list) return typeName.namedChildren.filter((c) => c.type === 'type_argument').length;
-  return list.namedChildren.filter((c) => c.type === 'type_argument_defn' &&
-    !hasAttribute(attributeNames(childOfTypes(c, 'attributes'), source), 'Measure')).length;
+  if (!list) {
+    const postfix = typeName.namedChildren.filter((c) => c.type === 'type_argument').length;
+    return { count: postfix, declared: postfix };
+  }
+  const declared = list.namedChildren.filter((c) => c.type === 'type_argument_defn');
+  return {
+    count: declared.filter((c) => !hasAttribute(attributeNames(childOfTypes(c, 'attributes'), source), 'Measure')).length,
+    declared: declared.length,
+  };
+}
+
+/**
+ * How many type arguments a type is written with: `Id<int>` 1, `Id` 0. The
+ * grammar holds them in the type's own node, or beside it: `new Id<int>(3)`,
+ * `x :> Id<int>`. Undefined when the tree does not show the list whole.
+ */
+function typeArgumentCount(node: SyntaxNode): number | undefined {
+  const parent = parentOf(node);
+  const around = node.type === 'typed_expression' ? node : parent?.type === 'typecast_expression' ? parentOf(parent) : null;
+  const beside = around?.type === 'typed_expression' && (around.equals(node) || codeChildren(around)[0]?.equals(parent!)) ? childOfTypes(around, 'types') : null;
+  const list = beside ?? childOfTypes(node, 'type_attributes');
+  if (!list) return 0;
+  return list.hasError ? undefined : codeChildren(list).length;
 }
 
 /** The name the rest of codegraph reads a reference by: its path as written, a record's first label. */
@@ -204,6 +224,8 @@ interface Written {
   path: string[];
   at: SyntaxNode;
   receiver?: { type?: string };
+  /** How many type arguments it is written with, where that says something: always for a type, for anything else when there are some. */
+  typeArgs?: number;
 }
 
 /** The name a member is declared with: `Dispose` of `member _.Dispose()`, `Add` of `member this.Add`. */
@@ -244,9 +266,14 @@ function isStandardOperator(written: Written): boolean {
   return STANDARD_OPERATORS.has(name.startsWith('(') && name.endsWith(')') ? name.slice(1, -1) : name);
 }
 
+/** `()`, which the grammar reads as a constant or, before a line that goes on, bare. */
+function isUnit(node: SyntaxNode): boolean {
+  return node.type === 'unit' || (node.type === 'const' && codeChildren(node)[0]?.type === 'unit');
+}
+
 /** The arguments one argument group passes: `()` none, `(a, b)` two, `x` one. */
 function callArguments(group: SyntaxNode, source: string): FsharpArgument[] {
-  if (group.type === 'const' && codeChildren(group)[0]?.type === 'unit') return [];
+  if (isUnit(group)) return [];
   const inner = group.type === 'paren_expression' ? codeChildren(group)[0] : group;
   if (!inner) return [];
   return tupleItems(inner).map((item) => argumentOf(item, source));
@@ -272,13 +299,19 @@ function argumentOf(node: SyntaxNode, source: string): FsharpArgument {
   return type ? { type } : {};
 }
 
+/** `?source = value`: an optional parameter passed its option as it is. */
+function isOptionalArgument(node: SyntaxNode, source: string): boolean {
+  const prefix = node.type === 'prefixed_expression' ? childOfTypes(node, 'prefix_op') : null;
+  return prefix !== null && txt(prefix, source) === '?';
+}
+
 /**
  * The label of `name = value` written as an argument: the infix, and the
  * argument it is — itself, or the application the grammar reads
  * `Name = Name.unwrap n` as (`(Name = Name.unwrap) n`). Null for anything else.
  */
 function namedArgumentLabel(node: SyntaxNode, source: string): { name: string; infix: SyntaxNode; whole: SyntaxNode } | null {
-  let infix = node;
+  let infix = isOptionalArgument(node, source) ? (codeChildren(node).find((c) => c.type !== 'prefix_op') ?? node) : node;
   while (infix.type === 'application_expression') infix = codeChildren(infix)[0] ?? infix;
   if (infix.type !== 'infix_expression') return null;
   const op = infix.namedChildren.find((c) => c.type === 'infix_op');
@@ -343,7 +376,9 @@ function writtenReference(fn: SyntaxNode, source: string): Written | null {
     case 'typed_expression': {
       // `(helper) x`; `Baz<int>(3)` and `new Bar<int>(2)`: the type arguments sit beside the name.
       const inner = codeChildren(fn)[0];
-      return inner ? writtenReference(inner, source) : null;
+      const written = inner ? writtenReference(inner, source) : null;
+      const typeArgs = fn.type === 'typed_expression' ? typeArgumentCount(fn) : undefined;
+      return written && typeArgs ? { ...written, typeArgs } : written;
     }
     case 'infix_expression': {
       // `foo 1 + bar 2` parses as an application whose function part is `foo 1 + bar`:
@@ -409,6 +444,8 @@ function valueName(node: SyntaxNode, source: string): { written: Written; positi
   const isValue =
     (VALUE_PARENTS.has(parent.type) &&
       !(parent.type === 'application_expression' && codeChildren(parent)[0]?.equals(node)) &&
+      // `x : 'U option` reads as `(x : 'U) option`: the rest of a type.
+      !(parent.type === 'application_expression' && codeChildren(parent)[0]?.type === 'typecast_expression') &&
       // The label of `{ Customer = c }` names a field, not what the value is.
       !(parent.type === 'field_initializer' && codeChildren(parent)[0]?.equals(node)) &&
       !(parent.type === 'infix_expression' && pipedFunction(parent, source)?.equals(node))) ||
@@ -431,6 +468,8 @@ function labelledCall(infix: SyntaxNode, source: string): { line: number; column
   let arg: SyntaxNode = infix;
   // The grammar reads `Name = Name.unwrap n` as `(Name = Name.unwrap) n`: the application is the argument.
   for (let up = parentOf(arg); up?.type === 'application_expression' && codeChildren(up)[0]?.equals(arg); up = parentOf(arg)) arg = up;
+  const around = parentOf(arg);
+  if (around && isOptionalArgument(around, source)) arg = around;
   if (!namedArgumentLabel(arg, source)) return null;
   for (let up = parentOf(arg); up?.type === 'tuple_expression'; up = parentOf(arg)) arg = up;
   if (parentOf(arg)?.type === 'paren_expression') arg = parentOf(arg)!;
@@ -477,7 +516,14 @@ function recordConstruction(node: SyntaxNode, source: string): FsharpSite | null
 /** The reference a written name makes at `position`. */
 function referenceOf(written: Written, position: FsharpPosition, more: Partial<FsharpSite> = {}): FsharpSite {
   const receiverType = written.receiver?.type;
-  return { path: written.path, position, onValue: written.receiver !== undefined, ...(receiverType !== undefined ? { receiverType } : {}), ...more };
+  return {
+    path: written.path,
+    position,
+    onValue: written.receiver !== undefined,
+    ...(receiverType !== undefined ? { receiverType } : {}),
+    ...(written.typeArgs !== undefined ? { typeArgs: written.typeArgs } : {}),
+    ...more,
+  };
 }
 
 /**
@@ -517,12 +563,14 @@ function typeReference(node: SyntaxNode, source: string): Written | null {
   let id: SyntaxNode | null = node;
   while (id && !NAME_NODES.has(id.type)) id = codeChildren(id)[0] ?? null;
   const path = id ? pathOf(id, source) : null;
-  return path ? { path: path.segments, at: path.last } : null;
+  if (!path) return null;
+  const typeArgs = typeArgumentCount(node);
+  return { path: path.segments, at: path.last, ...(typeArgs !== undefined ? { typeArgs } : {}) };
 }
 
 /** The parameters one argument group declares, as the tree writes them: `()` none, `(x: int, ?b: string)` two, `x` one. */
 function parametersOf(group: SyntaxNode, source: string): FsharpParameter[] {
-  if (group.type === 'const' && codeChildren(group)[0]?.type === 'unit') return [];
+  if (isUnit(group)) return [];
   const inner = group.type === 'paren_pattern' ? codeChildren(group)[0] : group;
   if (!inner) return [];
   return (inner.type === 'repeat_pattern' ? codeChildren(inner) : [inner]).map((item) => parameterOf(item, source, []));
@@ -546,6 +594,25 @@ function parameterOf(node: SyntaxNode, source: string, attributes: readonly stri
     optional,
     paramArray: hasAttribute(attributes, 'ParamArray'),
   };
+}
+
+/** The parameters one argument group of a signature has: `int * b: string` two, `unit` none. */
+function signatureParameters(group: SyntaxNode, source: string): FsharpParameter[] {
+  const specs = codeChildren(group).filter((c) => c.type === 'argument_spec');
+  const parameters = specs.map((spec): FsharpParameter => {
+    const label = childOfTypes(spec, 'argument_name_spec');
+    const name = label ? childOfTypes(label, 'identifier') : null;
+    const typeNode = codeChildren(spec).find(isTypeNode);
+    const type = typeNode ? writtenType(typeNode, source) : null;
+    return {
+      ...(name ? { name: getNodeText(name, source) } : {}),
+      ...(type ? { type } : {}),
+      optional: label !== null && hasToken(label, '?'),
+      paramArray: hasAttribute(attributeNames(childOfTypes(spec, 'attributes'), source), 'ParamArray'),
+    };
+  });
+  const only = parameters.length === 1 ? parameters[0]!.type : undefined;
+  return only?.kind === 'name' && only.name === 'unit' ? [] : parameters;
 }
 
 /** A union case's fields, as parameters of the case: `Tag of string`, `Pair of x: int * y: string`. */
@@ -665,8 +732,10 @@ function addTypeReferences(ctx: ExtractorContext, ownerId: string, root: SyntaxN
     // A type test's type (`:? Circle`) is an `atomic_type` around the name.
     if (n.type === 'simple_type' || n.type === 'generic_type' || (n.type === 'atomic_type' && codeChildren(n)[0]?.type === 'long_identifier')) {
       const ref = typeReference(n, ctx.source);
-      const key = ref?.path.join('.');
-      if (ref && key && !(ref.path.length === 1 && FSHARP_CORE_ABBREVIATIONS.has(key)) && !seen.has(key)) {
+      const name = ref?.path.join('.');
+      // `Id` and `Id<int>` are two types.
+      const key = `${name}/${ref?.typeArgs}`;
+      if (ref && name && !(ref.path.length === 1 && FSHARP_CORE_ABBREVIATIONS.has(name)) && !seen.has(key)) {
         seen.add(key);
         addReference(ctx, ownerId, ref.at, referenceOf(ref, 'type'), 'references');
       }
@@ -854,9 +923,10 @@ function visitBodyExpressions(children: readonly SyntaxNode[], ctx: ExtractorCon
 /**
  * Handle a `member_defn` (wraps `method_or_prop_defn` or `member_signature`).
  * The node is created in the current scope, so the caller must have pushed the
- * owning class/union.
+ * owning class/union. `explicit` is a member of an `interface I with`: F# reaches
+ * it through `I` alone, never through the type (`(x :> I).M`, not `x.M`).
  */
-function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext): void {
+function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, explicit = false): void {
   const { source } = ctx;
   // `member private this.X` — the access modifier is a sibling ahead of the definition.
   const inner = node.namedChildren.find((c) => c.type !== 'access_modifier' && c.type !== 'attributes');
@@ -901,7 +971,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext): void {
     }
     const body = children.find((c) => !(nameNode?.equals(c) || isArg(c) || isTypeNode(c)));
 
-    const keywords = keywordsOf(node);
+    const keywords = [...keywordsOf(node), ...(explicit ? ['explicit'] : [])];
     const access = accessOf(node, source);
     // `member this.Area = ...` has no argument list: it is read, not called.
     const isProperty = childOfTypes(inner, 'property_accessor') !== null || argNodes.length === 0;
@@ -966,7 +1036,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext): void {
     const name = inner.childForFieldName('method') ?? inner.namedChild(inner.namedChildren.length - 1);
     const symbolName = name ? txt(name, source) : '';
     if (!symbolName) return;
-    const keywords = keywordsOf(node);
+    const keywords = [...keywordsOf(node), ...(explicit ? ['explicit'] : [])];
     const access = accessOf(node, source);
     const annotation = node.namedChildren.find((c) => isTypeNode(c));
     const result = annotation ? typePath(annotation, source) : expressionType(node.namedChildren.find((c, i) => i > 0 && !isTypeNode(c)) ?? null, source);
@@ -974,6 +1044,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext): void {
       isStatic: keywords.includes('static') || undefined,
       isExported: access !== 'private',
       ...(access ? { visibility: access } : {}),
+      ...(explicit ? { decorators: keywords } : {}),
       ...(result ? { returnType: result } : {}),
     });
     if (propNode) {
@@ -1014,6 +1085,8 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext): void {
       ...(abstractResult ? { returnType: abstractResult } : {}),
     });
     if (abstractNode && curried) addTypeReferences(ctx, abstractNode.id, curried);
+    const group = curried ? childOfTypes(curried, 'arguments_spec') : null;
+    if (abstractNode && isMethod && group && !group.hasError) recordParameters(node, abstractNode.id, signatureParameters(group, source));
   }
 }
 
@@ -1109,6 +1182,11 @@ function handleTypeDefn(
     default:
       kind = isInterface ? 'interface' : isStructKeyword ? 'struct' : 'class';
   }
+  // `type Nanos = int64` reads as a union of one case; no case starts with a small letter, so it names a type.
+  const cases = childOfTypes(defnNode, 'union_type_cases');
+  const named = cases && codeChildren(cases).length === 1 && !hasToken(cases, '|') ? codeChildren(codeChildren(cases)[0]!) : [];
+  const abbreviates = named.length === 1 && /^\p{Ll}/u.test(txt(named[0]!, source));
+  if (abbreviates) kind = 'type_alias';
 
   const access = typeNameNode ? accessOf(typeNameNode, source) : undefined;
   const decorators = [...attributeList];
@@ -1129,13 +1207,15 @@ function handleTypeDefn(
 
   const typeNode = ctx.createNode(kind, typeName, positionNode, extra);
   if (!typeNode) return true;
-  const typeParameters = typeNameNode ? dotnetTypeParameterCount(typeNameNode, source) : null;
+  const typeParameters = typeNameNode ? typeParameterCounts(typeNameNode, source) : null;
   if (typeParameters !== null) recordTypeParameters(defnNode, typeNode.id, typeParameters);
   ctx.pushScope(typeNode.id);
   if (constrArgs) addTypeReferences(ctx, typeNode.id, constrArgs);
 
   for (const child of defnNode.namedChildren) {
     if (child.type === 'type_name' || isTypeNode(child)) continue;
+
+    if (abbreviates && child.type === 'union_type_cases') continue;
 
     if (child.type === 'union_type_cases' || child.type === 'enum_type_cases') {
       for (const c of child.namedChildren) {
@@ -1220,7 +1300,7 @@ function visitTypeElement(c: SyntaxNode, ctx: ExtractorContext, typeId: string):
       const iface = c.namedChildren.find((cc) => isTypeNode(cc));
       if (iface) addTypeRef(ctx, typeId, iface, 'implements');
       for (const member of c.namedChildren) {
-        if (member.type === 'member_defn') handleMemberDefn(member, ctx);
+        if (member.type === 'member_defn') handleMemberDefn(member, ctx, true);
       }
       return;
     }
@@ -1395,7 +1475,10 @@ export const fsharpExtractor: LanguageExtractor = {
     if (node.type === 'application_expression') {
       const call = callOf(node, source);
       if (!call) return undefined;
-      const site = referenceOf(call.written, 'call', { args: call.args });
+      // `new Event<int>()` builds a type: a union case of the name is not what it means.
+      const around = parentOf(node);
+      const built = around?.type === 'prefixed_expression' && hasToken(around, 'new');
+      const site = referenceOf(call.written, built ? 'type' : 'call', { ...(built ? { typeArgs: call.written.typeArgs ?? 0 } : {}), args: call.args });
       recordSite(call.written.at, 'calls', site);
       return { name: referenceName(site), at: call.written.at };
     }
@@ -1413,7 +1496,7 @@ export const fsharpExtractor: LanguageExtractor = {
       const [fn, ...args] = codeChildren(node);
       const written = fn && (NAME_NODES.has(fn.type) || fn.type === 'dot_expression') ? writtenReference(fn, source) : null;
       if (!written) return undefined;
-      const site = referenceOf(written, 'call', { args: args[0] ? callArguments(args[0], source) : [] });
+      const site = referenceOf(written, 'type', { typeArgs: written.typeArgs ?? 0, args: args[0] ? callArguments(args[0], source) : [] });
       recordSite(written.at, 'calls', site);
       return { name: referenceName(site), at: written.at };
     }
@@ -1595,7 +1678,7 @@ export const fsharpExtractor: LanguageExtractor = {
       const exName = nameNode ? txt(nameNode, source) : '';
       if (!exName) return false;
       const exception = ctx.createNode('class', exName, node, { isExported: true });
-      if (exception) recordTypeParameters(node, exception.id, 0);
+      if (exception) recordTypeParameters(node, exception.id, { count: 0, declared: 0 });
       return true;
     }
 
