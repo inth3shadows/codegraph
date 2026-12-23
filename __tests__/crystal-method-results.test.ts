@@ -30,10 +30,10 @@ async function index(files: Record<string, string>): Promise<{ cg: CodeGraph; ro
   return { cg, root };
 }
 
-/** What the top level of `file` calls named `go`. */
+/** What the code of `file` calls named `go`. */
 function goes(cg: CodeGraph, file: string): string[] {
-  const from = cg.getNodesByKind('file').find((n) => n.filePath === file)!;
-  return cg.getCallees(from.id).filter((c) => c.edge.kind === 'calls' && c.node.name === 'go').map((c) => c.node.qualifiedName).sort();
+  return (['file', 'method', 'function'] as const).flatMap((k) => cg.getNodesByKind(k)).filter((n) => n.filePath === file)
+    .flatMap((n) => cg.getCallees(n.id)).filter((c) => c.edge.kind === 'calls' && c.node.name === 'go').map((c) => c.node.qualifiedName).sort();
 }
 
 function close(cg: CodeGraph, root: string): void {
@@ -293,6 +293,142 @@ module App
 end
 App.conf.go` },
   'a constant set to another, or to a class': { runs: 'A::go', links: null, code: conf('Z', 'X = A.new\n  Z = X') },
+  'a new written on the class from outside': { runs: 'B::go', links: null, code: `class C
+  def go
+  end
+end
+def C.new
+  B.new
+end
+${conf('X', 'X = C.new')}` },
+  'a new written on the class inside another type': { runs: 'B::go', links: null, code: `class C
+  def go
+  end
+end
+module Oth
+  def C.new
+    B.new
+  end
+end
+${conf('X', 'X = C.new')}` },
+  'a new in an opening written from the top, class ::C': { runs: 'B::go', links: null, code: `class C
+  def go
+  end
+end
+module Oth
+  class ::C
+    def self.new
+      B.new
+    end
+  end
+end
+${conf('X', 'X = C.new')}` },
+  'the method written again from outside': { runs: 'B::go', links: null, code: `${conf('X').replace('\nApp.conf.go', '')}
+def App.conf
+  App::Y
+end
+App.conf.go` },
+  'the method written again in module ::App': { runs: 'B::go', links: null, code: `${conf('X').replace('\nApp.conf.go', '')}
+module Oth
+  module ::App
+    def self.conf
+      Y
+    end
+  end
+end
+App.conf.go` },
+  'a method written on another type': { runs: 'A::go', links: null, code: `class Oth
+end
+class Base
+  X = A.new
+  Y = B.new
+  def self.conf
+    X
+  end
+end
+class Sub < Base
+  Y = B.new
+  def Oth.conf
+    Y
+  end
+end
+Sub.conf.go` },
+  'a macro new from an included module': { runs: 'B::go', links: null, code: `module M
+  macro new
+    B.new
+  end
+end
+class C
+  include M
+  def go
+  end
+end
+${conf('X', 'X = C.new')}` },
+  'a bare new, beside the program\'s': { runs: 'B::go', links: null, code: `macro new
+  B.new
+end
+class C
+  ONE = new
+  def go
+  end
+  def self.conf
+    ONE
+  end
+end
+C.conf.go` },
+  '::new, the program\'s': { runs: 'B::go', links: null, code: `def new
+  B.new
+end
+class C
+  ONE = ::new
+  def go
+  end
+  def self.conf
+    ONE
+  end
+end
+C.conf.go` },
+  'a superclass that is not in the index': { runs: 'unknown', links: null, code: `class C < Shard::Base
+  def go
+  end
+end
+${conf('X', 'X = C.new')}` },
+  'a superclass that the enclosing scope inherits': { runs: 'B::go', links: null, code: `class Par
+  class Base
+    def self.new
+      B.new
+    end
+  end
+end
+class Outer < Par
+  class C < Base
+    def go
+    end
+  end
+  X = C.new
+  def self.conf
+    X
+  end
+end
+Outer.conf.go` },
+  'a method that returns Nil, whatever its body is': { runs: 'Nil::go', links: null, code: conf('X').replace('self.conf', 'self.conf : Nil') },
+  'an enum member that hides the type': { runs: 'B::go', links: null, code: `class Red
+  X = A.new
+  def self.conf
+    X
+  end
+end
+enum Color
+  Red
+  Blue
+  def conf
+    B.new
+  end
+  def t
+    Red.conf.go
+  end
+end
+Color::Red.t` },
   'a call on what new made': { runs: 'A::go', links: null, code: conf('X', 'X = A.new.tap { }') },
 };
 
@@ -309,10 +445,39 @@ describe('Crystal: a call on what a class method returns (fork #51)', () => {
 
   it.each(Object.entries(SILENT))('stays silent for %s', async (_name, { code }) => {
     // The plain form beside it links, so silence isn't the rule being off.
-    const { cg, root } = await index({ 'main.cr': `${TWO}${code}\n`, 'ok.cr': 'class Plain\n  def go\n  end\n  ONE = new\n  def self.one\n    ONE\n  end\nend\nPlain.one.go\n' });
+    const { cg, root } = await index({ 'main.cr': `${TWO}${code}\n`, 'ok.cr': 'class Plain\n  def go\n  end\n  ONE = Plain.new\n  def self.one\n    ONE\n  end\nend\nPlain.one.go\n' });
     try {
       expect(goes(cg, 'main.cr')).toEqual([]);
       expect(goes(cg, 'ok.cr')).toEqual(['Plain::go']);
+    } finally {
+      close(cg, root);
+    }
+  });
+
+  // Several files, where the compiler's answer hangs on which is loaded, or on whose private class it is.
+  const PRIVATE = 'private class Impl\n  def go\n  end\nend\n';
+  it.each(Object.entries({
+    'a private class and its namesake in another file': {
+      'a.cr': PRIVATE, 'app.cr': `${PRIVATE}module App\n  I = Impl.new\n  def self.conf\n    I\n  end\nend\n`,
+    },
+    'a type two files each mix in': {
+      'ab.cr': TWO, 'mix.cr': 'module M1\n  class Conf\n    X = A.new\n  end\nend\nmodule M2\n  class Conf\n    X = B.new\n  end\nend\n',
+      'one.cr': 'module App\n  include M1\nend\n', 'two.cr': 'module App\n  include M2\nend\n',
+      'app.cr': 'module App\n  def self.conf\n    Conf::X\n  end\nend\n',
+    },
+  }))('stays silent for %s', async (_name, files) => {
+    const { cg, root } = await index({ ...files as Record<string, string>, 'x.cr': 'App.conf.go\n' });
+    try {
+      expect(goes(cg, 'x.cr')).toEqual([]);
+    } finally {
+      close(cg, root);
+    }
+  });
+
+  it('links a private class one file has, and a def written on the type it sits in', async () => {
+    const { cg, root } = await index({ 'app.cr': `${PRIVATE}module App\n  I = Impl.new\n  def App.conf\n    I\n  end\nend\n`, 'x.cr': 'App.conf.go\n' });
+    try {
+      expect(goes(cg, 'x.cr')).toEqual(['Impl::go']);
     } finally {
       close(cg, root);
     }

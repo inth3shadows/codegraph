@@ -3626,7 +3626,7 @@ export default CodeGraph;
 const CRYSTAL_TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'module', 'enum']);
 /** The kinds of a Crystal declaration a call is resolved by (see CodeGraph.crystalDeclarations). */
 const CRYSTAL_DECLARATION_KINDS: ReadonlySet<string> = new Set([
-  ...CRYSTAL_TYPE_KINDS, 'type_alias', 'constant', 'field', 'property', 'method', 'function',
+  ...CRYSTAL_TYPE_KINDS, 'type_alias', 'enum_member', 'constant', 'field', 'property', 'method', 'function',
 ]);
 
 /** A removed path that could have held a Bash script: `.sh`, `.bash`, `.bats`, or a name with no extension (a shebang script). */

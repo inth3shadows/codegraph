@@ -70,6 +70,11 @@ interface Named {
   byOwner: Map<string, Def[]>;
   /** Whether a macro is among them. */
   macros: boolean;
+  /**
+   * The last names of the types whose defs `byOwner` has wrong: for a `def A::Foo.m`
+   * written in Bar, Foo, which lacks it, and Bar, which has it instead.
+   */
+  outside: Set<string>;
 }
 
 interface Memo {
@@ -79,6 +84,7 @@ interface Memo {
   answers: Map<string, Outcome>;
   included: Map<string, string[][]> | null;
   topLevel: Map<string, string[][]>;
+  makesItself: Map<string, boolean>;
 }
 
 const MEMOS = new WeakMap<ResolutionContext, Memo>();
@@ -87,7 +93,7 @@ function memoOf(context: ResolutionContext): Memo {
   let memo = MEMOS.get(context);
   if (!memo) {
     MEMOS.set(context, (memo = {
-      named: new Map(), orders: new Map(), ancestry: new Map(), answers: new Map(), included: null, topLevel: new Map(),
+      named: new Map(), orders: new Map(), ancestry: new Map(), answers: new Map(), included: null, topLevel: new Map(), makesItself: new Map(),
     }));
   }
   return memo;
@@ -119,17 +125,24 @@ export const CRYSTAL_BARE_NAME: CrystalCallShape = {
 const PROGRAM = '';
 const privateTo = (file: string): string => `private ${file}`;
 
+/** The last name of the type a def is written on, `Foo` of `def A::Foo.m`. */
+const WRITTEN_ON = /^(?:\w+\s+)*def\s+(?:::)?(?:[A-Z]\w*::)*([A-Z]\w*)\./;
+const lastName = (qn: string): string => (qn.includes('::') ? qn.slice(qn.lastIndexOf('::') + 2) : qn);
+
 /** The Crystal defs of the name, by the owner's qualified name, in the order of their files and lines. */
 function defsNamed(name: string, context: ResolutionContext): Named {
   return once(memoOf(context).named, name, () => {
     const byOwner = new Map<string, Def[]>();
     let macros = false;
+    const outside = new Set<string>();
     const nodes = context.getNodesByName(name)
       .filter((n) => n.language === 'crystal' && (n.kind === 'method' || n.kind === 'property' || n.kind === 'function'))
       .sort((a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : a.startLine - b.startLine || a.startColumn - b.startColumn));
     for (const node of nodes) {
       const cut = node.qualifiedName.lastIndexOf('::');
       let owner = cut < 0 ? PROGRAM : node.qualifiedName.slice(0, cut);
+      const writtenOn = WRITTEN_ON.exec(node.signature ?? '')?.[1];
+      if (writtenOn && writtenOn !== lastName(owner)) outside.add(writtenOn).add(lastName(owner));
       if (node.kind === 'function') {
         // `def Foo.m` at the top of a file is Foo's, and not the program's.
         if (node.isStatic === true) continue;
@@ -141,7 +154,7 @@ function defsNamed(name: string, context: ResolutionContext): Named {
       if (defs) defs.push(def);
       else byOwner.set(owner, [def]);
     }
-    return { byOwner, macros };
+    return { byOwner, macros, outside };
   });
 }
 
@@ -445,6 +458,36 @@ export function crystalMethodOf(
   }
   if (found === null || found === 'unknown') return null;
   return { owner: found.owner, nodes: found.defs.map((d) => d.node), node: chosen(found.defs, call, from) };
+}
+
+/**
+ * Whether the type `qn` may have a `def self.name` the lookup above doesn't
+ * find under it, or finds one that isn't its own: one written on it, or on a
+ * type it inherits from, elsewhere (`def Foo.m`), one it has written on another
+ * type, or one in an opening written from the top, `class ::Foo`.
+ */
+export function crystalWrittenOutside(name: string, qn: string, context: ResolutionContext, from: string): boolean {
+  const { outside } = defsNamed(name, context);
+  return ordersOf(qn, true, context, from)[0]!.some(({ owner }) =>
+    outside.has(lastName(owner)) || context.getNodesByName(`::${owner}`).some((n) => n.language === 'crystal'));
+}
+
+/**
+ * Whether `qn.new`, or a `bare` new in its body, can only make a `qn`: no owner
+ * asked has a `new`, a def or a macro, and all are in the index, as one that
+ * isn't may have it. A bare one is asked of the program as well.
+ */
+export function crystalMakesItself(qn: string, bare: boolean, context: ResolutionContext, from: string): boolean {
+  return once(memoOf(context).makesItself, `${rubyRunOf(from)}\0${bare ? 'bare' : ''}\0${qn}`, () => makesItself(qn, bare, context, from));
+}
+
+function makesItself(qn: string, bare: boolean, context: ResolutionContext, from: string): boolean {
+  if (crystalWrittenOutside('new', qn, context, from)) return false;
+  const { byOwner } = defsNamed('new', context);
+  const owners = new Set([...ordersOf(qn, true, context, from)[0]!.map((s) => s.owner), ...crystalAncestry(qn, context, from)]);
+  for (const owner of owners) if (byOwner.has(owner) || openingsOf(owner, context, from).length === 0) return false;
+  return !bare || ![...byOwner.keys()].some((owner) => owner === PROGRAM || owner.startsWith(privateTo(''))) &&
+    !topLevelOwners(context, from).some((mixed) => mixed.some((owner) => byOwner.has(owner)));
 }
 
 /** Whether any owner a call on `self` asks before the program has a def or macro of the name, fitting or not. */

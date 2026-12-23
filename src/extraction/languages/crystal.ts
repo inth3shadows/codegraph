@@ -548,11 +548,13 @@ export function crystalDefRecord(node: SyntaxNode): string[] | undefined {
 /**
  * The constant path a def returns when its body is that and nothing else. A
  * `rescue` or `else` returns something else as well; an `ensure` doesn't. The
- * type a def declares is not its result's: Crystal only checks it.
+ * type a def declares is not its result's, as Crystal only checks it, but for
+ * `Nil`, which discards the body's value.
  */
 function resultOf(def: SyntaxNode): string | null {
   const body = getChildByField(def, 'body');
   if (!body || getChildByField(def, 'rescue') || getChildByField(def, 'else')) return null;
+  if (def.childrenForFieldName('type').some((n) => n?.isNamed && /^(?:::)?(?:Nil|Void|NoReturn)$/.test(n.text))) return null;
   let only: SyntaxNode | null = null;
   for (const child of namedChildrenOf(body)) {
     if (child.type === 'comment') continue;
@@ -562,12 +564,12 @@ function resultOf(def: SyntaxNode): string | null {
   return constantPath(only);
 }
 
-/** The path of the class a constant's value makes, `A::Store` of `A::Store.new(1)`, '' for a bare `new`; null for any other value. */
+/** The path of the class a constant's value makes, `A::Store` of `A::Store.new(1)`, '' for a bare `new`; null for any other value, the program's `::new` too. */
 function madePath(value: SyntaxNode | null): string | null {
   if (value?.type === 'identifier') return value.text === 'new' ? '' : null;
   if (value?.type !== 'call' || getChildByField(value, 'method')?.text !== 'new') return null;
   const receiver = getChildByField(value, 'receiver');
-  return receiver ? constantPath(receiver) : '';
+  return receiver ? constantPath(receiver) : value.firstChild?.type === '::' ? null : '';
 }
 
 function takesOf(node: SyntaxNode, form: CrystalTakes['form']): CrystalTakes {

@@ -46,7 +46,7 @@ import { readCrystalTypeRecord, type CrystalTypeRecord } from '../extraction/cry
 import { readCrystalMade, readCrystalResult } from '../extraction/crystal-call-record';
 import { constantsNamed, CRYSTAL_CONSTANT_KINDS, innermostNamespace } from './ruby-constant-paths';
 import { isRubyDeclarationVisible, isRubySuiteFile, rubyRunOf } from './name-matcher';
-import { clearCrystalLookupMemos, CRYSTAL_BARE_NAME, crystalAncestry, crystalMethodOf, crystalShapeOf, crystalTypeNames, type CrystalSelf } from './crystal-lookup';
+import { clearCrystalLookupMemos, CRYSTAL_BARE_NAME, crystalAncestry, crystalMakesItself, crystalMethodOf, crystalShapeOf, crystalTypeNames, crystalWrittenOutside, type CrystalSelf } from './crystal-lookup';
 
 /** A method name as Crystal writes one, `save`, `ready?`, `flush!`, `name=`. */
 const METHOD = '[A-Za-z_]\\w*[?!=]?';
@@ -78,6 +78,14 @@ interface Declared {
 
 const IVAR_TYPES = new WeakMap<ResolutionContext, Map<string, Node | null>>();
 const RESULT_TYPES = new WeakMap<ResolutionContext, Map<string, Node | null>>();
+/** What a lookup of a type by its path found, each step of one read once: a type may be reopened as often as it has members. */
+interface PathMemo {
+  types: Map<string, Node | null>;
+  /** '' for nothing found. */
+  inside: Map<string, string | null>;
+  ofOneFile: Map<string, Node | null>;
+}
+const PATHS = new WeakMap<ResolutionContext, PathMemo>();
 const TYPE_RECORDS = new WeakMap<ResolutionContext, Map<string, CrystalTypeRecord>>();
 const TYPE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
 
@@ -86,6 +94,7 @@ export function clearCrystalReceiverMemos(context: ResolutionContext): void {
   clearCrystalLookupMemos(context);
   IVAR_TYPES.delete(context);
   RESULT_TYPES.delete(context);
+  PATHS.delete(context);
   TYPE_RECORDS.delete(context);
   TYPE_PARAMETERS.delete(context);
 }
@@ -217,32 +226,77 @@ function typeNamed(type: WrittenType, context: ResolutionContext): Node | null {
   return found;
 }
 
+/** What a constant path may name: an enum's member hides a type of its name in the enum. */
+const PATH_KINDS: ReadonlySet<string> = new Set([...CRYSTAL_CONSTANT_KINDS, 'enum_member']);
+
+/** What the project declares as the constant `qn`, for code in `from`. */
+function constantsAt(qn: string, from: string, context: ResolutionContext): Node[] {
+  return context.getNodesByQualifiedName(qn).filter((n) => n.language === 'crystal' && PATH_KINDS.has(n.kind) && isRubyDeclarationVisible(n, from));
+}
+
+/** The type `qn`; null when a top-level `private` one is its root and another file has one of that name, as the two are not one type. */
+function oneFilesType(qn: string, context: ResolutionContext): Node | null {
+  const root = qn.split('::')[0]!;
+  const memo = pathsOf(context).ofOneFile;
+  let first = memo.get(root);
+  if (first === undefined) {
+    const roots = typesNamed(root, context);
+    const split = roots.some((n) => n.visibility === 'private') && roots.some((n) => n.filePath !== roots[0]!.filePath);
+    memo.set(root, (first = split ? null : roots[0] ?? null));
+  }
+  return first && (qn === root ? first : typesNamed(qn, context)[0] ?? null);
+}
+
+function pathsOf(context: ResolutionContext): PathMemo {
+  let memo = PATHS.get(context);
+  if (!memo) PATHS.set(context, (memo = { types: new Map(), inside: new Map(), ofOneFile: new Map() }));
+  return memo;
+}
+
 /**
  * The type a path names for code in the type `scope` ('' for the top level),
  * found as Crystal finds it: its first name in each scope outward, in the
  * scope's own type and then that type's ancestors, and each name after it in
  * the type found and its ancestors. Null when that is no type the project
- * declares (an `alias`, a constant, a type parameter), or nothing.
+ * declares (an `alias`, a constant, a type parameter), or nothing, or when two
+ * ancestors have the name: which comes first may hang on which file loads first.
  */
 function typeAt(path: string, absolute: boolean, scope: string, from: string, context: ResolutionContext): Node | null {
+  const memo = pathsOf(context).types;
+  const key = `${rubyRunOf(from)}\0${absolute ? '::' : scope}\0${path}`;
+  let type = memo.get(key);
+  if (type === undefined) memo.set(key, (type = findType(path, absolute, scope, from, context)));
+  return type;
+}
+
+function findType(path: string, absolute: boolean, scope: string, from: string, context: ResolutionContext): Node | null {
   const [first, ...rest] = path.split('::') as [string, ...string[]];
   if (!absolute && typeParametersAround(scope, context).has(first)) return null;
-  /** The type `name` is in `owner` or an ancestor; null for a name that is something else, undefined for none. */
-  const inside = (owner: string, name: string): Node | null | undefined => {
-    for (const q of owner ? crystalAncestry(owner, context, from) : ['']) {
-      const found = context.getNodesByQualifiedName(q ? `${q}::${name}` : name).filter((n) =>
-        n.language === 'crystal' && CRYSTAL_CONSTANT_KINDS.has(n.kind) && isRubyDeclarationVisible(n, from));
-      if (found.length > 0) return found.find((n) => TYPE_KINDS.has(n.kind)) ?? null;
+  /** The qualified name of what `name` is in `owner` or an ancestor; null for two ancestors', undefined for none. */
+  const inside = (owner: string, name: string): string | null | undefined => {
+    const memo = pathsOf(context).inside;
+    const key = `${rubyRunOf(from)}\0${owner}\0${name}`;
+    let found = memo.get(key);
+    if (found === undefined) {
+      const seen = look(owner, name);
+      memo.set(key, (found = seen === undefined ? '' : seen));
     }
-    return undefined;
+    return found === '' ? undefined : found;
   };
-  let type: Node | null | undefined;
+  const look = (owner: string, name: string): string | null | undefined => {
+    if (!owner) return constantsAt(name, from, context).length > 0 ? name : undefined;
+    const [own, ...inherited] = [...crystalAncestry(owner, context, from)].map((q) => `${q}::${name}`)
+      .filter((q, i) => i === 0 || constantsAt(q, from, context).length > 0);
+    if (constantsAt(own!, from, context).length > 0) return own;
+    return inherited.length > 1 ? null : inherited[0];
+  };
+  let found: string | null | undefined;
   for (let q = absolute ? '' : scope; ; q = q.includes('::') ? q.slice(0, q.lastIndexOf('::')) : '') {
-    type = inside(q, first);
-    if (type !== undefined || !q) break;
+    found = inside(q, first);
+    if (found !== undefined || !q) break;
   }
-  for (const name of rest) type = type && inside(type.qualifiedName, name);
-  return type ?? null;
+  for (const name of rest) found = found && inside(found, name);
+  return found && constantsAt(found, from, context).every((n) => TYPE_KINDS.has(n.kind)) ? oneFilesType(found, context) : null;
 }
 
 /**
@@ -258,9 +312,9 @@ function resultType(owner: Node, name: string, from: string, context: Resolution
   let type = memo.get(key);
   if (type === undefined) {
     const found = crystalMethodOf(name, CRYSTAL_BARE_NAME, { type: owner.qualifiedName, onType: true }, false, context, from);
-    type = oneType((found?.nodes ?? []).map((def) => {
+    type = !found || crystalWrittenOutside(name, owner.qualifiedName, context, from) ? null : oneType(found.nodes.map((def) => {
       const path = readCrystalResult(def.typeParameters);
-      return path === null ? null : constantType(path, found!.owner, from, context);
+      return path === null ? null : constantType(path, found.owner, from, context);
     }));
     memo.set(key, type);
   }
@@ -271,7 +325,8 @@ function resultType(owner: Node, name: string, from: string, context: Resolution
  * The class the constant `path`, read in a def of the type `scope`, is made
  * from. The constant must be one the type it is read from declares itself,
  * `scope` for a bare `X`: an outer or inherited one may be shadowed by one that
- * macro code declares, which the index doesn't have.
+ * macro code declares, which the index doesn't have. And the class must be one
+ * whose `new` makes it.
  */
 function constantType(path: string, scope: string, from: string, context: ResolutionContext): Node | null {
   const absolute = path.startsWith('::');
@@ -279,17 +334,14 @@ function constantType(path: string, scope: string, from: string, context: Resolu
   const constant = names.pop()!;
   const owner = names.length > 0 ? typeAt(names.join('::'), absolute, scope, from, context)?.qualifiedName : absolute ? undefined : scope;
   if (!owner) return null;
-  return oneType(context.getNodesByQualifiedName(`${owner}::${constant}`)
-    .filter((n) => n.language === 'crystal' && CRYSTAL_CONSTANT_KINDS.has(n.kind) && isRubyDeclarationVisible(n, from))
-    .map((n) => {
-      const made = n.kind === 'constant' ? readCrystalMade(n.typeParameters) : null;
-      if (made === null) return null;
-      const type = made === '' ? typesNamed(owner, context)[0]
-        : typeAt(made.replace(/^::/, ''), made.startsWith('::'), owner, from, context);
-      // A `new` the type defines, inherits or extends may make anything.
-      return type && (type.kind === 'class' || type.kind === 'struct') &&
-        !crystalTypeNames('new', { type: type.qualifiedName, onType: true }, context, from) ? type : null;
-    }));
+  return oneType(constantsAt(`${owner}::${constant}`, from, context).map((n) => {
+    const made = n.kind === 'constant' ? readCrystalMade(n.typeParameters) : null;
+    if (made === null) return null;
+    const type = made === '' ? oneFilesType(owner, context)
+      : typeAt(made.replace(/^::/, ''), made.startsWith('::'), owner, from, context);
+    return type && (type.kind === 'class' || type.kind === 'struct') &&
+      crystalMakesItself(type.qualifiedName, made === '', context, from) ? type : null;
+  }));
 }
 
 /** The type all of them are; null for none, or when one is unknown or they differ. */
@@ -319,10 +371,10 @@ function typeParametersAround(qn: string, context: ResolutionContext): ReadonlyS
   if (!memo) TYPE_PARAMETERS.set(context, (memo = new Map()));
   const hit = memo.get(qn);
   if (hit) return hit;
-  const names = new Set<string>();
-  for (let q = qn; q; q = q.includes('::') ? q.slice(0, q.lastIndexOf('::')) : '') {
-    for (const decl of typesNamed(q, context)) for (const p of typeRecord(decl, context).parameters) names.add(p);
-  }
+  // Each namespace is read once, however many are written in it.
+  const around = qn.includes('::') ? typeParametersAround(qn.slice(0, qn.lastIndexOf('::')), context) : [];
+  const names = new Set<string>(around);
+  for (const decl of typesNamed(qn, context)) for (const p of typeRecord(decl, context).parameters) names.add(p);
   memo.set(qn, names);
   return names;
 }
