@@ -1,5 +1,5 @@
-// generate-csharp.mjs OUT SEED COUNT: random C# libraries with overloads (Lib.cs), each with an F# file that calls
-// them (Use.fs), for into-csharp.fsx and compare-csharp.mjs.
+// generate-csharp.mjs OUT SEED COUNT: random C# libraries with overloads (Lib.cs, Models.cs), each with an F# file that
+// calls them (Use.fs), for into-csharp.fsx and compare-csharp.mjs.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -17,14 +17,18 @@ const oneIn = (n) => below(n) === 0;
 const times = (n, make) => Array.from({ length: n }, (_, i) => make(i));
 
 const METHODS = ['Make', 'Run', 'Load', 'Save', 'Go'];
+/** Classes outside the library that one of it may extend, with methods of theirs it may overload. */
+const OUTSIDE = { 'System.Collections.ArrayList': ['Add', 'Remove', 'IndexOf'], 'System.IO.StringWriter': ['Write', 'WriteLine', 'Close'], 'List<int>': ['Add', 'Remove', 'Clear'] };
 /** C# parameter types, each with an F# argument of it; the first six are the common ones. */
 const ARGUMENTS = {
   int: '1', string: '"a"', double: '1.5', bool: 'true', object: '(obj ())', long: '2L',
   'int[]': '[|1|]', 'string?': '"a"', 'System.DateTime': 'System.DateTime.Now', 'List<int>': '(ResizeArray<int>())',
   'List<string>': '(ResizeArray<string>())', 'int?': '(System.Nullable 1)', 'System.Func<int, int>': '(fun x -> x + 1)',
-  'System.Action': '(fun () -> ())', Repo: '(Repo())', byte: '1uy', float: '1.5f', decimal: '1.5m', char: "'c'",
+  'System.Action': '(fun () -> ())', Repo: '(Repo())', Item: '(Shop.Models.Item())', Row: '(Shop.Models.Row())', Key: '(Shop.Models.Key())', Line: '(Shop.Models.Row())', byte: '1uy', float: '1.5f', decimal: '1.5m', char: "'c'",
 };
 const TYPES = Object.keys(ARGUMENTS);
+/** What `Item` is handed where `Repo` has a class of that name inside. */
+const NESTED = '(Repo.Item())';
 const DEFAULTS = { int: '1', string: '"a"', double: '1.5', bool: 'true' };
 
 /** One parameter: as C# writes it, its type in a signature, the F# argument for it, and whether a call may leave it out. */
@@ -51,11 +55,11 @@ function parameterList(generic) {
 }
 
 /** A class, as C# lines; each method is added to `declared`, for calls to aim at. */
-function classLines(declared, name, { base, generic = false } = {}) {
+function classLines(declared, name, { base, generic = false } = {}, hidden) {
   const lines = [`  public ${oneIn(6) ? 'partial ' : ''}class ${name}${generic ? '<T>' : ''}${base ? ` : ${base}` : ''} {`];
   const seen = new Set();
   times(2 + below(6), () => {
-    const [method, isStatic, parameters] = [pick(METHODS), oneIn(3), parameterList(generic)];
+    const [method, isStatic, parameters] = [pick(base in OUTSIDE && oneIn(2) ? OUTSIDE[base] : METHODS), oneIn(3), parameterList(generic)];
     const typeParameters = oneIn(4) ? pick([['U'], ['U', 'V']]) : [];
     const signature = `${method}\`${typeParameters.length}(${parameters.map((p) => p.key)})`;
     if (seen.has(signature)) return;
@@ -64,9 +68,12 @@ function classLines(declared, name, { base, generic = false } = {}) {
     if (oneIn(8)) lines.push(`    // ${method}(int fake) {`);
     if (oneIn(10)) lines.push('    [Obsolete("a, (b")]');
     const written = `${method}${typeParameters.length > 0 ? `<${typeParameters.join(', ')}>` : ''}(${parameters.map((p) => p.text).join(oneIn(6) ? ',\n        ' : ', ')})`;
-    lines.push(`    public ${isStatic ? 'static ' : ''}int ${written} { ${parameters.filter((p) => p.out).map((p) => `${p.name} = 0; `).join('')}return 1; }`);
+    // `private new int Go(int a)`: F# goes on to the base's.
+    const access = oneIn(8) ? pick(hidden) : 'public';
+    lines.push(`    ${access} ${oneIn(8) ? 'new ' : ''}${isStatic ? 'static ' : ''}int ${written} { ${parameters.filter((p) => p.out).map((p) => `${p.name} = 0; `).join('')}return 1; }`);
     declared.push({ type: name, generic, method, isStatic, parameters, typeArguments: ['', '<int>', '<int, string>'][typeParameters.length] });
   });
+  if (name === 'Repo' && ARGUMENTS.Item === NESTED) lines.push('    public class Item { }');
   lines.push(`    public ${name}() { }`, '  }');
   return lines;
 }
@@ -85,18 +92,33 @@ function call(aim, classes, namespace) {
 
 times(Number(count), (i) => {
   const namespace = pick(['Shop', 'Shop.Core']);
+  ARGUMENTS.Item = oneIn(4) ? NESTED : '(Shop.Models.Item())';
   const classes = [{ name: 'Repo' }];
   if (oneIn(2)) classes.push({ name: 'Log', base: 'Repo' });
   if (oneIn(3)) classes.push({ name: 'Box', base: oneIn(2) ? 'Repo' : undefined, generic: true });
+  if (oneIn(3)) classes.push({ name: 'Box', base: oneIn(2) ? 'Repo' : undefined });
+  if (oneIn(3)) classes.push({ name: 'Tin', base: pick(['Box', 'Box<int>', ...Object.keys(OUTSIDE)].filter((b) => b in OUTSIDE || classes.some((c) => c.name === 'Box' && !c.generic === !b.endsWith('>')))) });
   if (oneIn(3)) classes.push({ name: 'Tool', base: classes.some((c) => c.name === 'Log') ? 'Log' : undefined });
   const declared = [];
-  const library = classes.flatMap((c) => classLines(declared, c.name, c));
+  const hidden = ['private', 'protected', 'internal', 'private protected'];
+  const library = classes.flatMap((c) => classLines(declared, c.name, c, hidden));
+  if (oneIn(2)) library.push('  public interface IGo { int Go(int a); int Save(string a); }', '  public class Own : Repo, IGo {', '    int IGo.Go(int a) { return 1; }', '    int IGo.Save(string a) { return 1; }', '  }');
+  // Methods a class outside them adds, in C#'s way, to one of the names they have.
+  if (oneIn(2)) {
+    const [method, type] = [pick(METHODS), pick(classes.filter((c) => !c.generic)).name];
+    library.push('  public static class More {', ...['int', 'string', 'object'].filter(() => oneIn(2)).map((t) => `    public static int ${method}(this ${type} x, ${t} a) { return 1; }`), '  }');
+  }
+  const own = library.some((l) => l.includes('class Own')) ? classes.concat({ name: 'Own' }) : classes;
+  // `namespace Shop;` or a block; the converting type now and then converts from what a call hands it.
+  const [opens, closes] = oneIn(2) ? [`namespace ${namespace};`, ''] : [`namespace ${namespace} {`, '}'];
+  const conversion = oneIn(2) ? ` public static implicit operator Key(${pick(['int', 'string', 'Item'])} x) { return new Key(); }` : '';
   const dir = path.join(out, `c${seed}_${String(i).padStart(4, '0')}`);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'Lib.cs'), [
-    'using System;', 'using System.Collections.Generic;', 'using System.Runtime.InteropServices;', `namespace ${namespace} {`, ...library, '}', '',
+    'using System;', 'using System.Collections.Generic;', 'using System.Runtime.InteropServices;', 'using Shop.Models;', 'using Line = Shop.Models.Row;', opens, ...library, closes, '',
   ].join('\n'));
+  fs.writeFileSync(path.join(dir, 'Models.cs'), `namespace Shop.Models;\npublic class Item { }\npublic class Row${oneIn(2) ? ' : Item' : ''} { }\npublic class Key {${conversion} }\n`);
   fs.writeFileSync(path.join(dir, 'Use.fs'), [
-    'module App.Use', `open ${namespace}`, 'open System.Collections.Generic', ...times(40, (n) => `let f${n} ${call(pick(declared), classes, namespace)}`), '',
+    'module App.Use', `open ${namespace}`, 'open System.Collections.Generic', ...times(40, (n) => `let f${n} ${call(pick(declared), own, namespace)}`), '',
   ].join('\n'));
 });

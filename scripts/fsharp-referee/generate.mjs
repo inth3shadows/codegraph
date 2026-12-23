@@ -168,6 +168,13 @@ function membersLibrary() {
   lines.push('type Mid() =', '    inherit Base()', ...indent(overloads(), 4));
   if (oneIn(3)) lines.push('    interface IGo with', '        member _.Go(x) = x', '        member _.Zed(x) = 1');
   lines.push('type Low() =', '    inherit Mid()', ...indent(overloads(), 4));
+  // Methods a type of its own adds in C#'s way.
+  if (oneIn(3)) {
+    const [member, type] = [pick(MEMBERS), pick(['Base', 'Mid', 'Low'])];
+    const taken = ['int', 'string', 'obj'].filter(() => oneIn(2));
+    const extension = '[<System.Runtime.CompilerServices.Extension>]';
+    if (taken.length > 0) lines.push(extension, 'type More =', ...taken.flatMap((t) => [`    ${extension}`, `    static member ${member}(x: ${type}, a: ${t}) = 1`]));
+  }
   for (const module of ['E1', 'E2']) {
     if (oneIn(3)) lines.push('[<AutoOpen>]');
     lines.push(`module ${module} =`);
@@ -233,6 +240,8 @@ function scopesUse() {
 
 /** Parameter types, each with an argument of it. */
 const HANDED = {
+  // A project's types with .NET's names.
+  Unit: ['Meter', 'Unit.Foot'], Single: ['{ S = 1 }'], float32: ['1.5f'],
   int: ['1', 'n'], string: ['"a"', 's'], int64: ['1L'], obj: ['(box 1)'], float: ['1.0'], 'float<m>': ['1.0<m>', 'len'],
   'Box<int>': ['(Box<int>())', 'bi'], 'Box<string>': ['(Box<string>())'], 'seq<int>': ['[1]', '[|1|]'], 'int list': ['[1]'],
   Pair: ['(1, "a")', 'pair'], Nothing: ['()'], IGo: ['(Low() :> IGo)', 'go'], Mid: ['(Mid())', '(Low())'], "'b": ['1', '"a"'],
@@ -253,11 +262,11 @@ function handedParameters(types, virtual) {
 }
 
 /** The methods of `type`; each is added to `declared`, for calls to aim at. */
-function handedMembers(declared, type, result, { statics = true, own = false } = {}) {
+function handedMembers(declared, type, result, { statics = true, own = false, names = MEMBERS } = {}) {
   const seen = new Set();
   const lines = [];
   times(2 + below(3), () => {
-    const name = pick(MEMBERS);
+    const name = pick(names);
     const types = times(oneIn(6) ? 0 : 1 + below(2), () => (own && oneIn(3) ? "'T" : pick(HANDED_TYPES)));
     const generic = oneIn(6) ? pick(["<'U>", "<'U, 'V>"]) : '';
     if (seen.has(`${name}${generic}(${types})`)) return;
@@ -271,7 +280,7 @@ function handedMembers(declared, type, result, { statics = true, own = false } =
 }
 
 function callsLibrary(declared) {
-  const lines = ['namespace Shop', 'open System', 'open System.Runtime.InteropServices', '[<Measure>] type m', 'type Pair = int * string', 'type Nothing = unit', "type Box<'T>() =", '    member val Size = 0 with get, set', 'type IGo =', '    abstract Zed: string -> int'];
+  const lines = ['namespace Shop', 'open System', 'open System.Runtime.InteropServices', '[<Measure>] type m', 'type Pair = int * string', 'type Nothing = unit', 'type Unit = Meter | Foot', 'type Single = { S: int }', "type Box<'T>() =", '    member val Size = 0 with get, set', 'type IGo =', '    abstract Zed: string -> int'];
   const slots = new Map();
   times(1 + below(3), () => {
     const types = times(1 + below(2), () => pick(HANDED_TYPES.filter((t) => t !== "'b" && t !== 'Mid' && t !== 'IGo')));
@@ -290,6 +299,8 @@ function callsLibrary(declared) {
   lines.push('type Mid() =', '    member val Size = 0 with get, set', ...indent(mid, 4), ...(oneIn(2) ? ['    interface IGo with', '        member _.Zed(x) = 1'] : []));
   lines.push('type Low() =', '    inherit Mid()', ...indent(handedMembers(declared, 'Low', 'Low'), 4), ...(mid.some((l) => l.includes('IGo')) || oneIn(2) ? ['    interface IGo with', '        member _.Zed(x) = 1'] : []));
   lines.push("type Shelf<'T>() =", `    inherit ${pick(['Mid', 'Low'])}()`, ...indent(handedMembers(declared, 'Shelf<int>', 'Object', { own: true }), 4));
+  // What a type outside the project declares is not in the index.
+  if (oneIn(2)) lines.push('type Held() =', `    inherit ${pick(['System.IO.StringWriter', 'System.Collections.ArrayList', 'Mid'])}()`, ...indent(handedMembers(declared, 'Held', 'Object', { names: ['Write', 'WriteLine', 'Add', 'Close', 'Go'] }), 4));
   for (const module of ['E1', 'E2']) {
     if (oneIn(3)) lines.push('[<AutoOpen>]');
     lines.push(`module ${module} =`);

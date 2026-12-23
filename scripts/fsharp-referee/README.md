@@ -36,6 +36,10 @@ interface's own members named by the code that implements them are among them.
 
 A real project's packages are not there, so many of its lines are `rejected`.
 
+`compare-csharp.mjs` matches a link to the exact line and column of the C# declaration, so two
+overloads on one line are told apart. It names each library that doesn't compile: nothing in one of
+those is checked, and there should be none.
+
 **When it finds a wrong link,** cut the program down, add it to `__tests__/fsharp-members.test.ts`
 or `fsharp-scope.test.ts` with the compiler's answer as the expectation, and check the seeds again.
 If a wrong link has a shape `generate.mjs` never writes, add the shape there.
