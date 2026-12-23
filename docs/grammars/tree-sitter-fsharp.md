@@ -135,6 +135,11 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
   `'T` beside another type, `Box<int>` beside `Box<string>` or `obj`, `int list` beside `List<int>`,
   `seq<int>` beside `IEnumerable<int>`, a tuple, function or array beside anything, and two
   overloads written in both branches of an `#if`.
+- **A method declared twice counts as two overloads** where the index can't match the two: an
+  `abstract` and its `default`, or an override and what it overrides, with a parameter of the type's
+  own `'T`, `'T list` or `seq<'T>`, and the two halves of a C# `partial` method.
+- **Some arguments say too little to choose by**: one that sets a property of the result
+  (`f.Make(Source = "x")`), or `~~~a`.
 - **A type that extends one outside the project may have methods the index can't see.** For
   `type Log() = inherit TextWriter()`, `log.WriteLine x` links to `Log`'s own `WriteLine` only when
   every argument is of exactly the type it takes. The same goes for `Equals`, `ToString` and the
