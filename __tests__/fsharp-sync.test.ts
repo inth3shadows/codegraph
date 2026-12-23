@@ -10,6 +10,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
 import { ExtractionOrchestrator } from '../src/extraction';
+import { ReferenceResolver } from '../src/resolution';
 
 type Files = Record<string, string | null>;
 
@@ -408,5 +409,136 @@ describe('round 4: whatever an F# file declares that another file is resolved by
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('round 5: a sync ends where a full index does whatever file moved a name, and however the last one ended', () => {
+  const lib = `namespace Shop
+
+type Core() =
+    member _.Run(n: int) = n
+module Lib =
+    let make (n: int) = n
+`;
+  const app = {
+    'lib/Lib.fsproj': '<Project><ItemGroup><Compile Include="A.fs" /></ItemGroup></Project>',
+    'lib/A.fs': lib,
+    'app/App.csproj': '<Project><ItemGroup><ProjectReference Include="../lib/Lib.fsproj" /></ItemGroup></Project>',
+  };
+  const own = `namespace Own { public class Core { public int Run(int n) { return n; } } public static class Zed { public static int make(int n) { return n; } } }
+`;
+
+  it('SK5-4: an F# file under an extension codegraph.json maps', async () => {
+    const { synced, full } = await syncedAndFull(
+      {
+        'codegraph.json': '{"extensions":{".fsscript":"fsharp"}}',
+        'a.fsscript': 'namespace Shop\n[<AutoOpen>]\nmodule M =\n    let go x = x\n',
+        'use.fs': 'module App.Use\nopen Shop\nlet f () = go 1\nlet g () = M.go 1\n',
+      },
+      { 'a.fsscript': 'namespace Shop\nmodule M =\n    let go x = x\n' },
+    );
+    expect(synced).toEqual(full);
+    expect(synced.filter((e) => e.startsWith('calls'))).toEqual(['calls App.Use::g -> Shop::M::go']);
+  });
+
+  it('SK5-6: a base type written with type arguments it did not have', async () => {
+    const lib2 = (base: string): string => `namespace Shop
+type Base() =
+    member _.Save(n: int) = 1
+type Base<'a>() =
+    member _.Save(n: int) = 2
+type Repo() =
+    inherit ${base}()
+`;
+    const use = 'module App.Use\nopen Shop\nlet f (r: Repo) = r.Save(1)\n';
+    const root = tempRoot();
+    write(root, { 'A.fs': lib2('Base'), 'Use.fs': use });
+    const graph = await CodeGraph.init(root, { index: true });
+    graphs.push(graph);
+    const line = (): number[] => {
+      const f = graph.getNodesInFile('Use.fs').find((n) => n.name === 'f')!;
+      return graph.getOutgoingEdgesFrom([f.id]).filter((e) => e.kind === 'calls').map((e) => graph.getNode(e.target)!.startLine);
+    };
+    expect(line()).toEqual([3]);
+    write(root, { 'A.fs': lib2('Base<int>') });
+    await graph.sync();
+    expect(line()).toEqual([5]);
+  });
+
+  it('S1: a C# base type, field type, using or alias that starts to mean F#, and stops', async () => {
+    const use = (body: string): string => `namespace App { public class U { ${body} } }\n`;
+    const cases: Array<{ file: string; fsharp: string; csharp: string; use: string; edge: string }> = [
+      { file: 'app/Mid.cs', csharp: 'namespace App { public class Mid : Own.Core { } }\n', fsharp: 'namespace App { public class Mid : Shop.Core { } }\n',
+        use: use('public int F(Mid m) { return m.Run(1); }'), edge: 'calls App::U::F -> Shop::Core::Run' },
+      { file: 'app/Mid.cs', csharp: 'namespace App { public class Mid { } }\n', fsharp: 'namespace App { public class Mid : Shop.Core { } }\n',
+        use: use('public int F(Mid m) { return m.Run(1); }'), edge: 'calls App::U::F -> Shop::Core::Run' },
+      { file: 'app/Hold.cs', csharp: 'namespace App { public class Hold { public Own.Core It; } }\n', fsharp: 'namespace App { public class Hold { public Shop.Core It; } }\n',
+        use: use('public int F(Hold h) { return h.It.Run(1); }'), edge: 'calls App::U::F -> Shop::Core::Run' },
+      { file: 'app/Usings.cs', csharp: 'global using System;\n', fsharp: 'global using static Shop.Lib;\n',
+        use: use('public int F() { return make(1); }'), edge: 'calls App::U::F -> Shop::Lib::make' },
+      { file: 'app/Usings.cs', csharp: 'global using L = Own.Zed;\n', fsharp: 'global using L = Shop.Core;\n',
+        use: use('public object F() { return new L(); }'), edge: 'instantiates App::U::F -> Shop::Core' },
+    ];
+    for (const c of cases) {
+      const before = { ...app, 'app/Own.cs': own, 'app/Use.cs': c.use, [c.file]: c.csharp };
+      const to = await syncedAndFull(before, { [c.file]: c.fsharp });
+      expect(to.synced).toEqual(to.full);
+      expect(to.synced).toContain(c.edge);
+      const back = await syncedAndFull({ ...before, [c.file]: c.fsharp }, { [c.file]: c.csharp });
+      expect(back.synced).toEqual(back.full);
+      expect(back.synced).not.toContain(c.edge);
+    }
+  }, 60_000);
+
+  it('S1: a `using` in _Imports.razor, added and taken away', async () => {
+    const before = { ...app, 'app/_Imports.razor': '@using System\n', 'app/P.razor': '<p>@Lib.make(1)</p>\n@code { object x = new Core(); }\n' };
+    const shown = { 'app/_Imports.razor': '@using System\n@using Shop\n' };
+    const to = await syncedAndFull(before, shown);
+    expect(to.synced).toEqual(to.full);
+    expect(to.synced.some((e) => e.endsWith('-> Shop::Core'))).toBe(true);
+    const back = await syncedAndFull({ ...before, ...shown }, { 'app/_Imports.razor': '@using System\n' });
+    expect(back.synced).toEqual(back.full);
+    expect(back.synced.some((e) => e.endsWith('-> Shop::Core'))).toBe(false);
+  });
+
+  it('S1: a body edit of a C# file re-opens no other file', async () => {
+    const root = tempRoot();
+    const mid = (n: number): string => `namespace App { public class Mid : Shop.Core { public int Z() { return ${n}; } } }\n`;
+    write(root, { ...app, 'app/Mid.cs': mid(1), 'app/Use.cs': 'namespace App { public class U { public int F(Mid m) { return m.Run(1); } } }\n' });
+    const graph = await CodeGraph.init(root, { index: true });
+    graphs.push(graph);
+    const reopen = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage');
+    write(root, { 'app/Mid.cs': mid(2) });
+    await graph.sync();
+    expect(reopen.mock.calls.filter(([language]) => language === 'fsharp')).toEqual([]);
+    reopen.mockRestore();
+  });
+
+  it.each([
+    ['changed', { 'A.fs': 'namespace Shop\nmodule Core =\n    module M =\n        let go x = x\nmodule Other =\n    let go x = x\n' }],
+    ['added', { 'B.fs': 'module Shop.Late\nlet go x = x\n' }],
+    ['removed', { 'A.fs': null, 'C.fs': 'namespace Shop\nmodule Other =\n    let go x = x\n' }],
+  ])('O1: a sync that ends before it re-opened anything leaves the next one its work: a file %s', async (_what, edit: Files) => {
+    const before: Files = {
+      'A.fs': 'namespace Shop\nmodule Core =\n    [<AutoOpen>]\n    module M =\n        let go x = x\nmodule Other =\n    let go x = x\n',
+      'Use.fs': 'module App.Use\nopen Shop.Other\nopen Shop.Core\nopen Shop.Late\nlet f () = go 1\n',
+    };
+    const root = tempRoot();
+    write(root, before);
+    const first = await CodeGraph.init(root, { index: true });
+    const stopped = vi.spyOn(ReferenceResolver.prototype, 'runPostExtract').mockImplementationOnce(() => { throw new Error('stopped here'); });
+    write(root, edit);
+    await expect(first.sync()).rejects.toThrow('stopped here');
+    stopped.mockRestore();
+    first.close();
+    const graph = await CodeGraph.open(root);
+    graphs.push(graph);
+    await graph.sync();
+    const fresh = tempRoot();
+    write(fresh, { ...before, ...edit });
+    const full = await CodeGraph.init(fresh, { index: true });
+    graphs.push(full);
+    expect(edges(graph)).toEqual(edges(full));
+    expect(edges(graph).filter((e) => e.startsWith('calls'))).toHaveLength(1);
   });
 });

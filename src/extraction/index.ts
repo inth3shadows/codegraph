@@ -4009,6 +4009,18 @@ export class ExtractionOrchestrator {
   }
 
   /**
+   * Re-open the references of a language in `files`, resolved or parked, whose
+   * name as written `matches`. Returns how many.
+   */
+  resurrectReferencesWritten(language: Language, files: string[], matches: (name: string) => boolean): number {
+    const edges = this.queries.getResolutionEdgesFromFiles(language, files).filter((e) => {
+      const written = e.metadata?.refName;
+      return typeof written === 'string' && matches(written);
+    });
+    return this.reopenEdges(edges) + this.queries.requeueFailedReferencesWritten(language, new Set(files), matches);
+  }
+
+  /**
    * Re-open what importers bound from a Python package whose `__init__.py`
    * was edited: in each importing file, the edges and parked failures whose
    * reference starts with a name bound from that package (`N`, `N.run`,

@@ -59,6 +59,15 @@ export function fsprojCompileItems(xml: string): string[] {
   return [...groups.get('compilebefore')!, ...groups.get('compile')!, ...groups.get('compileafter')!];
 }
 
+/** A project file's compile items as patterns, with `/` separators: which files it compiles, a wildcard's too, less those its item excludes. */
+export function fsprojCompilePatterns(xml: string): Array<{ include: string[]; exclude: string[] }> {
+  const paths = (list: string | undefined): string[] =>
+    (list ?? '').split(';').map((i) => i.trim().replace(/\\/g, '/')).filter((i) => i !== '' && !i.includes('$('));
+  return msbuildElements(xml, COMPILE_ITEMS)
+    .map((element) => ({ include: paths(element.attributes.get('include')), exclude: paths(element.attributes.get('exclude')) }))
+    .filter((item) => item.include.length > 0);
+}
+
 /** A `<Using Include="X" [Static="true"] [Alias="A"] />` item: the `global using` directive it stands for. */
 export interface MsbuildUsing {
   /** The namespace or type `Include` names, by its full path: `Shop.Model`. */

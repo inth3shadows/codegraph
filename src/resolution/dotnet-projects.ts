@@ -10,7 +10,8 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { fsprojCompileItems, msbuildProjectReferences, msbuildRootNamespace, msbuildUsings, type MsbuildUsing } from './msbuild';
+import picomatch from 'picomatch';
+import { fsprojCompilePatterns, msbuildProjectReferences, msbuildRootNamespace, msbuildUsings, type MsbuildUsing } from './msbuild';
 import type { ResolutionContext } from './types';
 
 /** What an MSBuild project says about the names its C# and Razor files can write. */
@@ -28,8 +29,12 @@ export interface DotnetProject {
 interface ProjectIndex {
   /** By folder, project-relative. */
   projects: Map<string, DotnetProject>;
-  /** The `.fsproj` files whose compile items list each F# file. */
-  compiledBy: Map<string, Set<string>> | null;
+  /** The F# files each project file compiles. */
+  compiles: Map<string, ReadonlySet<string>>;
+  /** The F# files some `.fsproj` at or above an F# file compiles. */
+  compiled: ReadonlySet<string> | null;
+  /** The F# files the projects each project file references compile. */
+  seenFrom: Map<string, ReadonlySet<string>>;
   /** Each project file and those it references, directly or through another. */
   referenced: Map<string, ReadonlySet<string>>;
   /** Whether each project file's code sees any F# file. */
@@ -42,7 +47,7 @@ const INDEXES = new WeakMap<ResolutionContext, ProjectIndex>();
 
 function indexOf(context: ResolutionContext): ProjectIndex {
   let index = INDEXES.get(context);
-  if (!index) INDEXES.set(context, (index = { projects: new Map(), compiledBy: null, referenced: new Map(), seesFsharp: new Map(), texts: new Map() }));
+  if (!index) INDEXES.set(context, (index = { projects: new Map(), compiles: new Map(), compiled: null, seenFrom: new Map(), referenced: new Map(), seesFsharp: new Map(), texts: new Map() }));
   return index;
 }
 
@@ -121,31 +126,47 @@ export function razorRootNamespace(dir: string, context: ResolutionContext): str
   return [project.rootNamespace, ...folders].filter((p) => p !== '').join('.');
 }
 
-/** The `.fsproj` files in the folders at and above each F# file, and the F# files each compiles. */
-function compiledBy(context: ResolutionContext): Map<string, Set<string>> {
+/** The indexed F# files `project` compiles: those its items list, and those a wildcard of them reaches. */
+function filesCompiledBy(project: string, context: ResolutionContext): ReadonlySet<string> {
   const index = indexOf(context);
-  if (index.compiledBy) return index.compiledBy;
-  const byFile = new Map<string, Set<string>>();
+  const cached = index.compiles.get(project);
+  if (cached) return cached;
+  const out = new Set<string>();
+  const dir = dirOf(project);
+  const fromRoot = (item: string): string => path.posix.normalize(joinRelative(dir, item));
+  for (const { include, exclude } of fsprojCompilePatterns(projectText(project, context))) {
+    const excluded = exclude.length > 0 ? picomatch(exclude.map(fromRoot), { nocase: true, dot: true, noextglob: true, nobrace: true, nobracket: true }) : null;
+    for (const item of include.map(fromRoot)) {
+      if (!/[*?]/.test(item)) {
+        if (!excluded?.(item)) out.add(item);
+        continue;
+      }
+      const reaches = picomatch(item, { nocase: true, dot: true, noextglob: true, nobrace: true, nobracket: true });
+      for (const file of context.getFilePathsOfLanguage?.('fsharp') ?? []) if (reaches(file) && !excluded?.(file)) out.add(file);
+    }
+  }
+  index.compiles.set(project, out);
+  return out;
+}
+
+/** The F# files compiled by some `.fsproj` in the folders at and above the F# files. */
+function compiledFiles(context: ResolutionContext): ReadonlySet<string> {
+  const index = indexOf(context);
+  if (index.compiled) return index.compiled;
+  const compiled = new Set<string>();
   const root = context.getProjectRoot();
   const seenDirs = new Set<string>();
   for (const file of context.getFilePathsOfLanguage?.('fsharp') ?? []) {
     for (let dir = dirOf(file); !seenDirs.has(dir); dir = parentDir(dir)) {
       seenDirs.add(dir);
       for (const entry of listDir(root, dir)) {
-        if (!/\.fsproj$/i.test(entry)) continue;
-        const project = joinRelative(dir, entry);
-        for (const item of fsprojCompileItems(projectText(project, context))) {
-          const listed = path.posix.normalize(joinRelative(dir, item));
-          let owners = byFile.get(listed);
-          if (!owners) byFile.set(listed, (owners = new Set()));
-          owners.add(project);
-        }
+        if (/\.fsproj$/i.test(entry)) for (const listed of filesCompiledBy(joinRelative(dir, entry), context)) compiled.add(listed);
       }
       if (dir === '') break;
     }
   }
-  index.compiledBy = byFile;
-  return byFile;
+  index.compiled = compiled;
+  return compiled;
 }
 
 /** Project file `project` and every project it references, directly or through a referenced one. */
@@ -167,21 +188,44 @@ function referencedFrom(project: string, context: ResolutionContext): ReadonlySe
   return seen;
 }
 
+/** The F# files compiled by a project that `project` references. */
+function filesSeenFrom(project: string, context: ResolutionContext): ReadonlySet<string> {
+  const index = indexOf(context);
+  const cached = index.seenFrom.get(project);
+  if (cached) return cached;
+  const seen = new Set<string>();
+  for (const referenced of referencedFrom(project, context)) {
+    if (/\.fsproj$/i.test(referenced)) for (const file of filesCompiledBy(referenced, context)) seen.add(file);
+  }
+  index.seenFrom.set(project, seen);
+  return seen;
+}
+
 /**
  * Whether the C# or Razor code of file `from` can see what F# file `fsharpFile`
- * declares: its project references a project that compiles the file. Where
- * the code is in no project, or no project compiles the F# file, nothing says
- * which assemblies meet, and it can; a script no project compiles is in no
- * assembly at all.
+ * declares: its project references a project that compiles the file, wherever
+ * that one is. Where the code is in no project, or no project compiles the F#
+ * file, nothing says which assemblies meet, and it can; a script no project
+ * compiles is in no assembly at all.
  */
 export function isFsharpFileVisibleFrom(fsharpFile: string, from: string, context: ResolutionContext): boolean {
-  const project = dotnetProjectOf(dirOf(from), context).file;
-  if (project === null) return true;
-  const owners = compiledBy(context).get(fsharpFile);
-  if (!owners || owners.size === 0) return !/\.fsx$/i.test(fsharpFile);
-  const seen = referencedFrom(project, context);
-  for (const owner of owners) if (seen.has(owner)) return true;
-  return false;
+  return isVisibleFromProject(fsharpFile, dotnetProjectOf(dirOf(from), context).file, context);
+}
+
+function isVisibleFromProject(fsharpFile: string, project: string | null, context: ResolutionContext): boolean {
+  if (project !== null && filesSeenFrom(project, context).has(fsharpFile)) return true;
+  return compiledFiles(context).has(fsharpFile) ? project === null : !/\.fsx$/i.test(fsharpFile);
+}
+
+/** Those of the C# or Razor `files` whose code can see one of `fsharpFiles` (see `isFsharpFileVisibleFrom`). */
+export function filesSeeingFsharp(files: readonly string[], fsharpFiles: readonly string[], context: ResolutionContext): string[] {
+  const sees = new Map<string | null, boolean>();
+  return files.filter((file) => {
+    const project = dotnetProjectOf(dirOf(file), context).file;
+    let answer = sees.get(project);
+    if (answer === undefined) sees.set(project, (answer = fsharpFiles.some((f) => isVisibleFromProject(f, project, context))));
+    return answer;
+  });
 }
 
 /** Whether the C# or Razor code of file `from` can see any F# file at all: asked before a C# file is parsed to look one of its names up in F#. */
@@ -200,8 +244,8 @@ export function seesAnyFsharpFile(from: string, context: ResolutionContext): boo
 /**
  * The project files that decide what C# and Razor code sees of F#,
  * project-relative: the `.csproj` and `.props` files in the folders at and
- * above each C# and Razor file. The `.fsproj` files are F#'s own
- * (`fsharpConfigFiles`).
+ * above each C# and Razor file, and the projects those reference. The
+ * `.fsproj` files beside F# files are F#'s own (`fsharpConfigFiles`).
  */
 export function dotnetProjectFiles(context: ResolutionContext): string[] {
   const root = context.getProjectRoot();
@@ -215,5 +259,6 @@ export function dotnetProjectFiles(context: ResolutionContext): string[] {
       if (dir === '') break;
     }
   }
+  for (const project of [...out]) if (/\.csproj$/i.test(project)) for (const referenced of referencedFrom(project, context)) if (!referenced.startsWith('../')) out.add(referenced);
   return [...out];
 }

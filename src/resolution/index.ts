@@ -48,7 +48,7 @@ import { pythonSelfCallReaches } from './name-matcher';
 import { readFileFacts } from '../extraction/languages/fsharp-store';
 import { fsharpConfigFiles, fsharpDotnetNameList, fsharpNamesIn, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
 import { isDotnetLookupReady, matchDotnetReferenceInFsharp, mayMeanFsharp, prepareDotnetLookup } from './dotnet-lookup';
-import { dotnetProjectFiles, isFsharpFileVisibleFrom } from './dotnet-projects';
+import { dotnetProjectFiles, filesSeeingFsharp } from './dotnet-projects';
 import { msbuildDigestText, msbuildUsings } from './msbuild';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
@@ -489,6 +489,19 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }
   return languages;
+}
+
+/** What an F#, C# or Razor file declares that names elsewhere are resolved by (see `dotnetDeclarationsOf`). */
+export interface DotnetDeclarations {
+  /** Null for a file the index holds nothing of. */
+  language: Language | null;
+  /** Two of one file are equal when nothing it declares moved. */
+  digest: string;
+  names: string[];
+}
+
+function isRazorImportsFile(file: string): boolean {
+  return file.slice(file.lastIndexOf('/') + 1) === '_Imports.razor';
 }
 
 /**
@@ -3773,10 +3786,14 @@ export class ReferenceResolver {
     this.readCargoCrates();
   }
 
+  /** Whether a C# or Razor reference written `referenceName` may mean F#, told by its name alone. */
+  mayMeanFsharp(language: Language, referenceName: string): boolean {
+    return mayMeanFsharp({ language, referenceName }, this.context);
+  }
+
   /** The files of `language` (C# or Razor) that can name what one of `fsharpFiles` declares: those of the projects that reference its project. */
   dotnetFilesSeeing(fsharpFiles: readonly string[], language: Language): string[] {
-    return this.queries.getFilePathsOfLanguage(language)
-      .filter((f) => fsharpFiles.some((declared) => isFsharpFileVisibleFrom(declared, f, this.context)));
+    return filesSeeingFsharp(this.queries.getFilePathsOfLanguage(language), fsharpFiles, this.context);
   }
 
   /**
@@ -3786,21 +3803,33 @@ export class ReferenceResolver {
    * with its type, attributes and parameters, each `open`, and the types its
    * types are written to inherit. No line is in it, so an edit inside a body
    * leaves it as it was. `names` are the F# and .NET names of an F# file's
-   * declarations.
+   * declarations. A Razor imports file declares nothing and brings its
+   * `using`s into every file below it: it is compared whole.
    */
-  dotnetDeclarationsOf(file: string): { text: string; names: string[] } {
+  dotnetDeclarationsOf(file: string): DotnetDeclarations {
+    if (isRazorImportsFile(file)) {
+      const hash = this.queries.getFileByPath(file)?.contentHash;
+      return { language: hash === undefined ? null : 'razor', digest: hash ?? '', names: [] };
+    }
     const nodes = this.queries.getNodesByFile(file)
       .filter((n) => n.kind !== 'file')
       .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
-    if (nodes.length === 0) return { text: '', names: [] };
-    const fsharp = nodes[0]!.language === 'fsharp';
+    if (nodes.length === 0) return { language: null, digest: '', names: [] };
+    const language = nodes[0]!.language;
+    const fsharp = language === 'fsharp';
     const facts = fsharp ? readFileFacts(this.projectRoot, file) : null;
     const declared = nodes.map((n) => JSON.stringify([
       n.kind, n.name, n.qualifiedName, n.visibility, n.isStatic, n.signature, n.returnType, n.decorators, n.typeParameters,
       facts?.parameters.get(n.id), facts?.typeParameters.get(n.id), facts?.declaredTypeParameters.get(n.id), facts?.abbreviations.get(n.id),
     ]));
+    // How many type arguments a base is written with tells `Base` from `Base<int>`, which its name does not.
+    const bases = [...(facts?.sites ?? [])].filter(([key]) => /^\d+:\d+:(?:extends|implements):/.test(key))
+      .map(([key, site]) => [key.split(':').map(Number), JSON.stringify([site.path, site.typeArgs])] as const)
+      .sort(([a], [b]) => a[0]! - b[0]! || a[1]! - b[1]!)
+      .map(([, written]) => written);
     return {
-      text: [...declared, ...this.queries.getSupertypeNamesWrittenIn(file)].join('\n'),
+      language,
+      digest: createHash('sha256').update([...declared, ...this.queries.getSupertypeNamesWrittenIn(file), ...bases].join('\n')).digest('hex'),
       names: fsharp ? fsharpNamesIn(file, nodes) : [],
     };
   }

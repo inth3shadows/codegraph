@@ -535,24 +535,48 @@ module Broken =
 describe('SK5: what the scope around a name, and an index made by another version, may not lose', () => {
   it('SK5-1: code in an object expression keeps the module around it', async () => {
     const project = await indexed({
-      'Lib.fs': `module Lib
+      'Lib.fs': `namespace Shop
 
-type IRun =
-    abstract Run: int -> int
+module Runs =
+    type IRun =
+        abstract Run: int -> int
 
-let helper x = x + 1
+    let helper x = x + 1
 
-let make () =
-    { new IRun with
-        member _.Run x = helper x }
+    let make () =
+        { new IRun with
+            member _.Run x = helper x }
 `,
-      'Other.fs': `module Other
+      'Other.fs': `namespace Shop
 
-let helper x = x
+module Others =
+    let helper x = x
 `,
     });
-    expect(edgesFrom(project, 'Lib.fs', 'calls')).toEqual(['Run -> Lib::helper']);
-    expect(edgesFrom(project, 'Lib.fs', 'implements').length + edgesFrom(project, 'Lib.fs', 'references').length).toBeGreaterThan(0);
+    expect(edgesFrom(project, 'Lib.fs', 'calls')).toEqual(['Run -> Shop::Runs::helper']);
+  });
+
+  it('O5: a record is the one whose field is written, of two types of one name', async () => {
+    const project = await indexed({
+      'A.fs': `namespace Shop
+
+type K<'a> = { It: 'a }
+type K = { Me: int }
+`,
+      'Use.fs': `module Use
+
+open Shop
+
+let generic () = { It = 1 }
+let plain () = { Me = 1 }
+`,
+    });
+    const built = (fn: string): number[] => {
+      const from = project.getNodesInFile('Use.fs').find((n) => n.name === fn)!;
+      return project.getOutgoingEdgesFrom([from.id]).filter((e) => e.kind === 'instantiates').map((e) => project.getNode(e.target)!.startLine);
+    };
+    expect(built('generic')).toEqual([3]);
+    expect(built('plain')).toEqual([4]);
   });
 
   it('SK5-5: a facts store another version made is built again, not read or added to', async () => {
@@ -577,5 +601,35 @@ let go (r: Lib.Repo) = r.Save "a"
     db.close();
     await project.indexAll();
     expect(edgesFrom(project, 'Use.fs', 'calls')).toEqual(linked);
+  });
+});
+
+describe('SK5-7, O3: C# sees a script when a project it references compiles the script, and no other', () => {
+  const script = 'namespace Shop\ntype Scr() =\n    member _.Run(n: int) = n\n';
+  const use = 'using Shop;\nnamespace App { public class U { public object F() { return new Scr(); } } }\n';
+  const project = (inner: string): string => `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>${inner}</ItemGroup></Project>`;
+  const built = async (files: Record<string, string>): Promise<string[]> => edgesFrom(await indexed(files), 'app/Use.cs', 'instantiates');
+  const appReferencing = (to: string): Record<string, string> => ({ 'app/Use.cs': use, 'app/App.csproj': project(`<ProjectReference Include="${to}" />`) });
+
+  it.each([
+    ['by a wildcard', 'lib/Lib.fsproj', '<Compile Include="*.fsx" />', 'lib/S.fsx'],
+    ['by a wildcard over folders', 'lib/Lib.fsproj', '<Compile Include="src\\**\\*.fsx" />', 'lib/src/deep/S.fsx'],
+    ['from another folder', 'lib/Lib.fsproj', '<Compile Include="../scripts/S.fsx" />', 'scripts/S.fsx'],
+  ])('compiled %s', async (_how, fsproj, item, file) => {
+    const files = { ...appReferencing('../lib/Lib.fsproj'), [fsproj]: project(item), [file]: script };
+    expect(await built(files)).toEqual(['F -> Shop::Scr']);
+  });
+
+  it.each([
+    ['listed nowhere', '<Compile Include="A.fs" />', 'lib/S.fsx'],
+    ['taken out of the wildcard', '<Compile Include="*.fsx" Exclude="S.fsx" />', 'lib/S.fsx'],
+    ['in a folder the wildcard does not reach', '<Compile Include="*.fsx" />', 'lib/deep/S.fsx'],
+  ])('not one %s', async (_how, item, file) => {
+    expect(await built({ ...appReferencing('../lib/Lib.fsproj'), 'lib/Lib.fsproj': project(item), 'lib/A.fs': 'module A\nlet a = 1\n', [file]: script })).toEqual([]);
+  });
+
+  it('nor, from C# of no project, one that no project compiles', async () => {
+    expect(await built({ 'app/Use.cs': use, 'S.fsx': script })).toEqual([]);
+    expect(await built({ 'app/Use.cs': use, 'S.fs': script })).toEqual(['F -> Shop::Scr']);
   });
 });

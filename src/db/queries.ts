@@ -6028,6 +6028,21 @@ export class QueryBuilder {
     return changed;
   }
 
+  /** Return a language's parked refs written in `files` whose written name `matches` to the pending set. */
+  requeueFailedReferencesWritten(language: Language, files: ReadonlySet<string>, matches: (name: string) => boolean): number {
+    const rows = this.db
+      .prepare("SELECT id, reference_name, file_path FROM unresolved_refs WHERE status = 'failed' AND language = ?")
+      .all(language) as Array<{ id: number; reference_name: string; file_path: string }>;
+    const requeue = this.db.prepare("UPDATE unresolved_refs SET status = 'pending' WHERE id = ?");
+    let changed = 0;
+    this.db.transaction(() => {
+      for (const r of rows) {
+        if (files.has(r.file_path) && matches(r.reference_name)) changed += requeue.run(r.id).changes;
+      }
+    })();
+    return changed;
+  }
+
   /** Return every parked (status='failed') ref written in `files` to the pending set. */
   requeueFailedReferencesOfFiles(files: string[]): number {
     let changed = 0;
@@ -6389,6 +6404,19 @@ export class QueryBuilder {
     this.db.prepare(
       'INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
     ).run(key, value, Date.now());
+  }
+
+  /** The metadata whose key starts with `prefix`, by the rest of the key. */
+  getMetadataUnder(prefix: string): Map<string, string> {
+    const rows = this.db
+      .prepare('SELECT key, value FROM project_metadata WHERE substr(key, 1, ?) = ?')
+      .all(prefix.length, prefix) as Array<{ key: string; value: string }>;
+    return new Map(rows.map((r) => [r.key.slice(prefix.length), r.value]));
+  }
+
+  /** Delete the metadata whose key starts with `prefix`. */
+  deleteMetadataUnder(prefix: string): void {
+    this.db.prepare('DELETE FROM project_metadata WHERE substr(key, 1, ?) = ?').run(prefix.length, prefix);
   }
 
   /**
