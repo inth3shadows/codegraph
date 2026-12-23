@@ -6382,6 +6382,10 @@ export class QueryBuilder {
     return new Map(rows.map((r) => [r.key.slice(prefix.length), r.value]));
   }
 
+  deleteMetadata(key: string): void {
+    this.db.prepare('DELETE FROM project_metadata WHERE key = ?').run(key);
+  }
+
   /** Delete the metadata whose key starts with `prefix`. */
   deleteMetadataUnder(prefix: string): void {
     this.db.prepare('DELETE FROM project_metadata WHERE substr(key, 1, ?) = ?').run(prefix.length, prefix);

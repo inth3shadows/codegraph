@@ -41,7 +41,7 @@ async function expectLinks(files: Record<string, string>, expected: Record<strin
 }
 
 describe('the member an F# call means', () => {
-  it('an inherited overload that fits exactly comes before an own one that needs a conversion', async () => {
+  it('overloads a type and what it inherits declare are one set', async () => {
     await expectLinks({
       'A.fs': `namespace Shop
 type Base() =
@@ -68,7 +68,7 @@ let f6 () = Mid.Mk(1)
 let f7 (r: Mid) = r.Go(1)
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:3', f2: 'A.fs:4', f3: 'A.fs:13', f4: 'A.fs:9', f5: 'A.fs:10', f6: 'A.fs:6', f7: 'A.fs:3' },
+      'Use.fs': { f1: null, f2: 'A.fs:4', f3: 'A.fs:13', f4: 'A.fs:9', f5: 'A.fs:10', f6: 'A.fs:6', f7: null },
     });
   });
 
@@ -205,7 +205,7 @@ module In =
     });
   });
 
-  it('of two extensions of one signature, the one opened last', async () => {
+  it('of two extensions of one signature, neither', async () => {
     await expectLinks({
       'A.fs': `namespace Shop
 type Repo() =
@@ -229,7 +229,7 @@ module Sub =
     let f2 (r: Repo) = r.Save()
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:6', f2: 'A.fs:10' },
+      'Use.fs': { f1: null, f2: null },
     });
   });
 
@@ -258,7 +258,7 @@ let f6 (s: Store) = s.Add(1)
     });
   });
 
-  it('an abbreviation does not send a call past the type to an extension', async () => {
+  it('an extension that may take the argument leaves the call open, whatever the argument is called', async () => {
     await expectLinks({
       'A.fs': `namespace Shop
 type Name = string
@@ -282,7 +282,7 @@ let f3 (r: Repo) (n: string) = r.Find(n)
 let f4 (r: Repo) = r.Find("a", 2)
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:5', f2: 'A.fs:7', f3: 'A.fs:5', f4: 'A.fs:12' },
+      'Use.fs': { f1: null, f2: null, f3: null, f4: null },
     });
   });
 
@@ -325,7 +325,7 @@ let f7 (r: Repo) (a: Row) = r.Pat(a)
 `,
     }, {
       'Use.fs': { f1: 'A.fs:8', f2: 'A.fs:7', f3: 'A.fs:9', f4: 'A.fs:10', f5: 'A.fs:9', f6: 'A.fs:11', f7: 'A.fs:14' },
-      'Use2.fs': { f6: 'A.fs:11', f7: 'A.fs:14' },
+      'Use2.fs': { f6: null, f7: null },
     });
   });
 
@@ -475,11 +475,11 @@ let f5 (r: Repo) = r.Un(1, 2)
 let f7 (r: Repo) = r.Out("a")
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:6', f2: null, f3: null, f4: null, f5: 'A.fs:13', f7: 'A.fs:14' },
+      'Use.fs': { f1: 'A.fs:6', f2: null, f3: null, f4: null, f5: null, f7: null },
     });
   });
 
-  it('own, inherited and extension overloads are one set', async () => {
+  it('overloads the arguments do not settle link to none, own, inherited or extension', async () => {
     await expectLinks({
       'A.fs': `namespace Shop
 type IT = interface end
@@ -536,11 +536,11 @@ let f12 (r: Repo) = r.OptOut("a")
 let f13 (r: Repo) = r.ObjGen(1)
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:27', f2: 'A.fs:28', f3: 'A.fs:29', f4: 'A.fs:30', f5: 'A.fs:31', f6: 'A.fs:32', f7: 'A.fs:33', f8: 'A.fs:6', f9: 'A.fs:17', f10: 'A.fs:19', f11: 'A.fs:21', f12: 'A.fs:23', f13: 'A.fs:17' },
+      'Use.fs': { f1: null, f2: null, f3: null, f4: null, f5: null, f6: null, f7: null, f8: null, f9: null, f10: null, f11: null, f12: null, f13: null },
     });
   });
 
-  it('a closer extension comes before the one opened last', async () => {
+  it('of two extensions that take the argument, neither', async () => {
     await expectLinks({
       'A.fs': `namespace Shop
 type Repo() =
@@ -566,11 +566,11 @@ module S =
     let f4 (r: Repo) = r.Ho("a")
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:10', f2: 'A.fs:7', f3: 'A.fs:10', f4: 'A.fs:7' },
+      'Use.fs': { f1: null, f2: null, f3: null, f4: null },
     });
   });
 
-  it('of two extensions of one signature on a type and its base, the nearer instance one, the static one opened last', async () => {
+  it('of two extensions of one signature on a type and its base, neither', async () => {
     await expectLinks({
       'A.fs': `namespace Shop
 type Base() =
@@ -595,7 +595,7 @@ let f1 (m: Mid) = m.Go()
 let f2 () = Mid.Ho()
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:9', f2: 'A.fs:14' },
+      'Use.fs': { f1: null, f2: null },
     });
   });
 
@@ -623,12 +623,12 @@ let f1 (v: Low) = v.Go("a")
 let f2 (v: Low) = v.Own("a")
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:13', f2: 'A.fs:7' },
+      'Use.fs': { f1: null, f2: 'A.fs:7' },
     });
   });
 
   // `I`, `L` and `Mk` it rejects: neither overload is better.
-  it('how F# ranks two overloads a call fits', async () => {
+  it('F# has an order of preference between overloads, which is not followed', async () => {
     await expectLinks({
       'A.fs': `namespace Shop
 type T() =
@@ -680,7 +680,7 @@ let Mk () = T.Make(1, Size = 2)
 let I (r: T) = r.I(1)
 `,
     }, {
-      'Use.fs': { A: 'A.fs:4', B: 'A.fs:6', C: 'A.fs:8', D: 'A.fs:10', E: 'A.fs:13', F: 'A.fs:15', G: 'A.fs:16', H: 'A.fs:18', J: 'A.fs:22', K: 'A.fs:25', L: null, M: 'A.fs:28', Mk: null, I: null },
+      'Use.fs': { A: null, B: null, C: null, D: null, E: null, F: null, G: null, H: null, J: null, K: null, L: null, M: null, Mk: null, I: null },
     });
   });
   // `K4` calls the overload on line 28; what a list holds is not read, so neither is chosen.
@@ -738,10 +738,10 @@ let K4 (v: V) (s: string list) = v.K(s[0])
 let K5 (v: V) = v.K U.Two
 `,
     }, {
-      'Use.fs': { A: 'A.fs:3', B: 'A.fs:5', C: 'A.fs:7', D: 'A.fs:9', E: 'A.fs:11', F: 'A.fs:14', F2: 'A.fs:13', G: 'A.fs:15', Co: 'A.fs:17', H: 'A.fs:18', I: 'A.fs:20', J: 'A.fs:22', K1: 'A.fs:27', K2: 'A.fs:27', K3: 'A.fs:27', K4: null, K5: 'A.fs:27' },
+      'Use.fs': { A: null, B: null, C: null, D: null, E: null, F: null, F2: 'A.fs:13', G: 'A.fs:15', Co: 'A.fs:17', H: null, I: 'A.fs:20', J: 'A.fs:22', K1: 'A.fs:27', K2: 'A.fs:27', K3: 'A.fs:27', K4: null, K5: 'A.fs:27' },
     });
   });
-  it('what a nearer type declares or an extension adds hides the inherited', async () => {
+  it('what a nearer type declares hides the inherited, and an extension does not', async () => {
     await expectLinks({
       'A.fs': `namespace Shop
 type Base() =
@@ -779,11 +779,11 @@ let f4 (v: Low) = v.Go("a")
 let f5 (v: Low) = v.Yak("a")
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:14', f2: 'A.fs:16', f3: 'A.fs:18', f4: 'A.fs:5', f5: 'A.fs:20' },
+      'Use.fs': { f1: 'A.fs:14', f2: 'A.fs:16', f3: null, f4: null, f5: null },
     });
   });
 
-  it("an extension of an interface a type implements comes after the type's own", async () => {
+  it("an extension of an interface a type implements is one of the type", async () => {
     await expectLinks({
       'A.fs': `namespace Shop
 type IRepo =
@@ -808,7 +808,7 @@ let f2 (r: IRepo) = r.Save()
 let f3 (r: Repo) = r.Only()
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:9', f2: 'A.fs:12', f3: 'A.fs:13' },
+      'Use.fs': { f1: null, f2: 'A.fs:12', f3: 'A.fs:13' },
     });
   });
 
@@ -833,7 +833,7 @@ let f3 (r: Repo) = r.Save()
 let f4 (r: Repo) = r.Keep 1
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:5', f2: 'A.fs:6', f3: 'Use.fs:7', f4: 'Use.fs:8' },
+      'Use.fs': { f1: 'A.fs:5', f2: 'A.fs:6', f3: null, f4: null },
     });
   });
 
@@ -1001,7 +1001,7 @@ let f3 (d: D) (z: int list) = d.Pat(z)
 let f4 (r: Run) (l: Box<int>) = r.Up(l)
 `,
     }, {
-      'Use.fs': { f1: null, f2: null, f3: null, f4: 'A.fs:13' },
+      'Use.fs': { f1: null, f2: null, f3: null, f4: null },
     });
   });
 
@@ -1048,7 +1048,7 @@ let f5 (t: T) = t.C(())
 let f6 (t: T) = t.C()
 `,
     }, {
-      'Use.fs': { f1: 'A.fs:3', f2: 'A.fs:3', f3: 'A.fs:6', f4: 'A.fs:5', f5: 'A.fs:8', f6: 'A.fs:7' },
+      'Use.fs': { f1: null, f2: null, f3: 'A.fs:6', f4: null, f5: 'A.fs:8', f6: null },
     });
   });
 
@@ -1126,10 +1126,10 @@ let h () = D.Go<int>()
 let i (d: D) = d.Own<int>()
 let j (d: D) = d.Own<int, string>()
 `,
-    }, { 'Use.fs': { a: 'A.fs:3', b: 'A.fs:4', c: 'A.fs:5', e: 'A.fs:11', f: 'A.fs:8', g: 'A.fs:9', h: 'A.fs:10', i: 'A.fs:12', j: 'A.fs:13' } });
+    }, { 'Use.fs': { a: null, b: null, c: null, e: null, f: 'A.fs:8', g: 'A.fs:9', h: 'A.fs:10', i: 'A.fs:12', j: 'A.fs:13' } });
   });
 
-  it('a number F# widens fits as the very type does, but for one that fits without', async () => {
+  it('a number F# may widen leaves the call open', async () => {
     // Null: F# takes one, or says the call is ambiguous, where the index leaves it open.
     await expectLinks({
       'A.fs': `namespace Shop
@@ -1214,23 +1214,23 @@ let a16 (t: T16) = t.Go(1)
 `,
     }, {
       'Use.fs': {
-        a0: 'A.fs:5',
-        a1: 'A.fs:8',
+        a0: null,
+        a1: null,
         a2: null,
-        a3: 'A.fs:14',
-        a4: 'A.fs:17',
-        a5: 'A.fs:19',
-        a6: 'A.fs:23',
-        a7: 'A.fs:26',
+        a3: null,
+        a4: null,
+        a5: null,
+        a6: null,
+        a7: null,
         a8: null,
-        a9: 'A.fs:31',
-        a10: 'A.fs:35',
+        a9: null,
+        a10: null,
         a11: null,
-        a12: 'A.fs:41',
-        a13: 'A.fs:44',
-        a14: 'A.fs:46',
-        a15: 'A.fs:54',
-        a16: 'A.fs:56'
+        a12: null,
+        a13: null,
+        a14: null,
+        a15: null,
+        a16: null
       },
     });
   });
@@ -1253,7 +1253,7 @@ let f1 (x: Repo) = x.Run(1, 1)
 let f2 () = Tool.Make()
 let f3 () = Tool.Make<int, string>()
 `,
-    }, { 'Use.fs': { f1: null, f2: 'Lib.cs:5', f3: 'Lib.cs:8' } });
+    }, { 'Use.fs': { f1: null, f2: null, f3: 'Lib.cs:8' } });
   });
 
   it('an [<Out>] takes an address alone, and of two open-ended lists the more precise is meant', async () => {
@@ -1333,13 +1333,13 @@ let a13 (t: T13) = t.Go<int>()
     }, {
       'Use.fs': {
         a0: 'A.fs:6', a1: 'A.fs:9', a2: null, a3: 'A.fs:15', a4: null,
-        a5: null, a6: null, a7: 'A.fs:26', a8: 'A.fs:30', a9: 'A.fs:32',
+        a5: null, a6: null, a7: null, a8: null, a9: 'A.fs:32',
         a10: null, a11: null, a12: null, a13: 'A.fs:53',
       },
     });
   });
 
-  it('a C# overload whose parameter may not take the argument is not preferred, and `out int` is not `int`', async () => {
+  it('a C# overload that may take the argument leaves the call open', async () => {
     await expectLinks({
       'Lib.cs': `using System.Collections.Generic;
 namespace Shop;
@@ -1366,6 +1366,263 @@ let f3 (x: Log) = x.Put(b = 1)
 let f4 (x: Log) = x.Put()
 let f5 (x: Box<int>) = x.Save(1.5f, 1)
 `,
-    }, { 'Use.fs': { f1: 'Lib.cs:4', f2: null, f3: 'Lib.cs:6', f4: 'Lib.cs:6', f5: null } });
+    }, { 'Use.fs': { f1: null, f2: null, f3: null, f4: null, f5: null } });
+  });
+
+  // The compilers' answers: F#'s against the C# library Roslyn builds. Null where F# takes a method the index can't be sure of.
+  it('a C# method F# may not see is not called, and hides nothing', async () => {
+    await expectLinks({
+      'Lib.cs': `namespace Shop;
+public class A {
+  private int Go(int x) { return 1; }
+  public int Go(long x) { return 1; }
+}
+public class B {
+  protected int Go(int x) { return 1; }
+  public int Go(object x) { return 1; }
+}
+public class D { public int Go(int x) { return 1; } }
+public class Kid : D { private new int Go(int x) { return 1; } }
+public class Low : D { internal new int Go(int x) { return 1; } }
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (r: A) = r.Go(1)
+let f2 (r: B) = r.Go(1)
+let f3 (r: Kid) = r.Go(1)
+let f4 (r: Low) = r.Go(1)
+`,
+    }, { 'Use.fs': { f1: 'Lib.cs:4', f2: null, f3: 'Lib.cs:10', f4: null } });
+  });
+
+  it('C# types of one name that differ in type arguments have members of their own', async () => {
+    await expectLinks({
+      'Lib.cs': `namespace Shop;
+public class Box { public int Go(string x) { return 1; } public int Ho(int x) { return 1; } }
+public class Box<T> {
+  public int Go(string x) { return 1; }
+  public int Ho(int x) { return 1; }
+}
+public class IntBox : Box<int> { }
+public class AnyBox : Box { }
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (a: Box) = a.Go("a")
+let f2 (a: Box<int>) = a.Ho(1)
+let f3 (a: IntBox) = a.Ho(1)
+let f4 (a: AnyBox) = a.Ho(1)
+`,
+    }, { 'Use.fs': { f1: 'Lib.cs:2', f2: 'Lib.cs:5', f3: 'Lib.cs:5', f4: 'Lib.cs:2' } });
+  });
+
+  it("a C# file's `using`s and `namespace Shop;` say what its parameters' types are", async () => {
+    await expectLinks({
+      'Models.cs': 'namespace Shop.Models;\npublic class Item { }\npublic class Row { }\n',
+      'Repo.cs': `using Shop.Models;
+using Line = Shop.Models.Row;
+namespace Shop.Data;
+public class Repo {
+  public int Do(Item x) { return 1; }
+  public int Do(string x) { return 1; }
+  public int Al(Line x) { return 1; }
+  public int Al(string x) { return 1; }
+  public int Two(Local x) { return 1; }
+  public int Two(Item x) { return 1; }
+}
+public class Local { }
+`,
+      'Use.fs': `module App.Use
+open Shop.Data
+let f1 (r: Repo) (i: Shop.Models.Item) = r.Do(i)
+let f2 (r: Repo) (l: Local) = r.Two(l)
+let f3 (r: Repo) (i: Shop.Models.Item) = r.Two(i)
+let f4 (r: Repo) (i: Shop.Models.Row) = r.Al(i)
+`,
+    }, { 'Use.fs': { f1: 'Repo.cs:5', f2: 'Repo.cs:9', f3: 'Repo.cs:10', f4: 'Repo.cs:7' } });
+  });
+
+  it('a method an extension of C# style may fit better than is not said to be meant', async () => {
+    await expectLinks({
+      'Ext.cs': `namespace Shop;
+public class Can { public int Go(object x) { return 1; } public int Go2(int x) { return 1; } }
+public static class More {
+  public static int Go(this Can c, int x) { return 2; }
+  public static int Go2(this Can c, int x) { return 2; }
+}
+`,
+      'A.fs': `namespace Shop.Core
+open System.Runtime.CompilerServices
+type Repo() =
+    member _.Go(x: obj) = 1
+    member _.Run(x: int) = 1
+[<Extension>]
+type Exts =
+    [<Extension>]
+    static member Go(r: Repo, x: int) = 2
+    [<Extension>]
+    static member Run(r: Repo, x: int) = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.Core
+let f0 (r: Repo) = r.Go(1)
+let f1 (r: Repo) = r.Run(1)
+let f2 (c: Can) = c.Go(1)
+let f3 (c: Can) = c.Go2(1)
+let f4 (r: Repo) = Exts.Go(r, 1)
+`,
+    }, { 'Use.fs': { f0: null, f1: 'A.fs:5', f2: null, f3: 'Ext.cs:2', f4: 'A.fs:8' } });
+  });
+
+  it('a C# method that is not public does not come before one inherited from outside the project', async () => {
+    await expectLinks({
+      'Lib.cs': `namespace Shop;
+public class Tin : System.IO.StringWriter {
+  internal int WriteLine() { return 1; }
+  public int Flush(int a) { return 1; }
+}
+public class Can : System.IO.StringWriter {
+  public new int WriteLine() { return 1; }
+}
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f0 (x: Tin) = x.WriteLine()
+let f1 (x: Can) = x.WriteLine()
+`,
+    }, { 'Use.fs': { f0: null, f1: 'Lib.cs:7' } });
+  });
+
+  it('an interface that inherits IEnumerable has no other method from it', async () => {
+    await expectLinks({
+      'Lib.fs': `module Shop.Lib
+open System.Collections.Generic
+type IQueue<'T> =
+    inherit IEnumerable<'T>
+    inherit IReadOnlyCollection<'T>
+    abstract member TryPop: unit -> ('T * IQueue<'T>) option
+    abstract member GetEnumerator: unit -> 'T
+`,
+      'Use.fs': `module App.Use
+open Shop.Lib
+let f0 (q: IQueue<'T>) = q.TryPop()
+let f1 (q: IQueue<'T>) = q.GetEnumerator()
+`,
+    }, { 'Use.fs': { f0: 'Lib.fs:6', f1: 'Lib.fs:7' } });
+  });
+
+  it('a type nested in a C# class comes before one of its name in the namespace', async () => {
+    await expectLinks({
+      'Lib.cs': `namespace Shop;
+public class Item { }
+public class Repo {
+  public class Item { }
+  public int Go(Item x) { return 1; }
+  public int Go(object x) { return 1; }
+}
+public class Kid : Repo {
+  public int Ho(Item x) { return 1; }
+  public int Ho(object x) { return 1; }
+}
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f0 (r: Repo) (i: Item) = r.Go(i)
+let f1 (r: Repo) (i: Repo.Item) = r.Go(i)
+let f2 (r: Kid) (i: Item) = r.Ho(i)
+let f3 (r: Kid) (i: Repo.Item) = r.Ho(i)
+`,
+    }, { 'Use.fs': { f0: 'Lib.cs:6', f1: null, f2: null, f3: null } });
+  });
+
+  it('a C# type that converts to what a parameter takes leaves the call open', async () => {
+    await expectLinks({
+      'Lib.cs': `namespace Shop;
+public class Id { public static implicit operator Key(Id x) { return new Key(); } }
+public class Key { }
+public class Name { }
+public class Repo {
+  public int Go(Key x) { return 1; }
+  public int Go(object x) { return 1; }
+  public int Ho(Key x) { return 1; }
+  public int Ho(Id x) { return 1; }
+}
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (r: Repo) (i: Id) = r.Go(i)
+let f2 (r: Repo) (n: Name) = r.Go(n)
+let f3 (r: Repo) (i: Id) = r.Ho(i)
+`,
+    }, { 'Use.fs': { f1: null, f2: 'Lib.cs:7', f3: null } });
+  });
+
+  it('a method a base type outside the project may have is linked where each argument is of the very type', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Writer() =
+    inherit System.IO.TextWriter()
+    override _.Encoding = System.Text.Encoding.UTF8
+    member _.WriteLine(x: int, y: string) = 1
+    member _.WriteLine(x: System.Guid) = 1
+    member _.Flush<'U>() = 1
+    member _.Emit(x: obj) = 1
+type Low() =
+    inherit Writer()
+type Held() =
+    member _.Close(x: obj) = 1
+    interface System.IDisposable with
+        member _.Dispose() = ()
+type Row = { Id: int } with
+    member _.Equals(x: obj, y: obj, z: obj) = true
+    member _.CompareTo(x: obj) = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (w: Writer) = w.WriteLine(1, "a")
+let f2 (w: Writer) (d: System.DateTime) = w.WriteLine(d)
+let f3 (w: Low) = w.WriteLine(1, "a")
+let f4 (w: Low) = w.Emit("a")
+let f5 (h: Held) = h.Close("a")
+let f6 (r: Row) = r.Equals(1, 2, 3)
+let f7 (r: Row) = r.CompareTo("a")
+let f8 (w: Writer) = w.Flush()
+`,
+    }, { 'Use.fs': { f1: 'A.fs:5', f2: null, f3: 'A.fs:5', f4: null, f5: 'A.fs:12', f6: 'A.fs:16', f7: null, f8: null } });
+  });
+
+  it("a project's type named like one of .NET's is its own", async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Unit = Meter | Foot
+type Single = { S: int }
+type Repo() =
+    member _.Go(x: Unit) = 1
+    member _.Go(x: Single) = 2
+    member _.Go(x: string) = 3
+    member _.Ho(x: Single) = 1
+    member _.Ho(x: float32) = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (r: Repo) (u: Unit) = r.Go(u)
+let f2 (r: Repo) (s: Single) = r.Go(s)
+let f3 (r: Repo) (s: Single) = r.Ho(s)
+let f4 (r: Repo) = r.Ho(1.5f)
+`,
+    }, { 'Use.fs': { f1: 'A.fs:5', f2: 'A.fs:6', f3: 'A.fs:8', f4: 'A.fs:9' } });
+  });
+
+  it('an `int` is no number with a unit of measure', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+[<Measure>] type m
+type Repo() =
+    member _.Go(x: float<m>) = 1
+    member _.Go(x: obj) = 2
+`,
+      'Use.fs': 'module App.Use\nopen Shop\nlet f1 (r: Repo) = r.Go(1)\n',
+    }, { 'Use.fs': { f1: 'A.fs:5' } });
   });
 });

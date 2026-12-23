@@ -35,7 +35,7 @@ import * as path from 'path';
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { fsharpNames } from '../extraction/fsharp-lexer';
-import { csharpParameters, csharpTypeParameters, type CsharpDeclaration } from './csharp-parameters';
+import { csharpBases, csharpDeclarationIn, csharpParameters, csharpTypeParameters, type CsharpBase, type CsharpDeclaration } from './csharp-parameters';
 import { fsprojCompileItems } from './msbuild';
 import {
   readFileFacts,
@@ -75,6 +75,21 @@ function isTypeMember(node: Node): boolean {
 
 /** Languages an F# name can be written against: its own and the other .NET ones. */
 const SCOPED_LANGUAGES: ReadonlySet<string> = new Set(['fsharp', 'csharp']);
+
+/** What `perNode` remembers, for `clearFsharpScopeCaches` to forget. */
+const PER_NODE: WeakMap<ResolutionContext, Map<string, unknown>>[] = [];
+
+/** `read`, done once for each node of a context. */
+function perNode<T>(read: (node: Node, context: ResolutionContext) => T): (node: Node, context: ResolutionContext) => T {
+  const memo = new WeakMap<ResolutionContext, Map<string, unknown>>();
+  PER_NODE.push(memo);
+  return (node, context) => {
+    let known = memo.get(context);
+    if (!known) memo.set(context, (known = new Map()));
+    if (!known.has(node.id)) known.set(node.id, read(node, context));
+    return known.get(node.id) as T;
+  };
+}
 
 /** The kinds that are types and modules: what holds other declarations. */
 const TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'interface', 'union', 'enum', 'type_alias', 'module']);
@@ -288,12 +303,6 @@ function indexedFsharpFiles(context: ResolutionContext): string[] {
   return context.getFilePathsOfLanguage?.('fsharp') ?? context.getNodesByKind('file').filter((n) => n.language === 'fsharp').map((n) => n.filePath);
 }
 
-/** Whether the project has F# code at all. */
-export function hasFsharpFiles(context: ResolutionContext): boolean {
-  return fsharpFiles(context).length > 0;
-}
-
-/** The F# declarations of the given kinds, read from the F# files alone. */
 function fsharpNodesOfKinds(kinds: ReadonlySet<string>, context: ResolutionContext): Node[] {
   return fsharpFiles(context).flatMap((f) => context.getNodesInFile(f).filter((n) => n.language === 'fsharp' && kinds.has(n.kind)));
 }
@@ -399,6 +408,8 @@ interface FileScope {
    * of the type's name shares its qualified name, and its attributes are its own.
    */
   requireQualified: Set<string>;
+  /** The names a C# file gives types: `Row` of `using Row = Shop.Item;`. */
+  usingAliases: Set<string>;
 }
 
 function containsPosition(node: Node, line: number, column: number): boolean {
@@ -420,7 +431,7 @@ function fileScopeOf(filePath: string, context: ResolutionContext): FileScope {
   if (!perFile) FILE_SCOPES.set(context, (perFile = new Map()));
   const cached = perFile.get(filePath);
   if (cached) return cached;
-  const scope: FileScope = { opens: [], openTypes: [], aliases: [], scopes: new Map(), byPath: new Map(), requireQualified: new Set() };
+  const scope: FileScope = { opens: [], openTypes: [], aliases: [], scopes: new Map(), byPath: new Map(), requireQualified: new Set(), usingAliases: new Set() };
   const nodes = context.getNodesInFile(filePath);
   const containers = nodes.filter((n) => n.kind === 'module' || n.kind === 'namespace');
   for (const n of nodes) {
@@ -435,7 +446,12 @@ function fileScopeOf(filePath: string, context: ResolutionContext): FileScope {
     // lexical owner from source ranges rather than that qualifiedName.
     const owner = containers.filter((c) => containsPosition(c, n.startLine, n.startColumn))
       .sort((a, b) => b.startLine - a.startLine || b.startColumn - a.startColumn)[0];
-    if (n.signature) scope.aliases.push({ node: n, owner });
+    if (n.language === 'csharp') {
+      // `using Shop;` opens a namespace, `using Row = Shop.Item;` names one type, and `using static` neither.
+      const using = /^(?:global\s+)?using\s+(static\s)?\s*(?:@?([\p{L}_][\p{L}\p{N}_]*)\s*=)?/u.exec(n.signature ?? '');
+      if (using?.[2] !== undefined) scope.usingAliases.add(using[2]);
+      else if (using && !using[1]) scope.opens.push({ node: n, owner });
+    } else if (n.signature) scope.aliases.push({ node: n, owner });
     else if (n.decorators?.includes('type')) scope.openTypes.push({ node: n, owner });
     // `#load "a.fsx"` is an import node too, but names a file, not a scope.
     else if (!/[.]fsx?$/i.test(n.name)) scope.opens.push({ node: n, owner });
@@ -525,8 +541,9 @@ function isExternalPath(qualifier: string, onValue: boolean, context: Resolution
 
 /** The dotted path of the module or namespace whose contents are around `node`, itself one or not; its file's implicit module at the top of one. */
 function moduleAround(node: Node, context: ResolutionContext): string {
+  // C#'s `namespace Shop;` holds what follows it, though its node ends where it does.
   const around = [...possibleHoldersOf(node, context.getNodesInFile(node.filePath))].filter((n) => (n.kind === 'module' || n.kind === 'namespace') &&
-    containsPosition(n, node.startLine, node.startColumn));
+    (n.language === 'csharp' || containsPosition(n, node.startLine, node.startColumn)));
   // What a function's object expression declares sits in the function's path: only what is a scope counts.
   const innermost = around.reduce<Node | null>((best, n) => (best === null || n.qualifiedName.length > best.qualifiedName.length ? n : best), null);
   return innermost ? dottedPath(innermost) : implicitModule(node.filePath);
@@ -655,29 +672,151 @@ function inheritedFrom(types: readonly Node[], context: ResolutionContext, membe
   let level = [...types];
   for (let depth = 0; level.length > 0 && depth <= 8; depth++) {
     const next: Node[] = [];
-    for (const type of level) {
+    for (const type of level.flatMap((t) => partsOf(t, context))) {
       if (found.has(type.id)) continue;
       found.set(type.id, { node: type, depth });
-      next.push(...(context.getSupertypeNodes?.(type.id) ?? []).filter((t) => !membersOnly || t.kind !== 'interface' || type.kind === 'interface'));
+      next.push(...supertypesOf(type, context).filter((t) => !membersOnly || t.kind !== 'interface' || type.kind === 'interface'));
     }
     level = next;
   }
   return [...found.values()];
 }
 
+/** How many type parameters the type `node` declares; undefined where the source does not show it. */
+const typeArityOf = perNode((node, context): number | undefined => (node.language === 'fsharp'
+  ? factsOf(node.filePath, context).declaredTypeParameters.get(node.id)
+  : csharpTypeParameters(csharpDeclaration(node, context))?.length));
+
+/** The C# declarations of the type `node` is one of: the parts of a `partial` one, and not `Box<T>` beside `Box`. An F# type has one. */
+function partsOf(node: Node, context: ResolutionContext): Node[] {
+  if (node.language !== 'csharp') return [node];
+  const named = context.getNodesByQualifiedName(node.qualifiedName).filter((n) => n.language === 'csharp' && TYPE_DEFINITION_KINDS.has(n.kind));
+  return named.length < 2 ? [node] : named.filter((n) => n.id === node.id || typeArityOf(n, context) === typeArityOf(node, context));
+}
+
+/** What the C# type `node` is written to extend and implement. */
+const csharpBasesOf = perNode((node, context): CsharpBase[] | undefined => csharpBases(csharpDeclaration(node, context)));
+
+/** The types `type` extends or implements, each of as many type arguments as a C# one is written with: `Box<int>` is not `Box`. */
+function supertypesOf(type: Node, context: ResolutionContext): Node[] {
+  const linked = context.getSupertypeNodes?.(type.id) ?? [];
+  if (type.language !== 'csharp' || linked.length === 0) return linked;
+  const bases = csharpBasesOf(type, context);
+  return linked.flatMap((t) => {
+    const written = bases?.filter((b) => lastSegmentOf(b.path) === t.name).map((b) => b.typeArgs);
+    if (!written?.length || written.includes(typeArityOf(t, context) ?? written[0]!)) return [t];
+    return context.getNodesByQualifiedName(t.qualifiedName).filter((n) => TYPE_DEFINITION_KINDS.has(n.kind) && written.includes(typeArityOf(n, context) ?? -1));
+  });
+}
+
+/** A type written after `inherit` or `:`. */
+interface WrittenBase {
+  name: string;
+  /** Its members are the type's too: a class, or, for an interface, any it extends. */
+  inherited: boolean;
+  /** An interface, as far as its name and the type say: it passes on no static member. */
+  asInterface: boolean;
+}
+
+/** What `type` is written to extend or implement. */
+const writtenBasesOf = perNode((type, context): WrittenBase[] => {
+  const isInterface = type.kind === 'interface';
+  const named = (name: string): boolean => isInterface || /^I[A-Z][a-z]/.test(name);
+  if (type.language === 'fsharp') {
+    return baseSitesIn(type, context).map((b) => ({ name: b.name, inherited: b.extends || isInterface, asInterface: named(b.name) }));
+  }
+  // An unreadable header may name anything.
+  return (csharpBasesOf(type, context) ?? [{ path: '', typeArgs: 0 }]).map(({ path }) => {
+    const name = lastSegmentOf(path);
+    return { name, inherited: isInterface || !named(name), asInterface: named(name) };
+  });
+});
+
+/** Where the F# type `type` is written to inherit or implement one. */
+function baseSitesIn(type: Node, context: ResolutionContext): BaseSite[] {
+  let perContext = BASE_SITES.get(context);
+  if (!perContext) BASE_SITES.set(context, (perContext = new Map()));
+  let byLine = perContext.get(type.filePath);
+  if (!byLine) {
+    perContext.set(type.filePath, (byLine = new Map()));
+    for (const [key, site] of factsOf(type.filePath, context).sites) {
+      const [, line, column, kind] = /^(\d+):(\d+):(extends|implements):/.exec(key) ?? [];
+      if (kind === undefined) continue;
+      const on = byLine.get(Number(line)) ?? [];
+      byLine.set(Number(line), on);
+      on.push({ line: Number(line), column: Number(column), name: site.path[site.path.length - 1]!, extends: kind === 'extends' });
+    }
+  }
+  const sites: BaseSite[] = [];
+  for (let line = type.startLine; line <= type.endLine; line++) sites.push(...(byLine.get(line) ?? []).filter((b) => containsPosition(type, b.line, b.column)));
+  return sites;
+}
+
+interface BaseSite {
+  line: number;
+  column: number;
+  name: string;
+  extends: boolean;
+}
+
+/** By file and line. */
+const BASE_SITES = new WeakMap<ResolutionContext, Map<string, Map<number, BaseSite[]>>>();
+
+/** The methods every object has, and those F# gives a record or union, by how many arguments they take. */
+const OBJECT_METHODS: Readonly<Record<string, readonly number[]>> = {
+  Equals: [1, 2], CompareTo: [1, 2], GetHashCode: [0, 1], GetType: [0], ToString: [0], ReferenceEquals: [2], MemberwiseClone: [0],
+};
+
+/** What .NET types so often inherited that not knowing them would cost links add to call. */
+const KNOWN_BASE_METHODS: Readonly<Record<string, readonly string[]>> = {
+  Object: [], IEnumerable: ['GetEnumerator'], IReadOnlyCollection: ['GetEnumerator'], IDisposable: ['Dispose'], IAsyncDisposable: ['DisposeAsync'], Exception: ['GetBaseException', 'GetObjectData'],
+  EventArgs: [], Attribute: ['GetCustomAttribute', 'GetCustomAttributes', 'IsDefined', 'IsDefaultAttribute', 'Match'], ValueType: [],
+};
+
+/**
+ * Whether what `owner` stands for may have a method `name` for `count`
+ * arguments that is not among its members here: every object's own, one of a
+ * base type outside the project, or an extension of C# style, which is not
+ * looked for on a value.
+ */
+function mayHaveAnother(name: string, count: number | undefined, owner: MemberOwner, context: ResolutionContext): boolean {
+  if (owner.types.length === 0) return false;
+  if (!owner.viaType && context.getNodesByName(name).some((n) => n.kind === 'method' && isCsharpStyleExtension(n, context))) return true;
+  if (Object.hasOwn(OBJECT_METHODS, name) && (count === undefined || OBJECT_METHODS[name]!.includes(count))) return true;
+  return owner.types.some(({ node }) => outsideBasesOf(node, context).some((base) => {
+    if (owner.viaType && base.asInterface) return false;
+    const known = Object.hasOwn(KNOWN_BASE_METHODS, base.name) ? KNOWN_BASE_METHODS[base.name] : undefined;
+    return known === undefined || known.includes(name);
+  }));
+}
+
+/** Whether the method `node` extends the type of its first parameter: C#'s `Go(this Repo r)`, F#'s `[<Extension>] static member Go(r: Repo)`. */
+const isCsharpStyleExtension = perNode((node, context): boolean => {
+  if (node.language === 'fsharp') return (node.decorators ?? []).some((d) => isAttribute(attributeOf(d).name, 'Extension'));
+  if (node.language !== 'csharp' || !node.isStatic) return false;
+  const { text, at, name } = csharpDeclaration(node, context);
+  return new RegExp(`${name}\\s*(?:<[^()]*>\\s*)?\\(\\s*(?:\\[[^\\]]*\\]\\s*)*(?:(?:ref|in|scoped)\\s+)*this\\s`).test(text.slice(at, at + 1000));
+});
+
+/** The types outside the project whose members a value of `type` has. */
+const outsideBasesOf = perNode((type, context): WrittenBase[] => {
+  const linked = new Set(supertypesOf(type, context).map((t) => t.name));
+  return writtenBasesOf(type, context).filter((b) => b.inherited && !linked.has(b.name));
+});
+
 /**
  * How far up `types` the type is that declares member `member`, -1 when none
  * does. Types of one name that take other type arguments are other types, so
  * an F# member's is the one it is written in, or the one its extension beside
- * the type extends; a C# type's parts are one type by their name.
+ * the type extends, and a C# member's is one of its number of type parameters.
  */
 function depthOfMember(member: Node, types: MemberOwner['types'], context: ResolutionContext): number {
   const holder = member.language === 'fsharp' ? holderNodeOf(member, context) : null;
   if (holder && !isTypeExtension(holder)) return types.find(({ node }) => node.id === holder.id)?.depth ?? -1;
   const path = containerOfNode(member);
-  const declared = holder ? factsOf(holder.filePath, context).declaredTypeParameters.get(holder.id) : undefined;
-  return types.find(({ node }) => dottedPath(node) === path &&
-    (declared === undefined || (factsOf(node.filePath, context).declaredTypeParameters.get(node.id) ?? declared) === declared))?.depth ?? -1;
+  const at = holder ?? (member.language === 'csharp' ? csharpHolderOf(member, context) : null);
+  const declared = at ? typeArityOf(at, context) : undefined;
+  return types.find(({ node }) => dottedPath(node) === path && (declared === undefined || (typeArityOf(node, context) ?? declared) === declared))?.depth ?? -1;
 }
 
 /** Declarations a path can stand for as a value: what they hold, or what a call of them returns, is their `returnType`. */
@@ -897,6 +1036,8 @@ export function clearFsharpScopeCaches(context: ResolutionContext): void {
   PARAMETER_KEYS.delete(context);
   HIDDEN_METHODS.delete(context);
   CSHARP_PARAMETERS.delete(context);
+  BASE_SITES.delete(context);
+  for (const memo of PER_NODE) memo.delete(context);
 }
 
 /** Where a candidate is declared, read once per candidate. */
@@ -998,6 +1139,13 @@ function holderNodeOf(node: Node, context: ResolutionContext): Node | null {
   return around.length > 0 ? around.reduce((a, b) => (b.startLine > a.startLine ? b : a)) : null;
 }
 
+/** The C# type the C# member `node` is written in. */
+function csharpHolderOf(node: Node, context: ResolutionContext): Node | null {
+  const around = nodesNamedIn(context.getNodesInFile(node.filePath), node.qualifiedName.split('::').slice(0, -1).join('::'))
+    .filter((n) => TYPE_DEFINITION_KINDS.has(n.kind) && containsPosition(n, node.startLine, node.startColumn));
+  return around.length === 1 ? around[0]! : null;
+}
+
 /** Whether `node` is a member an optional extension adds to a type: one beside its type, under the type's own path, is part of the type. */
 function isExtensionMember(node: Node, context: ResolutionContext): boolean {
   if (node.language !== 'fsharp' || !isTypeMember(node)) return false;
@@ -1017,7 +1165,7 @@ interface MemberCandidate {
  * Of `candidates`, the member F# takes for a name looked up in `owner`. A
  * property or field hides what is further up and what extensions add. Methods
  * are one set of overloads, the type's own, those it inherits and those
- * extensions add, and the arguments choose between them (`overloadMeant`).
+ * extensions add, and the arguments rule out all but one (`overloadMeant`).
  * None when the source does not say which: silent beats wrong.
  */
 function memberMeant(candidates: readonly Node[], owner: MemberOwner, ref: UnresolvedRef, context: ResolutionContext): Node[] {
@@ -1045,7 +1193,7 @@ function memberMeant(candidates: readonly Node[], owner: MemberOwner, ref: Unres
   const hiding = own.filter((c) => c.depth === nearest && c.node.kind !== 'method');
   if (hiding.length > 0) return hiding.map((c) => c.node);
   const methods = members.filter((c) => c.node.kind === 'method');
-  if (methods.length > 0) return overloadMeant(methods, ref, context);
+  if (methods.length > 0) return overloadMeant(methods, ref, context, owner);
   // Extension properties: the one opened last.
   const last = Math.max(...members.map((c) => c.extension?.visibleFrom ?? -1));
   return members.filter((c) => (c.extension?.visibleFrom ?? -1) === last).map((c) => c.node);
@@ -1062,10 +1210,38 @@ type TypeShape = { dotnet: string; measured?: true } | { project: Node[] } | { e
 function shapeOfWritten(type: WrittenType, scope: FsharpRefScope, context: ResolutionContext, depth = 0): TypeShape | 'any' {
   if (type.kind === 'variable') return 'any';
   if (type.kind !== 'name') return null;
-  const primitive = primitiveShape(type.name, type.args);
-  if (primitive) return primitive;
-  return shapeOfTypes(reachableTypes(type.name, scope, context, false), context, depth) ?? { external: lastSegmentOf(withoutTypeArguments(type.name)) };
+  // A project's own `type Unit = Meter | Foot` comes before .NET's of the name.
+  return shapeOfTypes(reachableTypes(type.name, scope, context, false), context, depth) ??
+    primitiveShape(type.name, type.args) ?? { external: lastSegmentOf(withoutTypeArguments(type.name)) };
 }
+
+/** A parameter's type as overload matching compares it, read where its method `at` is declared. */
+function shapeOfParameter(type: WrittenType, at: Node, context: ResolutionContext): TypeShape | 'any' {
+  if (at.language === 'csharp' && type.kind === 'name') {
+    const [head, ...rest] = type.name.split('.') as [string, ...string[]];
+    // `using Item = Other.Thing;`: the name is not the type it looks like.
+    if (fileScopeOf(at.filePath, context).usingAliases.has(head)) return null;
+    // C# looks for a type in the types around the method, and in what each inherits, before the namespace.
+    const nested = context.getNodesByName(head).filter((n) => TYPE_DEFINITION_KINDS.has(n.kind) && isInType(n, context));
+    if (nested.length > 0) {
+      for (let around = parentPathOf(at.qualifiedName); around !== ''; around = parentPathOf(around)) {
+        const own = nested.filter((n) => parentPathOf(n.qualifiedName) === around);
+        if (own.length > 0) return rest.length > 0 ? null : shapeOfTypes(own, context, 0);
+      }
+      return null;
+    }
+  }
+  return shapeOfWritten(type, scopeAtNode(at, context), context);
+}
+
+/** The qualified name of what holds the declaration of qualified name `name`; empty for one at the top. */
+function parentPathOf(name: string): string {
+  return name.slice(0, Math.max(0, name.lastIndexOf('::')));
+}
+
+/** Whether the declaration `node` is written inside a type. */
+const isInType = perNode((node, context): boolean =>
+  context.getNodesByQualifiedName(parentPathOf(node.qualifiedName)).some((n) => TYPE_DEFINITION_KINDS.has(n.kind)));
 
 /** The .NET type an F# name for one says: `int`, `System.Int32`, and ``float`1``, a number with a unit of measure. */
 function primitiveNamed(counted: string): string | null {
@@ -1105,7 +1281,7 @@ function shapeOfArgument(type: ArgumentType | undefined, scope: FsharpRefScope, 
       return shapeOfWritten(type.type, scope, context);
     case 'of': {
       const primitive = primitiveShape(type.path);
-      if (primitive) return primitive;
+      if (primitive && reachableTypes(type.path, scope, context, false).length === 0) return primitive;
       return shapeOfTypes(typesOfPath(type.path, scope, context, 0), context, 0) ?? (type.path.includes('.') ? null : { external: withoutTypeArguments(type.path) });
     }
     case 'field': {
@@ -1124,84 +1300,58 @@ function shapeOfArgument(type: ArgumentType | undefined, scope: FsharpRefScope, 
 }
 
 /**
- * How a parameter takes an argument, best first: the very type; a type the
- * argument's inherits, or a number F# widens for a method (`int` to `int64`,
- * `float`); `obj`. A type variable takes anything and says nothing of how
- * closely. `UNKNOWN` where the source does not say, `NEVER` where the types
- * rule it out.
+ * How a parameter takes an argument: `EXACT` when they are of one type that no
+ * type arguments tell apart, `NEVER` where the types rule it out, and `MAY`
+ * for all else, what the source does not say included.
  */
-const EXACT = 5;
-const WIDENED = 4;
-const INHERITED = 3;
-const OBJECT = 2;
-const VARIABLE = 1;
-const UNKNOWN = 0;
-const NEVER = -1;
+type Fit = 'EXACT' | 'MAY' | 'NEVER';
 
 const WHOLE_NUMBERS: ReadonlySet<string> = new Set(['SByte', 'Byte', 'Int16', 'UInt16', 'Int32', 'UInt32', 'Int64', 'UInt64']);
 
-function argumentFits(arg: TypeShape | 'any', param: TypeShape | 'any', context: ResolutionContext): number {
-  if (param === 'any') return VARIABLE;
-  if (arg === null || arg === 'any' || param === null) return UNKNOWN;
-  if ('dotnet' in arg && 'dotnet' in param && arg.dotnet === param.dotnet) return arg.measured === param.measured ? EXACT : UNKNOWN;
-  if ('dotnet' in param && param.dotnet === 'Object') return OBJECT;
-  if ('external' in arg || 'external' in param) return 'external' in arg && 'external' in param && arg.external === param.external ? EXACT : UNKNOWN;
+function argumentFits(arg: TypeShape | 'any', param: TypeShape | 'any', context: ResolutionContext): Fit {
+  if (param === 'any' || arg === null || arg === 'any' || param === null) return 'MAY';
+  if ('external' in arg || 'external' in param) return 'external' in arg && 'external' in param && arg.external === param.external ? 'EXACT' : 'MAY';
+  if ('dotnet' in param && param.dotnet === 'Object') return 'dotnet' in arg && arg.dotnet === 'Object' ? 'EXACT' : 'MAY';
   if ('dotnet' in arg && 'dotnet' in param) {
+    if (arg.dotnet === param.dotnet) return arg.measured === param.measured ? 'EXACT' : 'MAY';
+    // F# widens a method's argument from `int` alone, and never to a number with a unit of measure.
+    if (arg.dotnet === 'Int32' && !param.measured && (param.dotnet === 'Int64' || param.dotnet === 'Double' || param.dotnet === 'IntPtr')) return 'MAY';
     // The .NET types' own conversions: a whole number or a `char` to `decimal`, a whole number to `BigInteger`.
-    if (WHOLE_NUMBERS.has(arg.dotnet) && (param.dotnet === 'Decimal' || param.dotnet === 'BigInteger')) return UNKNOWN;
-    if (arg.dotnet === 'Char' && param.dotnet === 'Decimal') return UNKNOWN;
-    return arg.dotnet === 'Int32' && (param.dotnet === 'Int64' || param.dotnet === 'Double' || param.dotnet === 'IntPtr') ? WIDENED : NEVER;
+    const converts = (WHOLE_NUMBERS.has(arg.dotnet) && (param.dotnet === 'Decimal' || param.dotnet === 'BigInteger')) || (arg.dotnet === 'Char' && param.dotnet === 'Decimal');
+    return converts && !param.measured ? 'MAY' : 'NEVER';
   }
   const argTypes = 'project' in arg ? arg.project : [];
   const paramTypes = 'project' in param ? param.project : [];
-  if (('project' in arg && argTypes.length === 0) || ('project' in param && paramTypes.length === 0)) return UNKNOWN;
-  if (argTypes.length > 0 && paramTypes.length > 0) {
-    const wanted = new Set(paramTypes.map((t) => t.id));
-    if (argTypes.some((t) => wanted.has(t.id))) return EXACT;
-    if (inheritedFrom(argTypes, context).some(({ node }) => wanted.has(node.id))) return INHERITED;
-  }
-  // A project type may convert to or from another by its `op_Implicit`, or, a C# one, by an operator the index does not name so.
-  const converts = [...argTypes, ...paramTypes].some((t) => t.language !== 'fsharp' ||
-    context.getNodesByName('op_Implicit').some((n) => containerOfNode(n) === dottedPath(t)));
-  return converts ? UNKNOWN : NEVER;
+  if (('project' in arg && argTypes.length === 0) || ('project' in param && paramTypes.length === 0)) return 'MAY';
+  const taken = new Set(paramTypes.map((t) => t.id));
+  if (argTypes.some((t) => taken.has(t.id))) return new Set([...argTypes, ...paramTypes].map((t) => t.qualifiedName)).size === 1 ? 'EXACT' : 'MAY';
+  const inherited = inheritedFrom(argTypes, context).map(({ node }) => node);
+  if (inherited.some((t) => taken.has(t.id))) return 'MAY';
+  // A base of the parameter's name that is linked to nothing may be the parameter's type.
+  const names = new Set(paramTypes.map((t) => t.name));
+  if (inherited.some((t) => writtenBasesOf(t, context).some((b) => names.has(b.name)))) return 'MAY';
+  return [...inherited, ...inheritedFrom(paramTypes, context).map(({ node }) => node)].some((t) => declaresConversion(t, context)) ? 'MAY' : 'NEVER';
 }
 
-interface Filled {
-  /** Undefined for one that sets a property of the result, and for one of an open-ended list. */
-  param: FsharpParameter | undefined;
-  fit: number;
-  /** It sets a property of the result. */
-  setter?: true;
-}
+/** Whether a type declares a conversion F# applies to an argument: an F# `op_Implicit`, a C# `implicit operator`. */
+const declaresConversion = perNode((type, context): boolean => (type.language === 'fsharp'
+  ? context.getNodesByName('op_Implicit').some((n) => containerOfNode(n) === dottedPath(type))
+  : /\bimplicit\s+operator\b/.test(linesOfFile(type.filePath, context).slice(type.startLine - 1, type.endLine).join('\n'))));
 
-/** How a call fills one overload: how each argument fits the parameter it fills, and what F# holds against it. */
-interface OverloadFit extends MemberCandidate {
-  /** Per argument, the parameter it fills, undefined for one it sets a property with or an open-ended list takes. */
-  filled: Filled[];
-  parameters: FsharpParameter[] | undefined;
-  /** Its one parameter takes the whole argument list: `()` itself, or a tuple. */
-  whole: boolean;
-  /** Its last parameter is a `[<ParamArray>]`. */
-  spread: boolean;
-  /** `[<Out>]` parameters the call leaves out, whose values come back beside its result. */
-  returned: boolean;
-  /** Optional parameters the call leaves out. */
-  omitted: number;
-}
-
-/** How a call with `args`, whose types are `shapes`, fills `candidate`; null when it can't. */
-function fitOf(candidate: MemberCandidate, args: readonly FsharpArgument[], shapes: readonly (TypeShape | 'any')[], context: ResolutionContext): OverloadFit | null {
-  const parameters = parametersOf(candidate.node, context);
-  if (!parameters) return { ...candidate, filled: args.map(() => ({ param: undefined, fit: UNKNOWN })), parameters, whole: false, spread: false, returned: false, omitted: 0 };
+/**
+ * How `candidate` takes a call with `args`, whose types are `shapes`: `EXACT`
+ * when each argument fills a parameter of its very type and every parameter is
+ * filled.
+ */
+function fitOf(candidate: Node, args: readonly FsharpArgument[], shapes: readonly (TypeShape | 'any')[], context: ResolutionContext): Fit {
+  const parameters = parametersOf(candidate, context);
+  if (!parameters) return 'MAY';
   const last = parameters.length - 1;
   const variadic = last >= 0 && parameters[last]!.paramArray;
-  const within = scopeAtNode(candidate.node, context);
   const alone = parameters.length === 1 && !variadic && args.length !== 1 && args.every((a) => a.named === undefined) ? parameters[0]! : undefined;
-  if (alone && takesWholeList(alone, args.length, within, context)) {
-    return { ...candidate, filled: args.map(() => ({ param: undefined, fit: UNKNOWN })), parameters, whole: true, spread: false, returned: false, omitted: 0 };
-  }
+  if (alone && takesWholeList(alone, args.length, candidate, context)) return 'MAY';
   const left = new Set(parameters);
-  const filled: OverloadFit['filled'] = [];
+  let fits: Fit = 'EXACT';
   let position = 0;
   for (const [i, arg] of args.entries()) {
     let param: FsharpParameter | undefined;
@@ -1211,29 +1361,29 @@ function fitOf(candidate: MemberCandidate, args: readonly FsharpArgument[], shap
       param = parameters.find((p) => p.name === arg.named);
       if (param === undefined) {
         // An `override` or `default` may name a parameter otherwise than what it overrides, whose names a call uses.
-        if (isOverride(candidate.node)) return { ...candidate, filled: args.map(() => ({ param: undefined, fit: UNKNOWN })), parameters, whole: false, spread: false, returned: false, omitted: 0 };
-        if (arg.option || !mayHaveProperty(candidate.node, arg.named, context)) return null;
-        filled.push({ param, fit: EXACT, setter: true });
+        if (isOverride(candidate)) return 'MAY';
+        if (arg.option || !mayHaveProperty(candidate, arg.named, context)) return 'NEVER';
+        fits = 'MAY';
         continue;
       }
-      if (!left.has(param)) return null;
+      if (!left.has(param)) return 'NEVER';
     } else {
-      if (position > last && !variadic) return null;
+      if (position > last && !variadic) return 'NEVER';
       if (!variadic || position < last) param = parameters[position];
       position++;
     }
     if (param) left.delete(param);
     // An `[<Out>]` takes the address of a value (`&v`), so nothing whose own type is known.
     const known = shapes[i]!;
-    if (param?.out && takesAddress(param, candidate.node) && known !== null && known !== 'any' && !('external' in known)) return null;
-    const shape = param?.type ? shapeOfWritten(param.type, within, context) : null;
-    const fit = param ? argumentFits(shapes[i]!, shape, context) : UNKNOWN;
-    if (fit === NEVER) return null;
-    filled.push({ param, fit });
+    if (param?.out && takesAddress(param, candidate) && known !== null && known !== 'any' && !('external' in known)) return 'NEVER';
+    const fit = param?.type ? argumentFits(known, shapeOfParameter(param.type, candidate, context), context) : 'MAY';
+    if (fit === 'NEVER') return 'NEVER';
+    // `List<int>` and `List<string>` are of one name.
+    if (fit === 'MAY' || (param?.type?.kind === 'name' && param.type.args !== undefined)) fits = 'MAY';
   }
   if (variadic) left.delete(parameters[last]!);
-  if ([...left].some((p) => !p.optional && !p.out)) return null;
-  return { ...candidate, filled, parameters, whole: false, spread: variadic, returned: [...left].some((p) => p.out === true), omitted: [...left].filter((p) => p.optional).length };
+  if ([...left].some((p) => !p.optional && !p.out)) return 'NEVER';
+  return left.size > 0 || variadic ? 'MAY' : fits;
 }
 
 /** Whether a parameter that hands a value back is one of an address: a C# `out`, an F# `byref`. */
@@ -1243,9 +1393,8 @@ const takesAddress = (parameter: FsharpParameter, method: Node): boolean =>
 /** Whether what a call of `method` returns can have a property `name`: not when its type is a .NET primitive, or the project's and without one. */
 function mayHaveProperty(method: Node, name: string, context: ResolutionContext): boolean {
   if (!method.returnType) return true;
-  if (primitiveNamed(method.returnType)) return false;
   const types = resultTypes(method, context, 0);
-  if (types.length === 0) return true;
+  if (types.length === 0) return primitiveNamed(method.returnType) === null;
   const inherited = inheritedFrom(types, context);
   const known = inherited.every(({ node }) => node.language === 'fsharp');
   return !known || context.getNodesByName(name).some((n) => n.kind !== 'method' && isTypeMember(n) && depthOfMember(n, inherited, context) >= 0);
@@ -1255,12 +1404,14 @@ function mayHaveProperty(method: Node, name: string, context: ResolutionContext)
  * Whether a method's one parameter takes a whole argument list: `m ()` hands
  * `()` itself, and `m (a, b)` a tuple, to a parameter of no written type, a
  * type variable, `obj`, or an abbreviation no one name says the type of; `m ()`
- * also to a `unit`, `m (a, b)` to a tuple.
+ * also to a `unit`, `m (a, b)` to a tuple (`int * string`, but not `int[]` or
+ * `int -> int`).
  */
-function takesWholeList(parameter: FsharpParameter, count: number, within: FsharpRefScope, context: ResolutionContext): boolean {
+function takesWholeList(parameter: FsharpParameter, count: number, at: Node, context: ResolutionContext): boolean {
   if (count === 0 && (parameter.optional || parameter.out)) return false;
+  if (parameter.type?.kind === 'compound' && parameter.written !== undefined) return count > 0 && parameter.written.includes('*');
   if (parameter.type?.kind !== 'name') return true;
-  const shape = shapeOfWritten(parameter.type, within, context);
+  const shape = shapeOfParameter(parameter.type, at, context);
   if (shape === null || shape === 'any') return true;
   if ('dotnet' in shape) return shape.dotnet === 'Object' || (count === 0 && shape.dotnet === 'Unit');
   return 'project' in shape && shape.project.length === 0;
@@ -1281,11 +1432,12 @@ function typeKeyOf(parameter: FsharpParameter | undefined, at: Node, context: Re
   const spelled = (types: string): string => types.replace(/[\w.]+/g, (word) => primitiveNamed(word) ?? word).replace(/\s+/g, ' ').replace(/ ?([,<>[\]*]|->) ?/g, '$1').trim();
   if (type.kind === 'compound') return parameter?.written === undefined ? null : `=${spelled(parameter.written)}${owner}`;
   const args = type.args === undefined ? '' : `<${spelled(type.args)}>${owner}`;
-  const shape = shapeOfWritten(type, scopeAtNode(at, context), context);
+  const shape = shapeOfParameter(type, at, context);
   if (shape === null || shape === 'any') return null;
   if ('dotnet' in shape) return `${shape.dotnet}${args}`;
   if ('external' in shape) return `~${shape.external}${args}`;
-  return shape.project.length > 0 ? `${shape.project.map((t) => dottedPath(t)).sort()[0]!}${args}` : null;
+  const paths = new Set(shape.project.map((t) => dottedPath(t)));
+  return paths.size === 1 ? `${[...paths][0]!}${args}` : null;
 }
 
 /** The type keys of the parameters of `node` (see `typeKeyOf`); undefined where its parameters are not known. */
@@ -1307,18 +1459,11 @@ const PARAMETER_KEYS = new WeakMap<ResolutionContext, Map<string, (string | null
  * that writes none and may have them all the same, by a type it leaves open or
  * a variable in its signature.
  */
-function methodTypeParameters(node: Node, context: ResolutionContext): number | undefined {
-  let perContext = METHOD_TYPE_PARAMETERS.get(context);
-  if (!perContext) METHOD_TYPE_PARAMETERS.set(context, (perContext = new Map()));
-  if (!perContext.has(node.id)) {
-    const written = node.language === 'fsharp' ? factsOf(node.filePath, context).declaredTypeParameters.get(node.id) : csharpTypeParameters(csharpDeclaration(node, context)).length;
-    const open = node.signature?.includes("'") || (parameterKeysOf(node, context) ?? [null]).includes(null);
-    perContext.set(node.id, written ?? (open ? undefined : 0));
-  }
-  return perContext.get(node.id);
-}
-
-const METHOD_TYPE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, number | undefined>>();
+const methodTypeParameters = perNode((node, context): number | undefined => {
+  const written = node.language === 'fsharp' ? factsOf(node.filePath, context).declaredTypeParameters.get(node.id) : csharpTypeParameters(csharpDeclaration(node, context))?.length;
+  const open = node.language !== 'fsharp' || node.signature?.includes("'") || (parameterKeysOf(node, context) ?? [null]).includes(null);
+  return written ?? (open ? undefined : 0);
+});
 
 /** Whether a parameter whose type has key `key` may have any type, as far as the source says: none is written, or it is a type variable of the type around it. */
 const mayBeAnyType = (key: string | null): boolean => key === null || /^'\w/.test(key);
@@ -1327,7 +1472,8 @@ const mayBeAnyType = (key: string | null): boolean => key === null || /^'\w/.tes
  * The methods of `all` another hides: one a nearer type declares with the same
  * parameters and as many type parameters, and the one an `override` or `default` is of. That one may state
  * its types another way (`'T` of a generic base) or the override leave them
- * unwritten, so it is the only one further up its parameters can be.
+ * unwritten, so it is the only one further up its parameters can be. A C# one
+ * that is not public hides nothing: F# may not see it.
  */
 function hiddenMethods(all: readonly MemberCandidate[], context: ResolutionContext): Set<string> {
   const own = all.filter((c) => !c.extension && c.node.kind === 'method');
@@ -1349,7 +1495,7 @@ function hiddenMethods(all: readonly MemberCandidate[], context: ResolutionConte
     const alike = byLength.get(keys.length);
     if (alike) alike.push({ candidate, keys });
     else byLength.set(keys.length, [{ candidate, keys }]);
-    if (keys.includes(null)) continue;
+    if (keys.includes(null) || (candidate.node.language === 'csharp' && candidate.node.visibility !== 'public')) continue;
     const signature = signatureOf(candidate.node, keys);
     nearest.set(signature, Math.min(nearest.get(signature) ?? Infinity, candidate.depth));
   }
@@ -1369,112 +1515,32 @@ function hiddenMethods(all: readonly MemberCandidate[], context: ResolutionConte
 
 const HIDDEN_METHODS = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
-/**
- * Whether the source leaves open which of two parameters an argument is for:
- * one takes it by a generic type whose arguments the argument may not have
- * (`Box<int>`), and the other would take that same argument.
- */
-function maySwap(a: Filled, b: Filled, sameType: boolean): boolean {
-  if (sameType) return false;
-  const [x, y] = [a.param?.type, b.param?.type];
-  if (a.fit !== EXACT || x?.kind !== 'name' || x.args === undefined || (!x.own && /^['^]\s?\w+(?:\s*,\s*['^]\s?\w+)*$/.test(x.args))) return false;
-  if (b.fit === EXACT) return y?.kind === 'name' && y.args !== undefined;
-  return b.fit === OBJECT || b.fit === VARIABLE || b.fit === INHERITED;
-}
-
-/**
- * Whether F# takes overload `a` over `b` for a call both fit; false when it
- * takes `b`, neither, or the source does not say. The only one whose
- * parameters have the very types of the arguments is taken, a number F# widens
- * counting as one; of two, the one that widens none. Otherwise F# prefers, in this order (asked of the compiler, case by case): one that takes
- * each argument by a parameter of its own; that spreads no arguments into a list; that leaves out no `[<Out>]`, then no
- * optional parameter; that takes the arguments more closely; a type's own to an
- * extension's; the nearer type's of two instance extensions alike, then the one
- * opened last; one that is not generic; and what a
- * type declares to what it inherits.
- */
-function isPreferred(a: OverloadFit, b: OverloadFit, context: ResolutionContext): boolean {
-  if (a.filled.length === 0 && (a.parameters === undefined || b.parameters === undefined)) return false;
-  if (a.whole !== b.whole) return b.whole;
-  // `M(1, Size = 2)` with a parameter `Size` of one and a property of the other's result: F# takes neither.
-  if (a.filled.some((x, i) => x.setter !== b.filled[i]!.setter)) return false;
-  const [aKeys, bKeys] = [parameterKeysOf(a.node, context), parameterKeysOf(b.node, context)];
-  // Whether both take argument `i` by one type: a key's place is the parameter's, not the argument's.
-  const sameType = (i: number): boolean => {
-    const [x, y] = [a.filled[i]!.param, b.filled[i]!.param];
-    if (!x || !y) return false;
-    const key = aKeys?.[a.parameters!.indexOf(x)] ?? null;
-    return key !== null && key === bKeys?.[b.parameters!.indexOf(y)];
-  };
-  if (a.filled.some((x, i) => maySwap(x, b.filled[i]!, sameType(i)) || maySwap(b.filled[i]!, x, sameType(i)))) return false;
-  const allFit = (o: OverloadFit, least: number): boolean => o.filled.length > 0 && o.filled.every((f) => f.fit >= least);
-  const [aMeets, bMeets] = [allFit(a, WIDENED), allFit(b, WIDENED)];
-  if (bMeets && !aMeets) return false;
-  if (aMeets && bMeets && allFit(a, EXACT) !== allFit(b, EXACT)) return allFit(a, EXACT);
-  if (aMeets && !bMeets) {
-    // Where `a` widens a number, one whose parameter the source does not say the type of may not have to.
-    if (!allFit(a, EXACT) && b.filled.some((f) => f.fit === UNKNOWN) && !b.filled.some((f) => f.fit > UNKNOWN && f.fit < WIDENED)) return false;
-    // One F# would take before `a` for the same types may have them: its parameter states none, or is a `'T` of its type.
-    const before = b.extension ? a.extension !== undefined : a.extension !== undefined || b.depth < a.depth || (b.depth === a.depth && isOverride(b.node)) ||
-      (a.spread && !b.spread) || (a.returned && !b.returned) || (a.omitted > 0 && b.omitted === 0);
-    return !before || b.filled.some((f) => f.fit < WIDENED && (f.fit !== UNKNOWN || (f.param?.type !== undefined && f.param.type.kind !== 'own')));
-  }
-  // Where `b` takes each argument by its very type or by a `'T` of its own type, that `'T` may be the argument's type, and `b` the one meant.
-  if (!bMeets && b.filled.length > 0 && b.filled.every((f) => f.fit >= WIDENED || (f.fit === UNKNOWN && f.param?.type?.kind === 'own'))) return false;
-  let closer = false;
-  let further = false;
-  for (const [i, x] of a.filled.entries()) {
-    const y = b.filled[i]!;
-    if (sameType(i) || (x.fit === VARIABLE && y.fit !== UNKNOWN) || (y.fit === VARIABLE && x.fit !== UNKNOWN) || (x.fit === y.fit && (x.fit === EXACT || x.fit === OBJECT))) continue;
-    // `a` may not take at all what `b` takes by its very type: a `'T` of `a`'s type, a `List<int>` handed an `int`.
-    if (x.fit === UNKNOWN && (x.param?.type?.kind === 'own' || y.fit === EXACT)) return false;
-    if (x.fit === EXACT) closer = true;
-    else if (y.fit === EXACT) further = true;
-    else if (x.fit === UNKNOWN || y.fit === UNKNOWN || x.fit === y.fit) return false;
-    else if (x.fit > y.fit) closer = true;
-    else further = true;
-  }
-  if (a.spread !== b.spread) return b.spread;
-  // Of two open-ended lists F# takes the one of the more precise element, `string` over `obj`, wherever it is declared.
-  if (a.spread && b.spread) {
-    const element = aKeys?.[aKeys.length - 1] ?? null;
-    if (element === null || element !== bKeys?.[bKeys.length - 1]) return false;
-  }
-  if (a.returned !== b.returned) return b.returned;
-  if ((a.omitted > 0) !== (b.omitted > 0)) return b.omitted > 0;
-  if (closer !== further) return closer;
-  if (closer) return false;
-  if (!a.extension !== !b.extension) return !a.extension;
-  if (a.extension && b.extension && !a.node.isStatic && a.depth !== b.depth && aKeys !== undefined && !aKeys.includes(null) && aKeys.join('\n') === bKeys?.join('\n')) return a.depth < b.depth;
-  if (a.extension && b.extension && a.extension.visibleFrom !== b.extension.visibleFrom) return a.extension.visibleFrom > b.extension.visibleFrom;
-  // A parameter of a type says more than one of a bare type variable, whatever else is generic.
-  const open = (o: OverloadFit): boolean => o.filled.some((f) => f.fit === VARIABLE);
-  if (open(a) !== open(b)) return open(b);
-  const generic = (o: OverloadFit): boolean => (methodTypeParameters(o.node, context) ?? 0) > 0;
-  if (generic(a) !== generic(b)) return generic(b);
-  return a.depth < b.depth;
-}
-
 /** Whether a method is written as the `override` or `default` of another. */
 const isOverride = (node: Node): boolean => node.decorators?.some((d) => d === 'override' || d === 'default') === true;
 
 /**
- * Of the overloads `candidates` of one method, the one the call means: the only
- * one its arguments fit, or the one F# prefers to every other that fits. None
- * when none fits, or when the source does not say which is meant, as for a
- * method handed on without arguments (`List.map r.Load`).
+ * Of the methods `candidates` of one name, the one the call means: the only one
+ * its arguments leave. Where they leave several, F# has an order of preference
+ * among them, which turns on more than the source shows: none is said to be
+ * meant. Nor is one where `owner` may have another of the name from outside the
+ * project, unless each argument is of the very type this one takes; nor, of
+ * several, for a method handed on without arguments (`List.map r.Load`).
  */
-function overloadMeant(candidates: readonly MemberCandidate[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
-  if (candidates.length === 1 && candidates[0]!.node.language !== 'fsharp') return [candidates[0]!.node];
+function overloadMeant(candidates: readonly MemberCandidate[], ref: UnresolvedRef, context: ResolutionContext, owner?: MemberOwner): Node[] {
   const { args, typeArgs } = writtenOf(ref, context) ?? {};
-  if (!args) return candidates.length === 1 ? [candidates[0]!.node] : [];
+  const outside = owner !== undefined && mayHaveAnother(candidates[0]!.node.name, args?.length, owner, context);
+  if (!args) return candidates.length === 1 && !outside ? [candidates[0]!.node] : [];
   const shapes = args.map((a) => shapeOfArgument(a.type, scopeOfRef(ref, context), context));
-  const fitting = candidates.filter((c) => typeArgs === undefined || (methodTypeParameters(c.node, context) ?? typeArgs) === typeArgs).flatMap((c) => fitOf(c, args, shapes, context) ?? []);
-  const first = fitting[0];
-  if (first === undefined) return [];
-  // The one F# prefers to every other beats each it is held against, so one pass finds the only one it can be.
-  const best = fitting.reduce((a, b) => (a === b || isPreferred(a, b, context) ? a : b), first);
-  return fitting.every((b) => b === best || isPreferred(best, b, context)) ? [best.node] : [];
+  const fitting = candidates
+    .filter((c) => typeArgs === undefined || (methodTypeParameters(c.node, context) ?? typeArgs) === typeArgs)
+    .map((c) => ({ ...c, fit: fitOf(c.node, args, shapes, context) }))
+    .filter((c) => c.fit !== 'NEVER');
+  const [only] = fitting;
+  if (only === undefined || fitting.length > 1) return [];
+  if (!outside) return [only.node];
+  // F# may not see a C# method that is not public. It takes a type's own, the outside one too, before an extension's, and one without type parameters before one with.
+  const hidden = only.node.language === 'csharp' && only.node.visibility !== 'public';
+  return only.fit !== 'EXACT' || only.extension || hidden || methodTypeParameters(only.node, context) !== 0 ? [] : [only.node];
 }
 
 const FACTS = new WeakMap<ResolutionContext, Map<string, ReturnType<typeof readFileFacts>>>();
@@ -1504,7 +1570,7 @@ function parametersOf(node: Node, context: ResolutionContext): FsharpParameter[]
     const segments = node.qualifiedName.split('::').slice(0, -1);
     const types = segments.flatMap((_, i) => nodesNamedIn(context.getNodesInFile(node.filePath), segments.slice(0, i + 1).join('::')))
       .filter((n) => TYPE_DEFINITION_KINDS.has(n.kind) && containsPosition(n, node.startLine, node.startColumn));
-    const own = new Set(types.flatMap((t) => csharpTypeParameters(csharpDeclaration(t, context))));
+    const own = new Set(types.flatMap((t) => csharpTypeParameters(csharpDeclaration(t, context)) ?? []));
     perContext.set(node.id, csharpParameters(csharpDeclaration(node, context), own));
   }
   return perContext.get(node.id);
@@ -1512,14 +1578,13 @@ function parametersOf(node: Node, context: ResolutionContext): FsharpParameter[]
 
 const CSHARP_PARAMETERS = new WeakMap<ResolutionContext, Map<string, FsharpParameter[] | undefined>>();
 
-/** How many lines a declaration's header is looked for in: a type's own lines can be the whole file. */
-const MAX_HEADER_LINES = 100;
-
 /** The source `node` is declared with, as far as its header can reach. */
 function csharpDeclaration(node: Node, context: ResolutionContext): CsharpDeclaration {
-  const lines = context.getFileLines?.(node.filePath) ?? context.readFile(node.filePath)?.split(/\r?\n/) ?? [];
-  const text = lines.slice(node.startLine - 1, Math.min(node.endLine, node.startLine - 1 + MAX_HEADER_LINES)).join('\n');
-  return { text, at: node.startColumn, name: node.name };
+  return csharpDeclarationIn(linesOfFile(node.filePath, context), node);
+}
+
+function linesOfFile(file: string, context: ResolutionContext): readonly string[] {
+  return context.getFileLines?.(file) ?? context.readFile(file)?.split(/\r?\n/) ?? [];
 }
 
 /** Reference kinds that name a type: only a type can be what they mean. */
@@ -1578,8 +1643,11 @@ export function matchFsharpReference(ref: UnresolvedRef, context: ResolutionCont
  */
 function ofWrittenArity(candidates: Node[], typeArgs: number, context: ResolutionContext): Node[] {
   const arity = (n: Node): number | undefined =>
-    (TYPE_DEFINITION_KINDS.has(n.kind) && n.language === 'fsharp' ? factsOf(n.filePath, context).declaredTypeParameters.get(n.id) : undefined);
-  if (typeArgs === 0 && !candidates.some((n) => arity(n) === 0)) return candidates;
+    (TYPE_DEFINITION_KINDS.has(n.kind) ? typeArityOf(n, context) : undefined);
+  if (typeArgs === 0 && !candidates.some((n) => arity(n) === 0)) {
+    // `Log()` beside `Log<'a>` and `Log<'a, 'b>` alone is the one F# read last, which a path does not say.
+    return new Set(candidates.map(arity).filter((n) => n !== undefined)).size > 1 ? [] : candidates;
+  }
   return candidates.filter((n) => (arity(n) ?? typeArgs) === typeArgs);
 }
 
@@ -1906,6 +1974,8 @@ export function isFsharpCandidateInScope(candidate: Node, ref: UnresolvedRef, co
   if (!SYMBOL_REFERENCE_KINDS.has(ref.referenceKind) || NON_SYMBOL_KINDS.has(candidate.kind)) return true;
   // F#'s lookup reads only F# and C# scopes: a VB `Utils.Parse` is not `Int32.Parse`.
   if (!SCOPED_LANGUAGES.has(candidate.language)) return false;
+  // C#'s `private`, which an explicit implementation of an interface's member is too, ends at its type.
+  if (candidate.language === 'csharp' && candidate.visibility === 'private') return false;
   // A call invokes something; a module is a scope — in any file, so a `module Order` beside `type Order` is not its constructor.
   if (ref.referenceKind === 'calls' && candidate.kind === 'module') return false;
   // `type System.String with …` adds members; it declares no type a name could mean.

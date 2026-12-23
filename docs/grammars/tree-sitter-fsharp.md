@@ -125,16 +125,25 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
 - **An `open` of a namespace outside the project hides C# types declared in no namespace.** After
   `open Vendor.Tools`, a bare `List` may be the vendor's, so it links nothing, even when the project
   has a global C# `List`. Writing `global.List` links it.
-- **Overloads the arguments don't settle link to none of them.** An overload is chosen as F# does,
-  by the arguments passed and the types written in the source. Where only type inference tells them
-  apart (`state.Cons x` on a `char` and a `string` overload), or a parameter's type is a tuple, a
-  function or a list, the call has no link. Nor has one where the choice turns on type arguments:
-  a parameter of the class's own `'T` beside another overload (`Repo<int>` and `Repo<string>` may
-  take different ones), or `Box<int>` beside `Box<string>`.
+- **Overloads the arguments don't settle link to none of them.** A call links to an overload when
+  how many arguments it passes, their names and the types written in the source rule out every
+  other one. F# goes on to rank what is left, and that ranking is not copied. So there is no link
+  where the argument's type only comes from inference (`state.Cons x` on a `char` and a `string`
+  overload), or where two overloads both take it: `Go(int64)` and `Go(obj)` for `r.Go 1`, `Go()` and
+  `Go(?x)` for `r.Go()`, an `internal` or `protected` C# method beside a public one.
+- **Some types are too much alike to tell apart**, and overloads on them link to none: a type's own
+  `'T` beside another type, `Box<int>` beside `Box<string>` or `obj`, `int list` beside `List<int>`,
+  `seq<int>` beside `IEnumerable<int>`, a tuple, function or array beside anything, and two
+  overloads written in both branches of an `#if`.
+- **A type that extends one outside the project may have methods the index can't see.** For
+  `type Log() = inherit TextWriter()`, `log.WriteLine x` links to `Log`'s own `WriteLine` only when
+  every argument is of exactly the type it takes. The same goes for `Equals`, `ToString` and the
+  other methods every object has.
 - **An overloaded method handed on without its arguments has no link**: `List.map r.Load`,
   `1 |> r.Load`.
-- **C#-style extension methods (`[<Extension>]`) are not looked for on a value.** `r.Go 1` links to
-  the type's own `Go`, also where only the extension's fits as closely.
+- **Extension methods of C#'s kind** (`static int Go(this Repo r)`, `[<Extension>]`) **are not looked
+  for on a value.** `r.Go 1` never links to one. Where the project has one of the name, it links to
+  the type's own `Go` only when every argument is of exactly the type that takes.
 - **A member on a value whose type only inference gives has no link**: `x` in `fun x -> x.Name`, the
   result of a function with no written return type unless its body is a constructor call, and `this`
   inside an object expression.
@@ -149,12 +158,15 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
   or `Repo()` beside `type Repo = { … }`): the index does not say which types are records.
 - **A static extension with type parameters of its own, added to a base type,** is linked through
   `Child<int>.Go()` too, where F# does not see it.
+- **`Log()` where only `Log<'a>` and `Log<'a, 'b>` exist** has no link: F# means the one it read
+  last.
 - **`type SB = StringBuilder` is read as a union of one case**, as F# reads it when no type
   `StringBuilder` is in scope, which one file does not show. Written `System.Text.StringBuilder`, it
   is an abbreviation.
 - **Two declarations F# tells apart only by type arguments or by a module of the type's name** can be
   taken for each other: an enum `E` and a union `E<'a>` with a case `A` each, or, inside
-  `module Opt`, its own `let On` and the case `Opt.On`.
+  `module Opt`, its own `let On` and the case `Opt.On`. So can `Log` and `Log<'a>` declared in two
+  files, when written with their namespace: `Shop.Log()` means the one in the later file.
 - **A function the grammar moves out of its module is found only in its own file.** A few
   constructs, such as `try … finally …` on one line in a `match`, end a module early in the tree.
   What follows sits in the namespace, where F# allows no `let`, so nothing in other files links to it.

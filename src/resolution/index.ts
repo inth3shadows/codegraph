@@ -45,6 +45,7 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
+import { csharpHeadersIn } from './csharp-parameters';
 import { readFileFacts } from '../extraction/languages/fsharp-store';
 import { fsharpConfigFiles, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
 import { msbuildDigestText } from './msbuild';
@@ -486,12 +487,17 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
   return languages;
 }
 
+/** The C# declarations F# reads the headers of. */
+const CSHARP_HEADER_KINDS: ReadonlySet<string> = new Set(['method', 'class', 'struct', 'interface', 'enum', 'type_alias']);
+
 /** What an F# or C# file declares that F# names elsewhere are resolved by (see `dotnetDeclarationsOf`). */
 export interface DotnetDeclarations {
   /** Null for a file the index holds nothing of. */
   language: Language | null;
   /** Two of one file are equal when nothing it declares moved. */
   digest: string;
+  /** For a C# file, the `csharpHeaderDigestOf` the index recorded; null when it has none. */
+  headers?: string | null;
 }
 
 /**
@@ -3779,6 +3785,26 @@ export class ReferenceResolver {
       language,
       digest: createHash('sha256').update([...declared, ...this.queries.getSupertypeNamesWrittenIn(file), ...bases].join('\n')).digest('hex'),
     };
+  }
+
+  /**
+   * A digest of what F# names are resolved by that the text of the C# file
+   * `file` says and the graph does not hold: its methods' parameters, what its
+   * types extend, and the conversions they declare. Null when the file is no
+   * longer the one that was indexed.
+   */
+  csharpHeaderDigestOf(file: string): string | null {
+    const indexed = this.queries.getFileByPath(file)?.contentHash;
+    let text: string;
+    try {
+      text = fs.readFileSync(path.join(this.projectRoot, file), 'utf-8');
+    } catch {
+      return null;
+    }
+    if (indexed !== createHash('sha256').update(text).digest('hex')) return null;
+    const declared = this.queries.getNodesByFile(file).filter((n) => CSHARP_HEADER_KINDS.has(n.kind))
+      .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
+    return createHash('sha256').update(csharpHeadersIn(text, declared)).digest('hex');
   }
 
   /** The fingerprint of the workspace map this resolver resolves by (see `workspaceFingerprint`). */

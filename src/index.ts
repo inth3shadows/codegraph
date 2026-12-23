@@ -154,6 +154,8 @@ const WORKSPACE_MANIFESTS_METADATA_KEY = 'js_workspace_manifests';
 const MODULE_CONFIG_METADATA_KEY = 'module_config_snapshot';
 /** With a file's path after it: what the file declared before a sync that has not yet re-opened what that decides (see sync's F# re-open). */
 const DOTNET_BEFORE_METADATA_PREFIX = 'dotnet_declared_before:';
+/** With a C# file's path after it, in a project with F#: a digest of what F# is resolved by that only the file's text says (see `csharpHeaderDigestOf`). */
+const CSHARP_HEADERS_METADATA_PREFIX = 'csharp_headers:';
 /** Metadata key: the frameworks (sorted JSON names) the last full index extracted every file with. */
 const FRAMEWORKS_AT_INDEX_KEY = 'frameworks_at_index';
 /**
@@ -943,6 +945,7 @@ export class CodeGraph {
         if (result.success) this.stampWorkspaceFingerprint();
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
+        if (result.success) this.stampAllCsharpHeaders();
         if (result.success) this.stampIndexedFrameworks();
 
         if (result.success && result.filesIndexed > 0) {
@@ -1102,6 +1105,27 @@ export class CodeGraph {
     try {
       this.queries.setMetadata(PHP_WEB_ROOTS_METADATA_KEY, snapshot);
     } catch { /* metadata is advisory */ }
+  }
+
+  /** Record what `file`'s C# headers say, for a later sync to compare against, and return it; undefined for a file of another language. */
+  private stampCsharpHeaders(file: string): string | null | undefined {
+    if (this.queries.getFileByPath(file)?.language !== 'csharp') {
+      this.queries.deleteMetadata(CSHARP_HEADERS_METADATA_PREFIX + file);
+      return undefined;
+    }
+    const digest = this.resolver.csharpHeaderDigestOf(file);
+    // Null for a file edited since it was indexed: the sync that reads the edit knows nothing of what it said before.
+    if (digest === null) this.queries.deleteMetadata(CSHARP_HEADERS_METADATA_PREFIX + file);
+    else this.queries.setMetadata(CSHARP_HEADERS_METADATA_PREFIX + file, digest);
+    return digest;
+  }
+
+  /** The same for every C# file of a project with F#, once a full index has read them. */
+  private stampAllCsharpHeaders(): void {
+    try {
+      if (this.queries.getFilePathsOfLanguage('fsharp').length === 0) return;
+      this.db.transaction(() => { for (const file of this.queries.getFilePathsOfLanguage('csharp')) this.stampCsharpHeaders(file); });
+    } catch { /* a file with none recorded counts as moved */ }
   }
 
   /** Record the module-config files the index was resolved by, for a later sync to compare against (see sync). */
@@ -1355,8 +1379,14 @@ export class CodeGraph {
         const rememberDotnet = (filePath: string, content: string | undefined): void => {
           if (dotnetBefore.has(filePath)) return;
           const language = this.queries.getFileByPath(filePath)?.language ?? detectLanguage(filePath, content, loadExtensionOverrides(this.projectRoot), this.projectRoot);
-          if (language !== 'fsharp' && !(hasFsharp && language === 'csharp')) return;
+          if (language === 'csharp' && !hasFsharp) {
+            // Nothing is resolved by it now, and what an index with F# recorded of it would be out of date.
+            this.queries.deleteMetadata(CSHARP_HEADERS_METADATA_PREFIX + filePath);
+            return;
+          }
+          if (language !== 'fsharp' && language !== 'csharp') return;
           const before = this.resolver.dotnetDeclarationsOf(filePath);
+          if (before.language === 'csharp') before.headers = this.queries.getMetadata(CSHARP_HEADERS_METADATA_PREFIX + filePath);
           dotnetBefore.set(filePath, before);
           this.queries.setMetadata(DOTNET_BEFORE_METADATA_PREFIX + filePath, JSON.stringify(before));
         };
@@ -1907,8 +1937,11 @@ export class CodeGraph {
         // Crystal do. An edit inside a body re-opens nothing.
         {
           const tFsharp = Date.now();
+          // A C# file whose headers the index has not recorded may have declared anything.
+          const headersMoved = new Map([...dotnetBefore].map(([f, before]) =>
+            [f, this.stampCsharpHeaders(f) !== before.headers || (before.language === 'csharp' && before.headers === null)]));
           const moved = dotnetInterrupted || fsharpSignatureEdits.length > 0 ||
-            [...dotnetBefore].some(([f, before]) => this.resolver.dotnetDeclarationsOf(f).digest !== before.digest);
+            [...dotnetBefore].some(([f, before]) => headersMoved.get(f) || this.resolver.dotnetDeclarationsOf(f).digest !== before.digest);
           if (moved) {
             this.resolver.clearCaches();
             const reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('fsharp');

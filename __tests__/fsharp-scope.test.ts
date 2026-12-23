@@ -1479,8 +1479,8 @@ namespace Web {
     expect(edgesOf('M.fs', 'useMap', ['calls'])).toEqual(['calls:fsharp:M::Box::Map@8']);
   });
 
-  it('lets a call leave an optional parameter out, and prefers the exact type then', () => {
-    expect(edgesOf('M.fs', 'useOpt', ['calls'])).toEqual(['calls:fsharp:M::Box::Opt@10']);
+  it('takes neither of two overloads a call with an optional parameter left out fits', () => {
+    expect(edgesOf('M.fs', 'useOpt', ['calls'])).toEqual([]);
   });
 
   it('reads a named argument\'s label as the parameter it sets, and an equality handed to a function as a value', () => {

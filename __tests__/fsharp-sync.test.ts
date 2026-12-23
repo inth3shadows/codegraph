@@ -285,3 +285,103 @@ type Repo() =
     expect(calls(graph)).toEqual(['calls App.Use::f -> Shop::Core::M::go']);
   });
 });
+
+it('every memo of fsharp-scope.ts is dropped after a sync', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/resolution/fsharp-scope.ts'), 'utf8');
+  const clear = /export function clearFsharpScopeCaches[\s\S]*?\n}/.exec(source)![0];
+  const memos = [...source.matchAll(/^const (\w+) = new WeakMap<ResolutionContext/gm)].map((m) => m[1]!);
+  expect(memos.length).toBeGreaterThan(10);
+  expect(memos.filter((memo) => !clear.includes(`${memo}.delete(context)`))).toEqual([]);
+});
+
+describe('round 8: a sync reads what the text of a changed file says, not what it said before', () => {
+  const use = 'module App.Use\nopen Shop\nlet f (r: Repo) = r.Save(1)\n';
+  const callOf = (graph: CodeGraph): string[] => {
+    const f = graph.getNodesInFile('Use.fs').find((n) => n.name === 'f')!;
+    return graph.getOutgoingEdgesFrom([f.id]).filter((e) => e.kind === 'calls').map((e) => graph.getNode(e.target)!)
+      .map((n) => `${n.filePath}:${n.startLine}`);
+  };
+  const cs = (first: string, second: string): string => `namespace Shop;\npublic class Repo {\n  public int Save(${first}) { return 1; }\n  public int Save(${second}) { return 1; }\n}\n`;
+
+  it.each<[string, Files, Files, string[], string[]]>([
+    ["the types of a C# method's parameters", { 'Repo.cs': cs('int x', 'string x') }, { 'Repo.cs': cs('string x', 'int x') }, ['Repo.cs:3'], ['Repo.cs:4']],
+    ['a C# parameter that may now be left out', { 'Repo.cs': cs('int x, int y', 'int x') }, { 'Repo.cs': cs('int x, int y = 1', 'int x') }, ['Repo.cs:4'], []],
+    ["a C# type's base", {
+      'Repo.cs': 'namespace Shop;\npublic class Repo : Base { public int Save(string x) { return 1; } }\n',
+      'Base.cs': 'namespace Shop;\npublic class Base { public int Save(int x) { return 1; } }\npublic class Base<T> {\n  public int Save(int x) { return 1; }\n}\n',
+    }, { 'Repo.cs': 'namespace Shop;\npublic class Repo : Base<int> { public int Save(string x) { return 1; } }\n' }, ['Base.cs:2'], ['Base.cs:4']],
+    ['a conversion a C# type declares', {
+      'Repo.cs': 'namespace Shop;\npublic class Repo {\n  public int Save(Key x) { return 1; }\n  public int Save(object x) { return 1; }\n}\npublic class Key { }\n',
+    }, { 'Repo.cs': 'namespace Shop;\npublic class Repo {\n  public int Save(Key x) { return 1; }\n  public int Save(object x) { return 1; }\n}\npublic class Key { public static implicit operator Key(int x) => null; }\n' }, ['Repo.cs:4'], []],
+  ])('%s', async (_what, files, edit, was, is) => {
+    const before = { ...files, 'Use.fs': use };
+    const root = tempRoot();
+    write(root, before);
+    const graph = await CodeGraph.init(root, { index: true });
+    graphs.push(graph);
+    expect(callOf(graph)).toEqual(was);
+    write(root, edit);
+    await graph.sync();
+    const fresh = tempRoot();
+    write(fresh, { ...before, ...edit });
+    const full = await CodeGraph.init(fresh, { index: true });
+    graphs.push(full);
+    expect(callOf(full)).toEqual(is);
+    expect(callOf(graph)).toEqual(is);
+  });
+
+  it('the type parameters an F# method is given', async () => {
+    const lib = (params: string): string => `namespace Shop\ntype Repo() =\n    member _.Save${params}(x: int) = 1\n`;
+    const root = tempRoot();
+    write(root, { 'A.fs': lib(''), 'Use.fs': 'module App.Use\nopen Shop\nlet f (r: Repo) = r.Save<string>(1)\n' });
+    const graph = await CodeGraph.init(root, { index: true });
+    graphs.push(graph);
+    expect(callOf(graph)).toEqual([]);
+    write(root, { 'A.fs': lib("<'U>") });
+    await graph.sync();
+    expect(callOf(graph)).toEqual(['A.fs:3']);
+  });
+
+  it('two edits of one C# file, the second after the index is opened again', async () => {
+    const root = tempRoot();
+    write(root, { 'Repo.cs': cs('int x', 'string x'), 'Use.fs': use });
+    const first = await CodeGraph.init(root, { index: true });
+    write(root, { 'Repo.cs': cs('string x', 'int x') });
+    await first.sync();
+    expect(callOf(first)).toEqual(['Repo.cs:4']);
+    first.close();
+    const graph = await CodeGraph.open(root);
+    graphs.push(graph);
+    write(root, { 'Repo.cs': cs('int x', 'string x') });
+    await graph.sync();
+    expect(callOf(graph)).toEqual(['Repo.cs:3']);
+  });
+
+  it('a C# file edited while the project had no F#', async () => {
+    const root = tempRoot();
+    write(root, { 'Repo.cs': cs('int x', 'string x'), 'Use.fs': use });
+    const graph = await CodeGraph.init(root, { index: true });
+    graphs.push(graph);
+    for (const [edit, is] of [
+      [{ 'Use.fs': null }], [{ 'Repo.cs': cs('string x', 'int x') }],
+      [{ 'Use.fs': use }, 'Repo.cs:4'], [{ 'Repo.cs': cs('int x', 'string x') }, 'Repo.cs:3'],
+    ] as [Files, string?][]) {
+      write(root, edit);
+      await graph.sync();
+      if (is) expect(callOf(graph)).toEqual([is]);
+    }
+  });
+
+  it('the first F# file of a C# project', async () => {
+    const root = tempRoot();
+    write(root, { 'Repo.cs': cs('int x', 'string x') });
+    const graph = await CodeGraph.init(root, { index: true });
+    graphs.push(graph);
+    write(root, { 'Use.fs': use });
+    await graph.sync();
+    expect(callOf(graph)).toEqual(['Repo.cs:3']);
+    write(root, { 'Repo.cs': cs('string x', 'int x') });
+    await graph.sync();
+    expect(callOf(graph)).toEqual(['Repo.cs:4']);
+  });
+});
