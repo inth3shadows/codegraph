@@ -701,7 +701,9 @@ function extractContainer(
   const nameNode = getChildByField(node, 'name');
   if (!nameNode) return false;
 
-  const created = ctx.createNode(kind, typeName(nameNode, ctx.source), node);
+  // Only a private one says so: what a file keeps to itself isn't another file's of the name.
+  const visibility = visibilityOf(node);
+  const created = ctx.createNode(kind, typeName(nameNode, ctx.source), node, visibility === 'private' ? { visibility } : {});
   if (!created) return false;
   if (kind === 'module') recordCrystalTypeHead(created, node);
 

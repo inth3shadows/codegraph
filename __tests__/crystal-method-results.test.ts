@@ -23,7 +23,10 @@ end
 
 async function index(files: Record<string, string>): Promise<{ cg: CodeGraph; root: string }> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-crystal-made-'));
-  for (const [rel, src] of Object.entries(files)) fs.writeFileSync(path.join(root, rel), src);
+  for (const [rel, src] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), src);
+  }
   const cg = CodeGraph.initSync(root);
   await cg.indexAll();
   cg.resolveReferences();
@@ -41,7 +44,8 @@ function close(cg: CodeGraph, root: string): void {
   fs.rmSync(root, { recursive: true, force: true });
 }
 
-interface Case { runs: string; links: string | null; code: string }
+/** `everywhere`: the method is unsure on every type, so nothing else is made by `new` either. */
+interface Case { runs: string; links: string | null; code: string; everywhere?: true }
 
 const LINKED: Record<string, Case> = {
   'a constant of another type': { runs: 'A::go', links: 'A::go', code: `class Conf
@@ -99,35 +103,54 @@ class App < Par
   end
 end
 App.conf.go` },
-  'the nearer of two types of one name': { runs: 'A::go', links: 'A::go', code: `class Conf
-  X = B.new
-end
-module App
-  class Conf
-    X = A.new
+  'a type under a namespace nothing else declares': { runs: 'Kem::Conf::go', links: 'Kem::Conf::go', code: `class Kem::Conf
+  ONE = new
+  def go
   end
   def self.conf
-    Conf::X
+    ONE
+  end
+end
+Kem::Conf.conf.go` },
+  'a type and a value of another enum with one name': { runs: 'A::go', links: 'A::go', code: `enum Lang
+  App
+  Go
+end
+module App
+  X = A.new
+  def self.conf
+    X
   end
 end
 App.conf.go` },
-  'a type an enclosing scope mixes in, before a top-level one': { runs: 'A::go', links: 'A::go', code: `class Conf
-  X = B.new
+  'a new written on a type of the name of an alias elsewhere': { runs: 'A::go', links: 'A::go', code: `struct Note
 end
-module Mix
-  class Conf
-    X = A.new
+def Note.new(text : String)
+  new
+end
+module Other
+  alias Note = String
+end
+module App
+  X = A.new
+  def self.conf
+    X
   end
 end
-module Out
-  include Mix
-  class App
-    def self.conf
-      Conf::X
-    end
+App.conf.go` },
+  'an instance method named new': { runs: 'C::go', links: 'C::go', code: `class C
+  def new
+  end
+  def go
   end
 end
-Out::App.conf.go` },
+module App
+  X = C.new
+  def self.conf
+    X
+  end
+end
+App.conf.go` },
   'extend self': { runs: 'A::go', links: 'A::go', code: `module App
   extend self
   X = A.new
@@ -364,7 +387,7 @@ class C
   end
 end
 ${conf('X', 'X = C.new')}` },
-  'a bare new, beside the program\'s': { runs: 'B::go', links: null, code: `macro new
+  'a bare new, beside the program\'s': { runs: 'C::go', links: null, code: `macro new
   B.new
 end
 class C
@@ -388,7 +411,7 @@ class C
   end
 end
 C.conf.go` },
-  'a superclass that is not in the index': { runs: 'unknown', links: null, code: `class C < Shard::Base
+  'a superclass that is not in the index': { runs: 'whatever its new makes', links: null, code: `class C < Shard::Base
   def go
   end
 end
@@ -411,7 +434,7 @@ class Outer < Par
   end
 end
 Outer.conf.go` },
-  'a method that returns Nil, whatever its body is': { runs: 'Nil::go', links: null, code: conf('X').replace('self.conf', 'self.conf : Nil') },
+  'a method that returns Nil, whatever its body is': { runs: 'no go: it is nil', links: null, code: conf('X').replace('self.conf', 'self.conf : Nil') },
   'an enum member that hides the type': { runs: 'B::go', links: null, code: `class Red
   X = A.new
   def self.conf
@@ -429,6 +452,177 @@ enum Color
   end
 end
 Color::Red.t` },
+  'the nearer of two types of one name': { runs: 'A::go', links: null, code: `class Conf
+  X = B.new
+end
+module App
+  class Conf
+    X = A.new
+  end
+  def self.conf
+    Conf::X
+  end
+end
+App.conf.go` },
+  'a type an enclosing scope mixes in, before a top-level one': { runs: 'A::go', links: null, code: `class Conf
+  X = B.new
+end
+module Mix
+  class Conf
+    X = A.new
+  end
+end
+module Out
+  include Mix
+  class App
+    def self.conf
+      Conf::X
+    end
+  end
+end
+Out::App.conf.go` },
+  'a new in a class of the same path inside another type': { runs: 'Ns::C::go', links: null, code: `module Ns
+  class C
+    def go
+    end
+  end
+end
+module Oth
+  class Ns::C
+    def self.new
+      B.new
+    end
+  end
+end
+${conf('X', 'X = Ns::C.new')}` },
+  'a new in a type inside module ::Ns': { runs: 'B::go', links: null, code: `module Ns
+  class C
+    def go
+    end
+  end
+end
+module Oth
+  module ::Ns
+    class C
+      def self.new
+        B.new
+      end
+    end
+  end
+end
+${conf('X', 'X = Ns::C.new')}` },
+  'a method declared to return an alias, which may be Nil': { runs: 'no go: it is nil', links: null, code: `alias N = Nil
+${conf('X').replace('self.conf', 'self.conf : N')}` },
+  'a new written through an alias': { runs: 'B::go', links: null, everywhere: true, code: `class C
+  def go
+  end
+end
+alias C2 = C
+def C2.new
+  B.new
+end
+${conf('X', 'X = C.new')}` },
+  'a superclass that the enclosing type\'s parent hides': { runs: 'B::go', links: null, code: `class Base
+end
+class Par
+  class Base
+    def self.new
+      B.new
+    end
+  end
+end
+class Outer < Par
+  class C < Base
+    def go
+    end
+  end
+  X = C.new
+  def self.conf
+    X
+  end
+end
+Outer.conf.go` },
+  'a superclass that an alias names': { runs: 'B::go', links: null, code: `class Base
+end
+class Maker
+  def self.new
+    B.new
+  end
+end
+module App
+  alias Base = Maker
+  class C < Base
+    def go
+    end
+  end
+  X = C.new
+  def self.conf
+    X
+  end
+end
+App.conf.go` },
+  'a superclass declared again after its use': { runs: 'B::go', links: null, code: `class Base
+  def self.new
+    B.new
+  end
+end
+module App
+  class C < Base
+    def go
+    end
+  end
+  class Base
+  end
+  X = C.new
+  def self.conf
+    X
+  end
+end
+App.conf.go` },
+  'an included module opened as module ::M': { runs: 'B::go', links: null, code: `module M
+end
+module Oth
+  module ::M
+    macro new
+      B.new
+    end
+  end
+end
+class C
+  include M
+  def go
+  end
+end
+${conf('X', 'X = C.new')}` },
+  'a type parameter a mixin binds': { runs: 'B::go', links: null, code: `class Model
+  def go
+  end
+end
+module Repo(Model)
+end
+module App
+  include Repo(B)
+  X = Model.new
+  def self.conf
+    X
+  end
+end
+App.conf.go` },
+  'a method written on a type nested in its namesake': { runs: 'A::go', links: null, code: `class Base
+  X = A.new
+  def self.conf
+    X
+  end
+end
+class App < Base
+  Y = B.new
+  class App
+  end
+  def App.conf
+    Y
+  end
+end
+App.conf.go` },
   'a call on what new made': { runs: 'A::go', links: null, code: conf('X', 'X = A.new.tap { }') },
 };
 
@@ -443,12 +637,12 @@ describe('Crystal: a call on what a class method returns (fork #51)', () => {
     }
   });
 
-  it.each(Object.entries(SILENT))('stays silent for %s', async (_name, { code }) => {
+  it.each(Object.entries(SILENT))('stays silent for %s', async (_name, { code, everywhere }) => {
     // The plain form beside it links, so silence isn't the rule being off.
     const { cg, root } = await index({ 'main.cr': `${TWO}${code}\n`, 'ok.cr': 'class Plain\n  def go\n  end\n  ONE = Plain.new\n  def self.one\n    ONE\n  end\nend\nPlain.one.go\n' });
     try {
       expect(goes(cg, 'main.cr')).toEqual([]);
-      expect(goes(cg, 'ok.cr')).toEqual(['Plain::go']);
+      expect(goes(cg, 'ok.cr')).toEqual(everywhere ? [] : ['Plain::go']);
     } finally {
       close(cg, root);
     }
@@ -459,6 +653,13 @@ describe('Crystal: a call on what a class method returns (fork #51)', () => {
   it.each(Object.entries({
     'a private class and its namesake in another file': {
       'a.cr': PRIVATE, 'app.cr': `${PRIVATE}module App\n  I = Impl.new\n  def self.conf\n    I\n  end\nend\n`,
+    },
+    'a private module and its namesake in another file': {
+      'a.cr': 'private module Impl\n  class Conf\n    def go\n    end\n  end\nend\n',
+      'app.cr': 'private module Impl\n  class Conf\n    def go\n    end\n  end\nend\nmodule App\n  I = Impl::Conf.new\n  def self.conf\n    I\n  end\nend\n',
+    },
+    'another file\'s private class of a library\'s name': {
+      'a.cr': 'private class Deque\n  def go\n  end\nend\n', 'app.cr': 'module App\n  I = Deque(Int32).new\n  def self.conf\n    I\n  end\nend\n',
     },
     'a type two files each mix in': {
       'ab.cr': TWO, 'mix.cr': 'module M1\n  class Conf\n    X = A.new\n  end\nend\nmodule M2\n  class Conf\n    X = B.new\n  end\nend\n',
@@ -478,6 +679,18 @@ describe('Crystal: a call on what a class method returns (fork #51)', () => {
     const { cg, root } = await index({ 'app.cr': `${PRIVATE}module App\n  I = Impl.new\n  def App.conf\n    I\n  end\nend\n`, 'x.cr': 'App.conf.go\n' });
     try {
       expect(goes(cg, 'x.cr')).toEqual(['Impl::go']);
+    } finally {
+      close(cg, root);
+    }
+  });
+
+  it('leaves production alone when a spec reopens what it uses', async () => {
+    const { cg, root } = await index({
+      'types.cr': TWO, 'app.cr': 'module App\n  X = A.new\n  def self.conf\n    X\n  end\nend\n', 'x.cr': 'App.conf.go\n',
+      'spec/a_spec.cr': 'private class A\nend\nclass A\n  def self.new\n    1\n  end\nend\nmodule ::App\n  Z = 1\nend\ndef App.conf\n  1\nend\n',
+    });
+    try {
+      expect(goes(cg, 'x.cr')).toEqual(['A::go']);
     } finally {
       close(cg, root);
     }

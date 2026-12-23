@@ -58,7 +58,7 @@ const CONSTANT_KINDS: ReadonlySet<string> = new Set([...NAMESPACE_KINDS, ...VALU
 /** A Crystal constant names a struct or an enum as well. */
 const CRYSTAL_NAMESPACE_KINDS: ReadonlySet<string> = new Set([...NAMESPACE_KINDS, 'struct', 'enum']);
 /** And an `alias` is a constant: the lookup stops at it, never passing on to an outer namesake. */
-export const CRYSTAL_CONSTANT_KINDS: ReadonlySet<string> = new Set([...CRYSTAL_NAMESPACE_KINDS, ...VALUE_KINDS, 'type_alias']);
+const CRYSTAL_CONSTANT_KINDS: ReadonlySet<string> = new Set([...CRYSTAL_NAMESPACE_KINDS, ...VALUE_KINDS, 'type_alias']);
 
 /**
  * What a Ruby `references` ref written as a constant path names, or the
