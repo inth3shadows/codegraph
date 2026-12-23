@@ -1496,11 +1496,21 @@ function fitOf(candidate: MemberCandidate, args: readonly FsharpArgument[] | und
   return { ...candidate, filled, parameters, whole: false, spread: variadic, returned: [...left].some((p) => p.out === true), omitted: [...left].filter((p) => p.optional).length };
 }
 
-/** Whether two methods are declared with the same parameter types, all written. */
+/** Whether two methods are declared with the same parameter types, all written, whatever abbreviates them. */
 function haveSameParameters(a: Node, b: Node, context: ResolutionContext): boolean {
   if (a.kind !== 'method' || b.kind !== 'method') return false;
   const [x, y] = [parametersOf(a, context), parametersOf(b, context)];
-  return x !== undefined && x.length === y?.length && x.every((p, i) => sameWritten(p, y[i]));
+  if (x === undefined || x.length !== y?.length) return false;
+  const nameOf = (type: WrittenType | undefined, at: Node): string | null => {
+    const shape = type ? shapeOfWritten(type, scopeAtNode(at, context), context) : null;
+    if (shape === null || shape === 'any') return null;
+    return 'dotnet' in shape ? shape.dotnet : 'project' in shape && shape.project.length === 1 ? shape.project[0]!.id : null;
+  };
+  return x.every((p, i) => {
+    if (sameWritten(p, y[i])) return true;
+    const name = nameOf(p.type, a);
+    return name !== null && name === nameOf(y[i]!.type, b);
+  });
 }
 
 /** Whether two parameters are written with one type. */
@@ -1514,8 +1524,8 @@ const sameWritten = (a: FsharpParameter | undefined, b: FsharpParameter | undefi
  * prefers, in this order (asked of the compiler, case by case): one that takes
  * each argument by a parameter of its own; that spreads no arguments into a list; that leaves out no `[<Out>]`, then no
  * optional parameter; that takes the arguments more closely; a type's own to an
- * extension's; the nearer type's of two extensions alike, then the one opened
- * last; one that is not generic; and what a
+ * extension's; the nearer type's of two instance extensions alike, then the one
+ * opened last; one that is not generic; and what a
  * type declares to what it inherits.
  */
 function isPreferred(a: OverloadFit, b: OverloadFit, context: ResolutionContext): boolean {
@@ -1545,7 +1555,7 @@ function isPreferred(a: OverloadFit, b: OverloadFit, context: ResolutionContext)
   if (closer !== further) return closer;
   if (closer) return false;
   if (!a.extension !== !b.extension) return !a.extension;
-  if (a.extension && b.extension && a.depth !== b.depth && haveSameParameters(a.node, b.node, context)) return a.depth < b.depth;
+  if (a.extension && b.extension && !a.node.isStatic && a.depth !== b.depth && haveSameParameters(a.node, b.node, context)) return a.depth < b.depth;
   if (a.extension && b.extension && a.extension.visibleFrom !== b.extension.visibleFrom) return a.extension.visibleFrom > b.extension.visibleFrom;
   const generic = (o: OverloadFit): boolean => o.filled.some((f) => f.fit === VARIABLE);
   if (generic(a) !== generic(b)) return generic(b);

@@ -570,6 +570,63 @@ module S =
     });
   });
 
+  it('of two extensions of one signature on a type and its base, the nearer instance one, the static one opened last', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Base() =
+    member _.P = 1
+type Mid() =
+    inherit Base()
+    member _.Q = 1
+module E1 =
+    type Mid with
+        member _.Go() = 1
+        static member Ho() = 1
+module E2 =
+    type Base with
+        member _.Go() = 2
+        static member Ho() = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.E1
+open Shop.E2
+let f1 (m: Mid) = m.Go()
+let f2 () = Mid.Ho()
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:9', f2: 'A.fs:14' },
+    });
+  });
+
+  it('two parameter lists are one signature however their types are abbreviated', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Name = string
+type Base() =
+    member _.Own(x: string) = 1
+type Low() =
+    inherit Base()
+    member _.Own(x: Name) = 2
+module E1 =
+    type Base with
+        member _.Go(x: string) = 1
+module E2 =
+    type Low with
+        member _.Go(x: Name) = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.E2
+open Shop.E1
+let f1 (v: Low) = v.Go("a")
+let f2 (v: Low) = v.Own("a")
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:13', f2: 'A.fs:7' },
+    });
+  });
+
   // `I`, `L` and `Mk` it rejects: neither overload is better.
   it('how F# ranks two overloads a call fits', async () => {
     await expectLinks({

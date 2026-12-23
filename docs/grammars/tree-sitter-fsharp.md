@@ -123,16 +123,22 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
 - **An `open` of a namespace outside the project hides C# types declared in no namespace.** After
   `open Vendor.Tools`, a bare `List` may be the vendor's, so it links nothing, even when the project
   has a global C# `List`. Writing `global.List` links it.
-- **Overloads the arguments don't settle link to one of them.** An overload is chosen by how many
-  arguments are passed and by the types written in the source. Where only type inference tells them
-  apart (`state.Cons x` on a `char` and a `string` overload), the link may go to the wrong one.
+- **Overloads the arguments don't settle link to none of them.** An overload is chosen as F# does,
+  by the arguments passed and the types written in the source. Where only type inference tells them
+  apart (`state.Cons x` on a `char` and a `string` overload), or a parameter's type is a tuple, a
+  function or a list, the call has no link.
+- **A member on a value whose type only inference gives has no link**: `x` in `fun x -> x.Name`, the
+  result of a function with no written return type unless its body is a constructor call, and `this`
+  inside an object expression.
 - **An extension of a type outside the project can stand in for that type's own member.** The index
   does not hold the members of `Async`, so `Async.AwaitTask t` links to a project's
   `type Async with static member AwaitTask`, also where the call means FSharp.Core's.
 - **`Error`, `Ok` and other FSharp.Core names a project case shadows stay shadowed**, also after a
   later `open` that brings FSharp.Core's back.
-- **Two types of one name that differ only in type arguments share their members** (`Repo` and
-  `Repo<'a>`), when a member is written on a value whose type is stated without them.
+- **`Repo.Make 1` where only `Repo<'a>` has `Make`** has no link if a `Repo` without type arguments
+  exists too: a name written without them means that one.
+- **A record type can take a call meant for a union case of its name** (`Repo 1` beside
+  `type Repo = { … }`): the index does not say which types are records.
 - **A function the grammar moves out of its module is found only in its own file.** A few
   constructs, such as `try … finally …` on one line in a `match`, end a module early in the tree.
   What follows sits in the namespace, where F# allows no `let`, so nothing in other files links to it.
@@ -140,4 +146,12 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
   of them may link to a case of the same name in another type.
 - **A sync re-resolves the project's F# when a declaration moves.** Editing what an F# or C# file
   declares (a name, type, attribute, parameter, base type or `open`) re-opens every F# reference.
-  An edit inside a body re-opens nothing outside its file.
+  An edit inside a body re-opens nothing outside its file. In a project with F#, the same edit to a
+  C# or Razor file, and any edit to an `_Imports.razor`, also re-opens the C# and Razor references
+  written with a name F# declares.
+
+## Checking the links against the F# compiler
+
+`scripts/fsharp-referee/` holds each F# link against what the F# compiler says the name means, on
+random programs and on real projects. Run it for any change to `fsharp-scope.ts`: reading the code
+has missed what it finds. Its README says how.
