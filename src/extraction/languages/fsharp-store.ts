@@ -37,6 +37,11 @@ export type FsharpPosition =
   /** A record expression: `{ Name = n; Email = e }`. */
   | 'record';
 
+/** A type's path without the counts of its type arguments: ``Repo`1.Items`` → `Repo.Items`. */
+export function withoutTypeArguments(path: string): string {
+  return path.replace(/`\d+(?=\.|$)/g, '');
+}
+
 /** A type as a declaration writes it, as far as overloads are told apart by it. */
 export type WrittenType =
   /** `int`, `Repo`, `Map<string, int>` (its arguments left out), as a dotted path. */
@@ -67,10 +72,14 @@ export interface FsharpParameter {
   name?: string;
   /** Absent when no type is written. */
   type?: WrittenType;
+  /** That type as it is spelled, its arguments too: `Map<string, int>`. */
+  written?: string;
   /** A call may leave it out: `?b`, `[<Optional>]`. */
   optional: boolean;
   /** It takes any number of trailing arguments: `[<ParamArray>]`. */
   paramArray: boolean;
+  /** `[<Out>]`: a call that leaves it out gets its value back beside the result. */
+  out?: boolean;
 }
 
 /** What the tree shows where an F# reference is written. */
@@ -78,8 +87,12 @@ export interface FsharpSite {
   /** The name path as written: `['Calc', 'helper']`, `['_', 'Add']` for a member on an expression. */
   path: string[];
   position: FsharpPosition;
-  /** Written on a local value; `receiverType` is that value's type when the source states it. */
+  /** Written on a local value. */
   onValue: boolean;
+  /**
+   * That value's type when the source states it, or the type the name is written through with type
+   * arguments (`Repo<int>.Load`): a path, a generic type's with how many it has (``Repo`1``).
+   */
   receiverType?: string;
   /** How many type arguments the name is written with: `Id<int>` 1, a type written bare 0. Absent when the tree does not show it, and for a call written with none. */
   typeArgs?: number;
@@ -107,16 +120,24 @@ export interface FileFacts {
   parameters: Array<{ nodeId: string; parameters: FsharpParameter[] }>;
   /** How many type parameters each type of the file has as .NET compiles it (`Box<'T>` 1), and as F# declares it, units of measure included, where the tree shows it. */
   typeParameters: Array<{ nodeId: string; count: number; declared: number }>;
+  /** What each type abbreviation stands for, where one name says it: `int` of `type UserId = int`. Also what `type Row = Record` names, a union of one case unless `Record` is a type. */
+  abbreviations: Array<{ nodeId: string; target: string }>;
 }
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+/** Raised whenever `TABLES` or what a row means changes: a store of another version holds nothing this one reads. */
+const SCHEMA_VERSION = '2';
+
+const META = 'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)';
+
+const TABLES = `
 CREATE TABLE IF NOT EXISTS parameters (
   file TEXT NOT NULL, node_id TEXT NOT NULL, idx INTEGER NOT NULL, name TEXT,
-  type_kind TEXT, type_name TEXT, optional INTEGER NOT NULL, param_array INTEGER NOT NULL,
+  type_kind TEXT, type_name TEXT, spelled TEXT, optional INTEGER NOT NULL, param_array INTEGER NOT NULL, is_out INTEGER NOT NULL,
   PRIMARY KEY (node_id, idx)
 );
 CREATE INDEX IF NOT EXISTS parameters_file ON parameters(file);
+CREATE TABLE IF NOT EXISTS parameter_lists (file TEXT NOT NULL, node_id TEXT PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS parameter_lists_file ON parameter_lists(file);
 CREATE TABLE IF NOT EXISTS sites (
   id INTEGER PRIMARY KEY, file TEXT NOT NULL, line INTEGER NOT NULL, col INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
   path TEXT NOT NULL, position TEXT NOT NULL, on_value INTEGER NOT NULL, receiver_type TEXT, has_args INTEGER NOT NULL,
@@ -132,7 +153,18 @@ CREATE TABLE IF NOT EXISTS site_args (
 CREATE INDEX IF NOT EXISTS site_args_site ON site_args(site);
 CREATE TABLE IF NOT EXISTS type_parameters (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, count INTEGER NOT NULL, declared INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS type_parameters_file ON type_parameters(file);
+CREATE TABLE IF NOT EXISTS abbreviations (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, target TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS abbreviations_file ON abbreviations(file);
 `;
+
+/** The tables of `TABLES`, and any an earlier version had. */
+const TABLE_NAMES = ['parameters', 'parameter_lists', 'sites', 'site_labels', 'site_args', 'type_parameters', 'abbreviations'] as const;
+
+/** Whether the store says it was built for `generation` of `codegraph.db`, by this version of the code. */
+function isInStep(db: SqliteDatabase, generation: string | null): boolean {
+  const stored = new Map((db.prepare('SELECT key, value FROM meta').all() as Array<{ key: string; value: string }>).map((r) => [r.key, r.value]));
+  return stored.get('schema') === SCHEMA_VERSION && stored.get('generation') !== undefined && stored.get('generation') === generation;
+}
 
 /**
  * Which `codegraph.db` of `root` is there: the file itself, by its number and
@@ -162,14 +194,16 @@ export function keepFileFacts(root: string, file: string, facts: FileFacts): voi
     db.pragma('busy_timeout = 10000');
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
-    db.exec(SCHEMA);
+    db.exec(META);
     db.transaction(() => {
       const generation = codegraphGeneration(root);
-      const stored = db.prepare("SELECT value FROM meta WHERE key = 'generation'").get() as { value: string } | undefined;
-      if (generation !== null && stored?.value !== generation) {
-        db.exec('DELETE FROM parameters; DELETE FROM sites; DELETE FROM site_labels; DELETE FROM site_args; DELETE FROM type_parameters;');
-        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('generation', ?)").run(generation);
+      if (generation !== null && !isInStep(db, generation)) {
+        db.exec(TABLE_NAMES.map((t) => `DROP TABLE IF EXISTS ${t};`).join(' '));
+        const keep = db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)');
+        keep.run('generation', generation);
+        keep.run('schema', SCHEMA_VERSION);
       }
+      db.exec(TABLES);
       replaceFileFacts(db, file, facts);
     }, { immediate: true })();
   } finally {
@@ -188,16 +222,23 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
     }
     db.prepare('DELETE FROM sites WHERE file = ?').run(file);
     db.prepare('DELETE FROM parameters WHERE file = ?').run(file);
+    db.prepare('DELETE FROM parameter_lists WHERE file = ?').run(file);
     db.prepare('DELETE FROM type_parameters WHERE file = ?').run(file);
+    db.prepare('DELETE FROM abbreviations WHERE file = ?').run(file);
+
+    const addAbbreviation = db.prepare('INSERT OR REPLACE INTO abbreviations (file, node_id, target) VALUES (?, ?, ?)');
+    for (const { nodeId, target } of facts.abbreviations) addAbbreviation.run(file, nodeId, target);
 
     const addTypeParameters = db.prepare('INSERT OR REPLACE INTO type_parameters (file, node_id, count, declared) VALUES (?, ?, ?, ?)');
     for (const { nodeId, count, declared } of facts.typeParameters) addTypeParameters.run(file, nodeId, count, declared);
 
     const addParameter = db.prepare(
-      'INSERT OR REPLACE INTO parameters (file, node_id, idx, name, type_kind, type_name, optional, param_array) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      'INSERT OR REPLACE INTO parameters (file, node_id, idx, name, type_kind, type_name, spelled, optional, param_array, is_out) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    const addParameterList = db.prepare('INSERT OR REPLACE INTO parameter_lists (file, node_id) VALUES (?, ?)');
     for (const { nodeId, parameters } of facts.parameters) {
+      addParameterList.run(file, nodeId);
       parameters.forEach((p, idx) => addParameter.run(file, nodeId, idx, p.name ?? null, p.type?.kind ?? null,
-        p.type?.kind === 'name' ? p.type.name : null, p.optional ? 1 : 0, p.paramArray ? 1 : 0));
+        p.type?.kind === 'name' ? p.type.name : null, p.written ?? null, p.optional ? 1 : 0, p.paramArray ? 1 : 0, p.out ? 1 : 0));
     }
 
     const addSite = db.prepare(`INSERT OR IGNORE INTO sites (file, line, col, kind, name, path, position, on_value, receiver_type, has_args,
@@ -234,8 +275,7 @@ function readStore(root: string, read: (db: SqliteDatabase) => void): void {
   const { db } = createDatabase(file, { readOnly: true });
   try {
     db.pragma('busy_timeout = 10000');
-    const stored = db.prepare("SELECT value FROM meta WHERE key = 'generation'").get() as { value: string } | undefined;
-    if (stored !== undefined && stored.value === generation) read(db);
+    if (isInStep(db, generation)) read(db);
   } finally {
     db.close();
   }
@@ -260,12 +300,14 @@ export function siteKeyOf(line: number, column: number, kind: string, name: stri
 export interface StoredFacts {
   /** Its sites, by `siteKeyOf`. */
   sites: Map<string, FsharpSite>;
-  /** The parameters of its declarations, by node id. */
+  /** The parameters of its declarations, by node id: `[]` for one declared `()`, none for one whose parameters the tree does not show. */
   parameters: Map<string, FsharpParameter[]>;
   /** The type parameter count of its types, by node id. */
   typeParameters: Map<string, number>;
   /** The same as F# declares it, units of measure included. */
   declaredTypeParameters: Map<string, number>;
+  /** What its type abbreviations stand for, by node id. */
+  abbreviations: Map<string, string>;
 }
 
 /** What the store holds for `file` (see `StoredFacts`). */
@@ -274,6 +316,7 @@ export function readFileFacts(root: string, file: string): StoredFacts {
   const parameters = new Map<string, FsharpParameter[]>();
   const typeParameters = new Map<string, number>();
   const declaredTypeParameters = new Map<string, number>();
+  const abbreviations = new Map<string, string>();
   readStore(root, (db) => {
     readSites(db, file, sites);
     readParameters(db, file, parameters);
@@ -281,8 +324,9 @@ export function readFileFacts(root: string, file: string): StoredFacts {
       typeParameters.set(r.node_id, r.count);
       declaredTypeParameters.set(r.node_id, r.declared);
     }
+    for (const r of db.prepare('SELECT node_id, target FROM abbreviations WHERE file = ?').all(file) as Array<{ node_id: string; target: string }>) abbreviations.set(r.node_id, r.target);
   });
-  return { sites, parameters, typeParameters, declaredTypeParameters };
+  return { sites, parameters, typeParameters, declaredTypeParameters, abbreviations };
 }
 
 function readSites(db: SqliteDatabase, file: string, out: Map<string, FsharpSite>): void {
@@ -329,11 +373,12 @@ function readSites(db: SqliteDatabase, file: string, out: Map<string, FsharpSite
 /** The parameters of the declarations of `file` the store holds, by node id. */
 function readParameters(db: SqliteDatabase, file: string, out: Map<string, FsharpParameter[]>): void {
   const rows = db.prepare('SELECT * FROM parameters WHERE file = ? ORDER BY node_id, idx').all(file) as Array<{
-    node_id: string; name: string | null; type_kind: string | null; type_name: string | null; optional: number; param_array: number }>;
+    node_id: string; name: string | null; type_kind: string | null; type_name: string | null; spelled: string | null; optional: number; param_array: number; is_out: number }>;
+  for (const { node_id } of db.prepare('SELECT node_id FROM parameter_lists WHERE file = ?').all(file) as Array<{ node_id: string }>) out.set(node_id, []);
   for (const r of rows) {
     const type = writtenType(r.type_kind, r.type_name);
     const list = out.get(r.node_id) ?? [];
-    list.push({ ...(r.name !== null ? { name: r.name } : {}), ...(type ? { type } : {}), optional: r.optional === 1, paramArray: r.param_array === 1 });
+    list.push({ ...(r.name !== null ? { name: r.name } : {}), ...(type ? { type } : {}), ...(r.spelled !== null ? { written: r.spelled } : {}), optional: r.optional === 1, paramArray: r.param_array === 1, ...(r.is_out === 1 ? { out: true } : {}) });
     out.set(r.node_id, list);
   }
 }

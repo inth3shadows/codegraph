@@ -1,10 +1,11 @@
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
 import { getNodeText } from '../tree-sitter-helpers';
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
-import { bindingOf, expressionType, isLocalName, literalType, parentOf, pathOf, receiverPath, typePath } from './fsharp-bindings';
+import { bindingOf, childOfTypes, codeChildren, codeTokens, expressionType, isLocalName, literalType, ownTypeVariables, parentOf, pathOf, receiverPath, typeArgumentCount, typedPath, typePath } from './fsharp-bindings';
 import {
   type ArgumentType,
   keepFileFacts,
+  withoutTypeArguments,
   type FileFacts,
   type FsharpArgument,
   type FsharpParameter,
@@ -50,20 +51,6 @@ function typeParameterCounts(typeName: SyntaxNode, source: string): { count: num
     count: declared.filter((c) => !hasAttribute(attributeNames(childOfTypes(c, 'attributes'), source), 'Measure')).length,
     declared: declared.length,
   };
-}
-
-/**
- * How many type arguments a type is written with: `Id<int>` 1, `Id` 0. The
- * grammar holds them in the type's own node, or beside it: `new Id<int>(3)`,
- * `x :> Id<int>`. Undefined when the tree does not show the list whole.
- */
-function typeArgumentCount(node: SyntaxNode): number | undefined {
-  const parent = parentOf(node);
-  const around = node.type === 'typed_expression' ? node : parent?.type === 'typecast_expression' ? parentOf(parent) : null;
-  const beside = around?.type === 'typed_expression' && (around.equals(node) || codeChildren(around)[0]?.equals(parent!)) ? childOfTypes(around, 'types') : null;
-  const list = beside ?? childOfTypes(node, 'type_attributes');
-  if (!list) return 0;
-  return list.hasError ? undefined : codeChildren(list).length;
 }
 
 /** The name the rest of codegraph reads a reference by: its path as written, a record's first label. */
@@ -120,14 +107,6 @@ function findFirst(node: SyntaxNode, pred: (n: SyntaxNode) => boolean): SyntaxNo
     const current = stack.pop()!;
     if (pred(current)) return current;
     for (let i = current.namedChildCount - 1; i >= 0; i--) stack.push(current.namedChild(i)!);
-  }
-  return null;
-}
-
-/** First direct named child of one of the given types. */
-function childOfTypes(node: SyntaxNode, ...types: string[]): SyntaxNode | null {
-  for (const child of node.namedChildren) {
-    if (types.includes(child.type)) return child;
   }
   return null;
 }
@@ -224,6 +203,8 @@ interface Written {
   path: string[];
   at: SyntaxNode;
   receiver?: { type?: string };
+  /** The type it is written through where type arguments are given: ``Repo`1`` of `Repo<int>.Load`. */
+  through?: string;
   /** How many type arguments it is written with, where that says something: always for a type, for anything else when there are some. */
   typeArgs?: number;
 }
@@ -233,11 +214,6 @@ function lastName(nameNode: SyntaxNode, source: string): string {
   const names = nameNode.namedChildren.filter((c) => c.type === 'identifier');
   const last = names[names.length - 1];
   return last ? getNodeText(last, source) : txt(nameNode, source);
-}
-
-/** The node's named children that are not comments, which the grammar places anywhere among them. */
-function codeChildren(node: SyntaxNode): SyntaxNode[] {
-  return node.namedChildren.filter((c) => c.type !== 'block_comment' && c.type !== 'line_comment');
 }
 
 /**
@@ -252,11 +228,11 @@ function callOf(node: SyntaxNode, source: string): { written: Written; args: Fsh
   if (parent && parent.type === 'application_expression' && codeChildren(parent)[0]?.equals(node)) return null;
   let current = node;
   for (let first = codeChildren(current)[0]; first?.type === 'application_expression'; first = codeChildren(current)[0]) current = first;
-  const [fn, ...args] = codeChildren(current);
+  const fn = codeChildren(current)[0];
   if (!fn) return null;
   const written = writtenReference(fn, source);
   if (!written || isStandardOperator(written)) return null;
-  return { written, args: args.length > 0 ? callArguments(args[0]!, source) : [] };
+  return { written, args: callArguments(current, source) };
 }
 
 /** `(=)` and `(+)` handed around as values name no project function. */
@@ -271,20 +247,31 @@ function isUnit(node: SyntaxNode): boolean {
   return node.type === 'unit' || (node.type === 'const' && codeChildren(node)[0]?.type === 'unit');
 }
 
-/** The arguments one argument group passes: `()` none, `(a, b)` two, `x` one. */
-function callArguments(group: SyntaxNode, source: string): FsharpArgument[] {
-  if (isUnit(group)) return [];
-  const inner = group.type === 'paren_expression' ? codeChildren(group)[0] : group;
-  if (!inner) return [];
-  return tupleItems(inner).map((item) => argumentOf(item, source));
+/** The arguments an application's argument list passes: `()` none, `(a, b)` two, `x` one. */
+function callArguments(application: SyntaxNode, source: string): FsharpArgument[] {
+  // `f(a, b)` holds the parentheses itself, `f (a, b)` an expression in them. `null` is a token, not a named node.
+  const parts = codeTokens(application).slice(1);
+  const group = parts[0]?.type === '(' ? parts[1] : parts[0]?.type === 'paren_expression' ? codeTokens(parts[0])[1] : parts[0];
+  if (!group || group.type === ')' || isUnit(group)) return [];
+  return tupleItems(group).map((item) => argumentOf(item, source));
 }
 
-/** The items of a tuple, which the grammar nests to the right: `a, b, c` is `(a, (b, c))`. */
+/**
+ * The items of a tuple. The grammar nests them to the right, `a, b, c` as
+ * `(a, (b, c))`, and takes a comma before an operator around it: `&a, b` as
+ * `&(a, b)`, `x || y, b` as `x || (y, b)`.
+ */
 function tupleItems(node: SyntaxNode): SyntaxNode[] {
-  if (node.type !== 'tuple_expression') return [node];
-  const items = codeChildren(node);
-  const last = items[items.length - 1];
-  return last?.type === 'tuple_expression' ? [...items.slice(0, -1), ...tupleItems(last)] : items;
+  if (node.type === 'tuple_expression') return codeTokens(node).filter((c) => c.type !== ',').flatMap(tupleItems);
+  if (node.type !== 'prefixed_expression' && node.type !== 'infix_expression') return [node];
+  const operands = codeChildren(node);
+  const first = operands[0];
+  const last = operands[operands.length - 1];
+  return [
+    ...(first && node.type === 'infix_expression' ? tupleItems(first).slice(0, -1) : []),
+    node,
+    ...(last ? tupleItems(last).slice(1) : []),
+  ];
 }
 
 /** One argument: `size = 2` may name the parameter it fills; otherwise its type, as far as the tree shows it. */
@@ -345,6 +332,10 @@ function memberOnExpression(fn: SyntaxNode, source: string): Written | null {
   const member = field ? pathOf(field, source) : null;
   if (!base || !member) return null;
   const owner = expressionType(base, source);
+  // `Repo<int>.Load`: type arguments follow a type's name, not a value.
+  const type = base.type === 'typed_expression' && owner !== null ? codeChildren(base)[0] : undefined;
+  const named = type ? pathOf(type, source) : null;
+  if (named) return { path: [...named.segments, ...member.segments], at: member.last, through: owner! };
   return { path: ['_', ...member.segments], at: member.last, receiver: owner === null ? {} : { type: owner } };
 }
 
@@ -515,7 +506,7 @@ function recordConstruction(node: SyntaxNode, source: string): FsharpSite | null
 
 /** The reference a written name makes at `position`. */
 function referenceOf(written: Written, position: FsharpPosition, more: Partial<FsharpSite> = {}): FsharpSite {
-  const receiverType = written.receiver?.type;
+  const receiverType = written.receiver?.type ?? written.through;
   return {
     path: written.path,
     position,
@@ -585,15 +576,22 @@ function parameterOf(node: SyntaxNode, source: string, attributes: readonly stri
   const [pattern = node, annotation] = node.type === 'typed_pattern' ? codeChildren(node) : [node];
   const type = annotation ? writtenType(annotation, source) : null;
   const optional = pattern.type === 'optional_pattern' || hasAttribute(attributes, 'Optional');
+  const out = hasAttribute(attributes, 'Out') || hasAttribute(attributes, 'OutAttribute');
   const named = pattern.type === 'optional_pattern' ? codeChildren(pattern)[0] : pattern;
   const nameNode = named?.type === 'identifier_pattern' ? codeChildren(named)[0] : named;
   const path = nameNode ? pathOf(nameNode, source) : null;
   return {
     ...(path && path.segments.length === 1 ? { name: path.segments[0]! } : {}),
-    ...(type ? { type } : {}),
+    ...(type && annotation ? { type, written: spelled(annotation, source) } : {}),
     optional,
     paramArray: hasAttribute(attributes, 'ParamArray'),
+    ...(out ? { out } : {}),
   };
+}
+
+/** A type as it is spelled, whatever the spacing. */
+function spelled(node: SyntaxNode, source: string): string {
+  return getNodeText(node, source).replace(/\s+/g, ' ');
 }
 
 /** The parameters one argument group of a signature has: `int * b: string` two, `unit` none. */
@@ -606,7 +604,7 @@ function signatureParameters(group: SyntaxNode, source: string): FsharpParameter
     const type = typeNode ? writtenType(typeNode, source) : null;
     return {
       ...(name ? { name: getNodeText(name, source) } : {}),
-      ...(type ? { type } : {}),
+      ...(type && typeNode ? { type, written: spelled(typeNode, source) } : {}),
       optional: label !== null && hasToken(label, '?'),
       paramArray: hasAttribute(attributeNames(childOfTypes(spec, 'attributes'), source), 'ParamArray'),
     };
@@ -658,7 +656,8 @@ function writtenType(node: SyntaxNode, source: string): WrittenType | null {
     case 'compound_type':
       return { kind: 'compound' };
     case 'type_argument':
-      return { kind: 'variable' };
+      // `'T` of the type around it is the one type its value has; a member's own is any type.
+      return ownTypeVariables(node, source).includes(txt(node, source)) ? { kind: 'compound' } : { kind: 'variable' };
     default:
       return null;
   }
@@ -989,7 +988,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, explicit = fa
     const group = firstArg?.type === 'typed_pattern' && firstArg.namedChild(0)?.type !== 'identifier_pattern' ? firstArg.namedChild(0) : firstArg;
     const parameters = !isProperty && group ? parametersOf(group, source) : null;
     const result = retNode ? typePath(retNode, source) : expressionType(body ?? null, source);
-    if (result) extra.returnType = result;
+    if (result) extra.returnType = withoutTypeArguments(result);
 
     const memberNode = ctx.createNode(kind, symbolName, node, extra);
     if (memberNode) {
@@ -1045,7 +1044,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, explicit = fa
       isExported: access !== 'private',
       ...(access ? { visibility: access } : {}),
       ...(explicit ? { decorators: keywords } : {}),
-      ...(result ? { returnType: result } : {}),
+      ...(result ? { returnType: withoutTypeArguments(result) } : {}),
     });
     if (propNode) {
       ctx.pushScope(propNode.id);
@@ -1185,7 +1184,9 @@ function handleTypeDefn(
   // `type Nanos = int64` reads as a union of one case; no case starts with a small letter, so it names a type.
   const cases = childOfTypes(defnNode, 'union_type_cases');
   const named = cases && codeChildren(cases).length === 1 && !hasToken(cases, '|') ? codeChildren(codeChildren(cases)[0]!) : [];
-  const abbreviates = named.length === 1 && /^\p{Ll}/u.test(txt(named[0]!, source));
+  // `type Row = Record` reads so too, and is an abbreviation where `Record` names a type: the resolver tells.
+  const single = named.length === 1 && NAME_NODES.has(named[0]!.type) ? txt(named[0]!, source) : null;
+  const abbreviates = single !== null && /^\p{Ll}/u.test(single);
   if (abbreviates) kind = 'type_alias';
 
   const access = typeNameNode ? accessOf(typeNameNode, source) : undefined;
@@ -1207,6 +1208,11 @@ function handleTypeDefn(
 
   const typeNode = ctx.createNode(kind, typeName, positionNode, extra);
   if (!typeNode) return true;
+  if (kind === 'type_alias' || single !== null) {
+    const written = defnNode.namedChildren.find((c) => isTypeNode(c));
+    const target = single ?? (written ? typedPath(written, source) : null);
+    if (target) FILE_FACTS.get(defnNode.tree)?.abbreviations.push({ nodeId: typeNode.id, target });
+  }
   const typeParameters = typeNameNode ? typeParameterCounts(typeNameNode, source) : null;
   if (typeParameters !== null) recordTypeParameters(defnNode, typeNode.id, typeParameters);
   ctx.pushScope(typeNode.id);
@@ -1403,7 +1409,7 @@ function handleBinding(
     const annotation = rest.find((c) => isTypeNode(c));
     const result = annotation ? typePath(annotation, source)
       : expressionType(lambda ? lambda.namedChild(lambda.namedChildCount - 1) : body, source);
-    if (result) extra.returnType = result;
+    if (result) extra.returnType = withoutTypeArguments(result);
   }
 
   // The first binding sits where its `let` does; the ones joined by `and` where their own name does.
@@ -1509,7 +1515,7 @@ export const fsharpExtractor: LanguageExtractor = {
     // --- The file: its declarations are walked here, so what the tree shows is kept once the file is done ---
 
     if (node.equals(node.tree.rootNode) && !FILE_FACTS.has(node.tree)) {
-      const facts: FileFacts = { sites: [], parameters: [], typeParameters: [] };
+      const facts: FileFacts = { sites: [], parameters: [], typeParameters: [], abbreviations: [] };
       FILE_FACTS.set(node.tree, facts);
       try {
         for (const child of node.namedChildren) ctx.visitNode(child);

@@ -6,6 +6,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { DatabaseSync } from 'node:sqlite';
 import { CodeGraph } from '../src';
 
 const dirs: string[] = [];
@@ -528,5 +529,53 @@ module Broken =
     const out = edgesFrom(project, 'B.fs', 'calls');
     expect(out).toContain('b -> Lib::Whole::fold');
     expect(out.filter((e) => e.startsWith('a '))).toEqual([]);
+  });
+});
+
+describe('SK5: what the scope around a name, and an index made by another version, may not lose', () => {
+  it('SK5-1: code in an object expression keeps the module around it', async () => {
+    const project = await indexed({
+      'Lib.fs': `module Lib
+
+type IRun =
+    abstract Run: int -> int
+
+let helper x = x + 1
+
+let make () =
+    { new IRun with
+        member _.Run x = helper x }
+`,
+      'Other.fs': `module Other
+
+let helper x = x
+`,
+    });
+    expect(edgesFrom(project, 'Lib.fs', 'calls')).toEqual(['Run -> Lib::helper']);
+    expect(edgesFrom(project, 'Lib.fs', 'implements').length + edgesFrom(project, 'Lib.fs', 'references').length).toBeGreaterThan(0);
+  });
+
+  it('SK5-5: a facts store another version made is built again, not read or added to', async () => {
+    const project = await indexed({
+      'Lib.fs': `module Lib
+
+type Repo() =
+    member _.Save(x: int) = 1
+    member _.Save(x: string) = 2
+`,
+      'Use.fs': `module Use
+
+let go (r: Lib.Repo) = r.Save "a"
+`,
+    });
+    const linked = edgesFrom(project, 'Use.fs', 'calls');
+    expect(linked).toEqual(['go -> Lib::Repo::Save']);
+    const store = path.join(project.getProjectRoot(), '.codegraph', 'fsharp.db');
+    const db = new DatabaseSync(store);
+    // As an earlier version left it: one column fewer, and no word of which version it was.
+    db.exec("ALTER TABLE parameters DROP COLUMN is_out; DELETE FROM meta WHERE key = 'schema'");
+    db.close();
+    await project.indexAll();
+    expect(edgesFrom(project, 'Use.fs', 'calls')).toEqual(linked);
   });
 });

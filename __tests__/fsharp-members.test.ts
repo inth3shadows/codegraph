@@ -1,0 +1,728 @@
+/**
+ * Which member an F# call means, where a type has several of the name: its
+ * overloads, what it inherits, and what extensions add. Every target below is
+ * the one the F# compiler (FSharp.Compiler.Service of SDK 8.0) gives.
+ */
+import { describe, it, expect, afterEach } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { CodeGraph } from '../src';
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+});
+
+/** Index `files`, and compare each named function's calls of members with where the compiler says they go: `file:line`, or null for no link. */
+async function expectLinks(files: Record<string, string>, expected: Record<string, Record<string, string | null>>): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-fsharp-members-'));
+  dirs.push(dir);
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
+  const project = await CodeGraph.init(dir, { index: true });
+  try {
+    for (const [file, functions] of Object.entries(expected)) {
+      const nodes = project.getNodesInFile(file);
+      const found: Record<string, string | null> = {};
+      for (const name of Object.keys(functions)) {
+        const from = nodes.filter((n) => n.name === name).map((n) => n.id);
+        const targets = project.getOutgoingEdgesFrom(from)
+          .filter((e) => e.kind === 'calls' || e.kind === 'references')
+          .map((e) => project.getNode(e.target)!)
+          .filter((n) => n.kind === 'method' || n.kind === 'property')
+          .map((n) => `${n.filePath}:${n.startLine}`);
+        found[name] = targets.length === 0 ? null : targets.join(', ');
+      }
+      expect(found, file).toEqual(functions);
+    }
+  } finally {
+    project.close();
+  }
+}
+
+describe('the member an F# call means', () => {
+  it('an inherited overload that fits exactly comes before an own one that needs a conversion', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Base() =
+    member _.Go(n: int) = 1
+    member _.Go(s: string) = 1
+    member _.Only(x) = x
+    static member Mk(n: int) = 1
+type Mid() =
+    inherit Base()
+    member _.Go(n: int64) = 2
+    static member Mk(s: string) = 1
+type Low() =
+    inherit Mid()
+    member _.Go(a: bool) = 3
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (r: Low) = r.Go(1)
+let f2 (r: Low) = r.Go("a")
+let f3 (r: Low) = r.Go(true)
+let f4 (r: Low) = r.Go(1L)
+let f5 () = Mid.Mk("a")
+let f6 () = Mid.Mk(1)
+let f7 (r: Mid) = r.Go(1)
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:3', f2: 'A.fs:4', f3: 'A.fs:13', f4: 'A.fs:9', f5: 'A.fs:10', f6: 'A.fs:6', f7: 'A.fs:3' },
+    });
+  });
+
+  it('a member declared () takes no argument', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Base() =
+    member _.Go(n: int) = n
+type Low() =
+    inherit Base()
+    member _.Go() = 1
+module E1 =
+    type Low with
+        member _.Go(s: string) = 1
+        member _.Find() = 1
+type Mid() =
+    member _.Find(a: int, b: int) = 1
+module E2 =
+    type Mid with
+        member _.Find() = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.E1
+open Shop.E2
+let f1 (v: Low) = v.Go(1)
+let f2 (v: Low) = v.Go("a")
+let f3 (v: Low) = v.Go()
+let f4 (v: Mid) = v.Find()
+let f5 (v: Mid) = v.Find ()
+let f6 (v: Mid) = 1 + v.Find()
+let f7 (v: Mid) =
+    let x = v.Find()
+    x
+let f8 (v: Mid) = v.Find(1, 2)
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:3', f2: 'A.fs:9', f3: 'A.fs:6', f4: 'A.fs:15', f5: 'A.fs:15', f6: 'A.fs:15', f7: 'A.fs:15', f8: 'A.fs:12' },
+    });
+  });
+
+  it('a static and an instance member of one name are two members', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Low() =
+    static member Go() = 1
+    member _.Put(x: int) = 1
+module E1 =
+    type Low with
+        member _.Go() = 2
+        static member Put(x: int) = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.E1
+let f1 (v: Low) = v.Go()
+let f2 () = Low.Go()
+let f3 (v: Low) = v.Put(1)
+let f4 () = Low.Put(1)
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:7', f2: 'A.fs:3', f3: 'A.fs:4', f4: 'A.fs:8' },
+    });
+  });
+
+  it('an extension of a base type is a member of what inherits it', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type IS =
+    abstract A: unit -> int
+type Base() =
+    member _.X() = 1
+type Kid() =
+    inherit Base()
+    member _.Go(n: int) = n
+    interface IS with
+        member _.A() = 1
+module E =
+    type Base with
+        member _.Extra() = 1
+        member _.Go(s: string) = 1
+    type IS with
+        member _.OnI() = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.E
+let f1 (k: Kid) = k.Extra()
+let f2 (k: Kid) = k.Go("a")
+let f3 (k: Kid) = k.Go(1)
+let f4 (k: IS) = k.OnI()
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:13', f2: 'A.fs:14', f3: 'A.fs:8', f4: 'A.fs:16' },
+    });
+  });
+
+  it('a static call reaches the extension whose parameters fit', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Repo() =
+    static member Load(n: int) = n
+type Late() =
+    static member Of(n: int) = n
+module Ext =
+    type Late with
+        static member Of(s: string) = 1
+module Ext2 =
+    type Repo with
+        static member Load(s: string) = 1
+        static member Load(a: string, b: int) = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.Ext
+open Shop.Ext2
+let f1 () = Repo.Load("a")
+let f2 () = Repo.Load("a", 1)
+let f3 () = Repo.Load(1)
+let f4 () = Late.Of("a")
+let f5 () = Late.Of(1)
+`,
+      'In.fs': `namespace Shop
+module In =
+    type Repo with
+        static member Load(b: bool) = 1
+        member _.Me() = Repo.Load(true)
+    let g () = Repo.Load(true)
+    let h () = Repo.Load(1)
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:11', f2: 'A.fs:12', f3: 'A.fs:3', f4: 'A.fs:8', f5: 'A.fs:5' },
+      'In.fs': { Me: 'In.fs:4', g: 'In.fs:4', h: 'A.fs:3' },
+    });
+  });
+
+  it('of two extensions of one signature, the one opened last', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Repo() =
+    member _.X = 1
+module E1 =
+    type Repo with
+        member _.Save() = 1
+        member _.P = 1
+module E2 =
+    type Repo with
+        member _.Save() = 2
+        member _.P = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.E2
+open Shop.E1
+let f1 (r: Repo) = r.Save()
+module Sub =
+    open Shop.E2
+    let f2 (r: Repo) = r.Save()
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:6', f2: 'A.fs:10' },
+    });
+  });
+
+  it('a parameter or an argument typed by an abbreviation has the type it stands for', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type UserId = int
+type Email = string
+type Store() =
+    member _.Find(id: int) = 1
+    member _.Find(mail: string) = 2
+    member _.Add(id: UserId) = 1
+    member _.Add(mail: Email) = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (s: Store) (m: Email) = s.Find(m)
+let f2 (s: Store) (u: UserId) = s.Find(u)
+let f3 (s: Store) = s.Add("a")
+let f4 (s: Store) (m: Email) = s.Add(m)
+let f5 (s: Store) (m: string) = s.Add(m)
+let f6 (s: Store) = s.Add(1)
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:6', f2: 'A.fs:5', f3: 'A.fs:8', f4: 'A.fs:8', f5: 'A.fs:8', f6: 'A.fs:7' },
+    });
+  });
+
+  it('an abbreviation does not send a call past the type to an extension', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Name = string
+type Nanos = int64
+type Repo() =
+    member _.Find(s: string) = 1
+    member _.Find(n: int) = 2
+    member _.Tick(n: int64) = 1
+module Ext =
+    type Repo with
+        member _.Find(x) = 3
+        member _.Tick(x) = 4
+        member _.Find(x: obj, y: int) = 4
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.Ext
+let f1 (r: Repo) (n: Name) = r.Find(n)
+let f2 (r: Repo) (n: Nanos) = r.Tick(n)
+let f3 (r: Repo) (n: string) = r.Find(n)
+let f4 (r: Repo) = r.Find("a", 2)
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:5', f2: 'A.fs:7', f3: 'A.fs:5', f4: 'A.fs:12' },
+    });
+  });
+
+  it('an abbreviation of a record type', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Name = string
+type Key = int
+type Row = { Id: int }
+type Alias = Row
+type Repo() =
+    member _.Find(n: int) = 1
+    member _.Find(s: string) = 2
+    member _.Get(s: Name) = 1
+    member _.Get(s: Key) = 2
+    member _.Put(r: Row) = 1
+    member _.Put(s: string) = 2
+    member _.Pat(s: string) = 1
+    member _.Pat(r: Alias) = 2
+module Ext =
+    type Repo with
+        member _.Put(x) = 3
+        member _.Pat(x) = 3
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (r: Repo) (n: Name) = r.Find(n)
+let f2 (r: Repo) (n: Key) = r.Find(n)
+let f3 (r: Repo) = r.Get("a")
+let f4 (r: Repo) = r.Get(1)
+let f5 (r: Repo) (n: string) = r.Get(n)
+let f6 (r: Repo) (a: Alias) = r.Put(a)
+let f7 (r: Repo) (a: Row) = r.Pat(a)
+`,
+      'Use2.fs': `module App.Use2
+open Shop
+open Shop.Ext
+let f6 (r: Repo) (a: Alias) = r.Put(a)
+let f7 (r: Repo) (a: Row) = r.Pat(a)
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:8', f2: 'A.fs:7', f3: 'A.fs:9', f4: 'A.fs:10', f5: 'A.fs:9', f6: 'A.fs:11', f7: 'A.fs:14' },
+      'Use2.fs': { f6: 'A.fs:11', f7: 'A.fs:14' },
+    });
+  });
+
+  it('types of one name that differ in type arguments have members of their own', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Repo() =
+    static member Load(n: int) = n
+    member _.Save() = 1
+type Repo<'a>() =
+    static member Load(n: int) = n
+    member _.Save() = 2
+type Repo<'a, 'b>() =
+    static member Load(n: int) = n
+    member _.Save() = 3
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 () = Repo<int>.Load(1)
+let f2 () = Repo.Load(1)
+let f3 () = Repo<int, string>.Load(1)
+let g1 (r: Repo<int>) = r.Save()
+let g2 (r: Repo) = r.Save()
+let g3 (r: Repo<int, string>) = r.Save()
+let h1 () = (Repo<int>()).Save()
+let h2 () = (new Repo<int, int>()).Save()
+let h3 () =
+    let r = Repo<int>()
+    r.Save()
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:6', f2: 'A.fs:3', f3: 'A.fs:9', g1: 'A.fs:7', g2: 'A.fs:4', g3: 'A.fs:10', h1: 'A.fs:7', h2: 'A.fs:10', h3: 'A.fs:7' },
+    });
+  });
+
+  it('what a type inherits is told apart by type arguments', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Base() =
+    member _.Go() = 1
+type Base<'a>() =
+    member _.Go() = 2
+type D1() =
+    inherit Base()
+    member this.X() = this.Go()
+type D2() =
+    inherit Base<int>()
+    member this.X() = this.Go()
+type IS =
+    abstract Do: unit -> int
+type IS<'a> =
+    abstract Do: unit -> int
+type C1() =
+    interface IS with
+        member _.Do() = 1
+type C2() =
+    interface IS<int> with
+        member _.Do() = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 () = { new IS with member _.Do() = 1 }
+let f2 () = { new IS<int> with member _.Do() = 1 }
+let f3 () = { new Base<int>() with override _.ToString() = "a" }
+let f4 () = { new Base() with override _.ToString() = "a" }
+let f5 (x: C1) = (x :> IS).Do()
+let f6 (x: C2) = (x :> IS<int>).Do()
+let f7 (x: D1) = x.Go()
+let f8 (x: D2) = x.Go()
+`,
+    }, {
+      'Use.fs': { f5: 'A.fs:13', f6: 'A.fs:15', f7: 'A.fs:3', f8: 'A.fs:5' },
+    });
+  });
+
+  it('optional, named and variable arguments, and a property set in the call', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type T() =
+    member _.M(a: int, ?b: int) = 1
+    member _.M(a: string, ?b: int) = 2
+    member _.P(a: int, [<System.ParamArray>] rest: int[]) = 1
+    member _.P(a: string, [<System.ParamArray>] rest: string[]) = 2
+    member _.N(size: int) = 1
+    member _.N(name: string) = 2
+    member val Prop = 1 with get, set
+    static member Make(x: int) = T()
+    static member Make(x: int, y: int) = T()
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (t: T) = t.M(1)
+let f2 (t: T) = t.M("a", 2)
+let f3 (t: T) = t.M(1, b = 2)
+let f4 (t: T) = t.M("a", ?b = Some 1)
+let f5 (t: T) = t.P(1, 2, 3)
+let f6 (t: T) = t.P("a", "b")
+let f7 (t: T) = t.N(name = "x")
+let f8 (t: T) = t.N(size = 1)
+let f9 () = T(Prop = 3)
+let f10 (t: T) = t.Prop <- 4
+let f11 () = T.Make(1, Prop = 3)
+let f12 () = T.Make(1, 2, Prop = 3)
+let f13 (t: T) = t.P(1)
+let f14 (t: T) = t.P(1, [| 2 |])
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:3', f2: 'A.fs:4', f3: 'A.fs:3', f4: 'A.fs:4', f5: 'A.fs:5', f6: 'A.fs:6', f7: 'A.fs:8', f8: 'A.fs:7', f11: 'A.fs:10', f12: 'A.fs:11', f13: 'A.fs:5', f14: 'A.fs:5' },
+    });
+  });
+
+  // `f2`, `f3` and `f4` call the extension, whose parameter F# finds to be any type; its header does not say so.
+  it('an [<Out>] parameter may be left out', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type IT = interface end
+type Tok() =
+    interface IT
+type Repo() =
+    member _.Go(f: System.Func<int, int>) = 1
+    member _.Take(xs: seq<int>) = 1
+    member _.Any(x: IT) = 1
+    member _.Fl(x: float) = 1
+    member _.Nu(x: System.Nullable<int>) = 1
+    member _.En(x: System.DayOfWeek) = 1
+    member _.Io(x: System.IO.Stream) = 1
+    member _.Un(a: int, b: int) = 1
+    member _.Out(k: string, [<System.Runtime.InteropServices.Out>] v: byref<int>) = true
+    member _.By(k: byref<int>) = true
+module Ext =
+    type Repo with
+        member _.Go(x: obj, y: int) = 3
+        member _.Any(x) = 3
+        member _.Fl(x) = 3
+        member _.Nu(x) = 3
+        member _.Out(k) = 3
+        member _.Un(k) = 3
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.Ext
+let f1 (r: Repo) = r.Go(fun x -> x + 1)
+let f2 (r: Repo) (t: Tok) = r.Any(t)
+let f3 (r: Repo) = r.Fl(1)
+let f4 (r: Repo) = r.Nu(1)
+let f5 (r: Repo) = r.Un(1, 2)
+let f7 (r: Repo) = r.Out("a")
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:6', f2: null, f3: null, f4: null, f5: 'A.fs:13', f7: 'A.fs:14' },
+    });
+  });
+
+  it('own, inherited and extension overloads are one set', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type IT = interface end
+type Tok() =
+    interface IT
+type Base() =
+    member _.Up(x: string) = 1
+type Repo() =
+    inherit Base()
+    member _.Obj(x: obj) = 1
+    member _.Int(x: IT) = 1
+    member _.Wide(x: int64) = 1
+    member _.Gen(x: 'a) = 1
+    member _.Opt(x: string, ?y: int) = 1
+    member _.Par(x: string, [<System.ParamArray>] y: obj[]) = 1
+    member _.Out(x: string, [<System.Runtime.InteropServices.Out>] y: byref<int>) = true
+    member _.Up(x: obj) = 1
+    member _.ObjGen(x: obj) = 1
+    member _.ObjGen(x: 'a) = 2
+    member _.IntGen(x: IT) = 1
+    member _.IntGen(x: 'a) = 2
+    member _.IntObj(x: IT) = 1
+    member _.IntObj(x: obj) = 2
+    member _.OptOut(x: string, ?y: int) = 1
+    member _.OptOut(x: obj) = 1
+module Ext =
+    type Repo with
+        member _.Obj(x: string) = 2
+        member _.Int(x: Tok) = 2
+        member _.Wide(x: int) = 2
+        member _.Gen(x: string) = 2
+        member _.Opt(x: string) = 2
+        member _.Par(x: string) = 2
+        member _.Out(x: string) = 2
+module App2 =
+    type Repo with
+        member _.Int2(x: IT) = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.Ext
+let f1 (r: Repo) = r.Obj("a")
+let f2 (r: Repo) (t: Tok) = r.Int(t)
+let f3 (r: Repo) = r.Wide(1)
+let f4 (r: Repo) = r.Gen("a")
+let f5 (r: Repo) = r.Opt("a")
+let f6 (r: Repo) = r.Par("a")
+let f7 (r: Repo) = r.Out("a")
+let f8 (r: Repo) = r.Up("a")
+let f9 (r: Repo) = r.ObjGen("a")
+let f10 (r: Repo) (t: Tok) = r.IntGen(t)
+let f11 (r: Repo) (t: Tok) = r.IntObj(t)
+let f12 (r: Repo) = r.OptOut("a")
+let f13 (r: Repo) = r.ObjGen(1)
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:27', f2: 'A.fs:28', f3: 'A.fs:29', f4: 'A.fs:30', f5: 'A.fs:31', f6: 'A.fs:32', f7: 'A.fs:33', f8: 'A.fs:6', f9: 'A.fs:17', f10: 'A.fs:19', f11: 'A.fs:21', f12: 'A.fs:23', f13: 'A.fs:17' },
+    });
+  });
+
+  it('a closer extension comes before the one opened last', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Repo() =
+    member _.X = 1
+module E1 =
+    type Repo with
+        member _.Go(x: obj) = 1
+        member _.Ho(x: string) = 1
+module E2 =
+    type Repo with
+        member _.Go(x: string) = 2
+        member _.Ho(x: obj) = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.E2
+open Shop.E1
+let f1 (r: Repo) = r.Go("a")
+let f2 (r: Repo) = r.Ho("a")
+module S =
+    open Shop.E2
+    let f3 (r: Repo) = r.Go("a")
+    let f4 (r: Repo) = r.Ho("a")
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:10', f2: 'A.fs:7', f3: 'A.fs:10', f4: 'A.fs:7' },
+    });
+  });
+
+  // `I`, `L` and `Mk` it rejects: neither overload is better.
+  it('how F# ranks two overloads a call fits', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type T() =
+    member val Size = 1 with get, set
+    member _.A(x: string, [<System.ParamArray>] y: obj[]) = 1
+    member _.A(x: obj) = 1
+    member _.B(x: int64) = 1
+    member _.B(x: obj) = 1
+    member _.C(x: int64) = 1
+    member _.C(x: 'a) = 1
+    member _.D(x: string, [<System.Runtime.InteropServices.Out>] y: byref<int>) = true
+    member _.D(x: obj) = true
+    member _.E(x: 'a) = 1
+    member _.E(x: string, ?y: int) = 1
+    member _.F(x: 'a) = 1
+    member _.F(x: string, [<System.ParamArray>] y: obj[]) = 1
+    member _.G(x: int64, y: string) = 1
+    member _.G(x: obj, y: obj) = 1
+    member _.H(x: obj, y: string) = 1
+    member _.H(x: obj, y: obj) = 1
+    member _.I(x: int64) = 1
+    member _.I(x: float) = 1
+    member _.J(x: 'a, y: string) = 1
+    member _.J(x: string, y: obj) = 1
+    member _.K(x: string, [<System.ParamArray>] y: obj[]) = 1
+    member _.K(x: string, ?y: int) = 1
+    member _.L(x: seq<'a>) = 1
+    member _.L(x: 'a) = 1
+    member _.M(x: 'a) = 1
+    member _.M(x: 'a, ?y: int) = 1
+    static member Make(x: int) = T()
+    static member Make(x: int, Size: int) = T()
+`,
+      'Use.fs': `module App.Use
+open Shop
+let A (r: T) = r.A("a")
+let B (r: T) = r.B(1)
+let C (r: T) = r.C(1)
+let D (r: T) = r.D("a")
+let E (r: T) = r.E("a")
+let F (r: T) = r.F("a")
+let G (r: T) = r.G(1, "a")
+let H (r: T) = r.H("a", "a")
+let J (r: T) = r.J("a", "a")
+let K (r: T) = r.K("a")
+let L (r: T) = r.L([1])
+let M (r: T) = r.M("a")
+let Mk () = T.Make(1, Size = 2)
+let I (r: T) = r.I(1)
+`,
+    }, {
+      'Use.fs': { A: 'A.fs:4', B: 'A.fs:6', C: 'A.fs:8', D: 'A.fs:10', E: 'A.fs:13', F: 'A.fs:15', G: 'A.fs:16', H: 'A.fs:18', J: 'A.fs:22', K: 'A.fs:25', L: null, M: 'A.fs:28', Mk: null, I: null },
+    });
+  });
+  // `K4` calls the overload on line 28; what a list holds is not read, so neither is chosen.
+  it('a call with no arguments, a tuple, a byref, an index or a union case', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type T() =
+    member _.A() = 1
+    member _.A(count) = count + 1
+    member _.B() = 1
+    member _.B(x: 'a) = 1
+    member _.C() = 1
+    member _.C(?x: int) = 1
+    member _.D() = 1
+    member _.D([<System.ParamArray>] x: int[]) = 1
+    member _.E(?x: int) = 1
+    member _.E(x: 'a) = 1
+    member _.F(x: 'a) = 1
+    member _.F(x: int, y: int) = 1
+    member _.G(x) = fst x + 1
+    member _.G(x: int, y: int, z: int) = 1
+    static member Cons(x: 'T) : int -> int = fun y -> y
+    member _.H(x: int) = 1
+    member _.H(x: int, ?y: int) = 1
+    member _.I(x, ?y: int) = x + 1
+    member _.I(?y: int) = 1
+    member _.J(x: string, y: byref<int>) = true
+type U =
+    | One of int
+    | Two
+type V() =
+    member _.K(u: U) = 1
+    member _.K(s: string) = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+let A (r: T) = r.A()
+let B (r: T) = r.B()
+let C (r: T) = r.C()
+let D (r: T) = r.D()
+let E (r: T) = r.E()
+let F (r: T) = r.F(1, 2)
+let F2 (r: T) = r.F((1, 2))
+let G (r: T) = r.G(1, 2)
+let Co () = T.Cons (1, 2) 3
+let H (r: T) = r.H(1)
+let I (r: T) = r.I(1, ?y = None)
+let J (r: T) = 
+    let mutable k = 1
+    r.J("a", &k)
+let K1 (v: V) = v.K(One 1)
+let K2 (v: V) = v.K(U.One 1)
+let K3 (v: V) = v.K(Two)
+let K4 (v: V) (s: string list) = v.K(s[0])
+let K5 (v: V) = v.K U.Two
+`,
+    }, {
+      'Use.fs': { A: 'A.fs:3', B: 'A.fs:5', C: 'A.fs:7', D: 'A.fs:9', E: 'A.fs:11', F: 'A.fs:14', F2: 'A.fs:13', G: 'A.fs:15', Co: 'A.fs:17', H: 'A.fs:18', I: 'A.fs:20', J: 'A.fs:22', K1: 'A.fs:27', K2: 'A.fs:27', K3: 'A.fs:27', K4: null, K5: 'A.fs:27' },
+    });
+  });
+  it('what a nearer type declares or an extension adds hides the inherited', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Base() =
+    static member Put() = 1
+    member _.Find() = 2
+    member _.Go(x: string) = 1
+type Mid() =
+    inherit Base()
+    member _.Put() = 2
+    static member Find() = 2
+type Low() =
+    inherit Mid()
+module E1 =
+    type Base with
+        static member Put() = 2
+    type Mid with
+        member _.Find() = 1
+    type Low with
+        member _.Zed() = 1
+        member _.Go(x: string) = 2
+        member _.Yak(x: string) = 2
+module E2 =
+    type Mid with
+        member _.Zed() = 2
+        member _.Yak(x: obj) = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.E1
+open Shop.E2
+let f1 () = Low.Put()
+let f2 (v: Low) = v.Find()
+let f3 (v: Low) = v.Zed()
+let f4 (v: Low) = v.Go("a")
+let f5 (v: Low) = v.Yak("a")
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:14', f2: 'A.fs:16', f3: 'A.fs:18', f4: 'A.fs:5', f5: 'A.fs:20' },
+    });
+  });
+});

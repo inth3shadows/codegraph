@@ -13,11 +13,32 @@
  *   scope rules: `Repo` for `Repo()` or `new Repo()`, `Repo.Load` for
  *   `repo.Load()` when `repo` is a `Repo`, `T` for `e :> T`.
  *
- * A type is written as the path the source gives it, without type arguments.
+ * A type is written as the path the source gives it, with how many type
+ * arguments it has after a backtick (``Repo`1``) where it has some.
  * What each scope node binds is read once per parse tree.
  */
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
-import { getNodeText } from '../tree-sitter-helpers';
+import { childrenOf, getNodeText } from '../tree-sitter-helpers';
+
+/** First direct named child of one of the given types. */
+export function childOfTypes(node: SyntaxNode, ...types: string[]): SyntaxNode | null {
+  for (const child of node.namedChildren) {
+    if (types.includes(child.type)) return child;
+  }
+  return null;
+}
+
+/** The node's named children that are not comments, which the grammar places anywhere among them. */
+export function codeChildren(node: SyntaxNode): SyntaxNode[] {
+  return node.namedChildren.filter(isCode);
+}
+
+/** All the node's children that are not comments, its tokens (`(`, `,`, `null`) too. */
+export function codeTokens(node: SyntaxNode): SyntaxNode[] {
+  return [...childrenOf(node)].filter(isCode);
+}
+
+const isCode = (node: SyntaxNode): boolean => node.type !== 'block_comment' && node.type !== 'line_comment';
 
 /** Node types that are a name path. */
 const PATH_NODES: ReadonlySet<string> = new Set(['long_identifier_or_op', 'long_identifier', 'identifier', 'op_identifier']);
@@ -59,6 +80,8 @@ export function typePath(node: SyntaxNode, source: string): string | null {
     case 'generic_type':
     case 'paren_type':
     case 'atomic_type': {
+      // `Repo<'T> list` as an abbreviation's target reads as `Repo<'T>` and an error.
+      if (node.type === 'generic_type' && childOfTypes(node, 'ERROR')) return null;
       const first = node.namedChild(0);
       return first ? typePath(first, source) : null;
     }
@@ -69,6 +92,33 @@ export function typePath(node: SyntaxNode, source: string): string | null {
     default:
       return null;
   }
+}
+
+/**
+ * How many type arguments a type is written with: `Id<int>` 1, `Id` 0. The
+ * grammar holds them in the type's own node, or beside it: `new Id<int>(3)`,
+ * `x :> Id<int>`. Undefined when the tree does not show the list whole.
+ */
+export function typeArgumentCount(node: SyntaxNode): number | undefined {
+  const parent = parentOf(node);
+  const around = node.type === 'typed_expression' ? node : parent?.type === 'typecast_expression' ? parentOf(parent) : null;
+  const beside = around?.type === 'typed_expression' && (around.equals(node) || codeChildren(around)[0]?.equals(parent!)) ? childOfTypes(around, 'types') : null;
+  const list = beside ?? childOfTypes(node, 'type_attributes');
+  if (!list) return 0;
+  return list.hasError ? undefined : codeChildren(list).length;
+}
+
+/**
+ * A type's path with how many type arguments it is written with, as .NET
+ * writes a generic type's name: `Repo<int>` → ``Repo`1``, `Repo` → `Repo`.
+ * F# keeps `Repo` and `Repo<'a>` apart as two types.
+ */
+export function typedPath(node: SyntaxNode, source: string): string | null {
+  return withTypeArguments(typePath(node, source), typeArgumentCount(node));
+}
+
+function withTypeArguments(path: string | null, count: number | undefined): string | null {
+  return path !== null && count ? `${path}\`${count}` : path;
 }
 
 /** How deep `expressionType` follows one binding to another (`let b = a` with `let a = Repo()`). */
@@ -284,7 +334,7 @@ function readScopeTable(p: SyntaxNode, source: string): ScopeTable | null {
       const inherit = p.descendantsOfType('class_inherits_decl')[0];
       if (inherit) {
         const base = inherit.namedChildren.find((c) => typePath(c, source) !== null);
-        names.set('base', typed(base ? typePath(base, source) : null));
+        names.set('base', typed(base ? typedPath(base, source) : null));
       }
       return names.size > 0 ? { names } : null;
     }
@@ -316,11 +366,24 @@ function enclosingTypeName(at: SyntaxNode, source: string): string | null {
   return null;
 }
 
-/** The name of the type a type definition declares. */
+/** The type variables (`'T`) of the type around `at`. */
+export function ownTypeVariables(at: SyntaxNode, source: string): string[] {
+  for (let p = parentOf(at); p; p = parentOf(p)) {
+    if (!isTypeDefinition(p)) continue;
+    const typeName = childOfTypes(p, 'type_name');
+    return typeName ? typeName.descendantsOfType('type_argument').map((v) => getNodeText(v!, source)) : [];
+  }
+  return [];
+}
+
+/** The name of the type a type definition declares, with how many type parameters it has (see `typedPath`). */
 function ownTypeName(defn: SyntaxNode, source: string): string | null {
   const typeName = defn.namedChildren.find((c) => c.type === 'type_name');
   const id = typeName?.childForFieldName('type_name') ?? typeName?.namedChild(0);
-  return id ? getNodeText(id, source) : null;
+  if (!typeName || !id) return null;
+  const list = typeName.namedChildren.find((c) => c.type === 'type_arguments');
+  const parameters = list ? list.namedChildren.filter((c) => c.type === 'type_argument_defn') : typeName.namedChildren.filter((c) => c.type === 'type_argument');
+  return withTypeArguments(getNodeText(id, source), parameters.length);
 }
 
 /** What a local `let name … = body` binds: `name` typed by its annotation, else by its body's value; a function's own name untyped. */
@@ -342,7 +405,7 @@ function collectDefn(defn: SyntaxNode, source: string, into: Map<string, Binding
     }
     const annotation = defn.namedChildren.find((c) => !c.equals(left) && typePath(c, source) !== null);
     const body = defn.childForFieldName('body');
-    if (!into.has(name)) into.set(name, annotation ? typed(typePath(annotation, source)) : new Binding((depth) => expressionType(body, source, depth + 1)));
+    if (!into.has(name)) into.set(name, annotation ? typed(typedPath(annotation, source)) : new Binding((depth) => expressionType(body, source, depth + 1)));
   }
 }
 
@@ -366,7 +429,7 @@ function collectPattern(pattern: SyntaxNode, source: string, into: Map<string, B
       // arguments and its result type — the annotation is not the name's: what is inside says.
       if (inner.type === 'identifier_pattern' && inner.namedChildCount === 1) {
         const type = pattern.namedChildren.find((c, i) => i > 0 && typePath(c, source) !== null);
-        add(singleName(inner.namedChild(0), source), typed(type ? typePath(type, source) : null));
+        add(singleName(inner.namedChild(0), source), typed(type ? typedPath(type, source) : null));
       } else {
         collectPattern(inner, source, into);
       }
@@ -375,7 +438,7 @@ function collectPattern(pattern: SyntaxNode, source: string, into: Map<string, B
     case 'type_check_pattern': {
       const as = pattern.namedChildren.find((c) => c.type === 'identifier');
       const type = pattern.namedChildren.find((c) => typePath(c, source) !== null && c.type !== 'identifier');
-      if (as) add(getNodeText(as, source), typed(type ? typePath(type, source) : null));
+      if (as) add(getNodeText(as, source), typed(type ? typedPath(type, source) : null));
       return;
     }
     case 'identifier_pattern': {
@@ -441,16 +504,22 @@ export function expressionType(expr: SyntaxNode | null, source: string, depth = 
     case 'typecast_expression': {
       // `e :> T`, `e :?> T`.
       const type = expr.namedChildren.find((c, i) => i > 0 && typePath(c, source) !== null);
-      return type ? typePath(type, source) : null;
+      return type ? typedPath(type, source) : null;
     }
     case 'application_expression': {
       let fn = expr.namedChild(0);
+      const applied = expr.namedChild(expr.namedChildCount - 1);
+      // `items[0]` is an item of `items`; `f [0]` calls `f`.
+      if (fn && applied?.type === 'list_expression' && applied.startIndex === fn.endIndex) return null;
       while (fn && fn.type === 'application_expression') fn = fn.namedChild(0);
       return fn ? valuePath(fn, source, depth) : null;
     }
-    case 'typed_expression':
-      // `Repo<int>()` and `Factory.make<int> ()`: the name beside its type arguments.
-      return expr.namedChild(0) ? valuePath(expr.namedChild(0)!, source, depth) : null;
+    case 'typed_expression': {
+      // `Repo<int>()` and `Factory.make<int> ()`: the name beside its type arguments. `x :> Repo<int>` reads as `(x :> Repo)<int>`.
+      const inner = expr.namedChild(0);
+      if (!inner) return null;
+      return inner.type === 'typecast_expression' ? expressionType(inner, source, depth) : withTypeArguments(valuePath(inner, source, depth), typeArgumentCount(expr));
+    }
     case 'declaration_expression':
       return expressionType(expr.childForFieldName('in'), source, depth);
     case 'sequential_expression':

@@ -42,7 +42,9 @@ import { fsprojCompileItems } from './msbuild';
 import {
   readFileFacts,
   siteKeyOf,
+  withoutTypeArguments,
   type ArgumentType,
+  type FsharpArgument,
   type FsharpParameter,
   type FsharpPosition,
   type FsharpSite,
@@ -122,9 +124,22 @@ export interface FsharpRefScope {
    * `Settings.Current.Save`): the dotted paths of the value's type and of the
    * types it inherits or implements, as F# types it — a self identifier, a
    * parameter's annotation, a `let` or `use` bound to a constructor or
-   * annotated. Null when that type is not known: then no member is meant.
+   * annotated. For a member written through a type's name (`Repo.Load`), that
+   * type's and those of what it inherits. Null when the type is not known.
    */
   receivers?: readonly string[] | null;
+  /** What that member is looked up in, or a member written through a type's name (`Repo.Load`). */
+  owner?: MemberOwner | null;
+}
+
+/** What a member's name is looked up in, as F# does: a type and what it inherits, then what extensions in scope add to any of them. */
+interface MemberOwner {
+  /** The type, then what it inherits, each with how far up it is. */
+  types: readonly { node: Node; depth: number }[];
+  /** The dotted paths of the extensions in scope of these types. */
+  extensions: ReadonlySet<string>;
+  /** Written through the type's name, which reaches its static members, rather than on a value. */
+  viaType: boolean;
 }
 
 /** Where a candidate is declared. */
@@ -536,9 +551,11 @@ function isExternalPath(qualifier: string, onValue: boolean, context: Resolution
 
 /** The dotted path of the module or namespace whose contents are around `node`, itself one or not; its file's implicit module at the top of one. */
 function moduleAround(node: Node, context: ResolutionContext): string {
-  let at: Node | null = node;
-  while (at && at.kind !== 'module' && at.kind !== 'namespace') at = holderNodeOf(at, context);
-  return at ? at.qualifiedName.split('::').join('.') : implicitModule(node.filePath);
+  const around = [...possibleHoldersOf(node, context.getNodesInFile(node.filePath))].filter((n) => (n.kind === 'module' || n.kind === 'namespace') &&
+    containsPosition(n, node.startLine, node.startColumn));
+  // What a function's object expression declares sits in the function's path: only what is a scope counts.
+  const innermost = around.reduce<Node | null>((best, n) => (best === null || n.qualifiedName.length > best.qualifiedName.length ? n : best), null);
+  return innermost ? dottedPath(innermost) : implicitModule(node.filePath);
 }
 
 /** What a reference says about where it is written, read once for all of its candidates. */
@@ -578,15 +595,25 @@ function scopeOfRef(ref: UnresolvedRef, context: ResolutionContext): FsharpRefSc
   REF_SCOPES.set(ref, scope);
   // What a member written on the qualifier belongs to is read only when a member is among the candidates.
   if (qualifiers.length > 0) {
+    let owner: MemberOwner | null | undefined;
+    const read = (): MemberOwner | null => {
+      // While it is being read, a copy of this scope reads none.
+      if (owner === undefined) {
+        owner = null;
+        owner = memberOwnerOf(written, qualifiers[0]!, scope, context);
+      }
+      return owner;
+    };
     let receivers: string[] | null | undefined;
+    Object.defineProperty(scope, 'owner', { get: read, enumerable: true });
     Object.defineProperty(scope, 'receivers', {
       get: () => {
-        // While it is being read, a copy of this scope reads none.
-        if (receivers === undefined) {
-          receivers = null;
-          receivers = receiversOf(written, qualifiers[0]!, scope, context);
-        }
-        return receivers;
+        if (receivers !== undefined) return receivers;
+        const from = read();
+        const paths = from ? [...new Set([...from.types.map(({ node }) => dottedPath(node)), ...from.extensions])] : null;
+        // Not kept while the owner is still being read.
+        if (from !== null || owner === null) receivers = paths;
+        return paths;
       },
       enumerable: true,
     });
@@ -597,60 +624,85 @@ function scopeOfRef(ref: UnresolvedRef, context: ResolutionContext): FsharpRefSc
 /** How far a value's type is followed through what other declarations return. */
 const MAX_TYPE_DEPTH = 6;
 
-/**
- * The types a member written on a value can belong to (`r.Save`, `this.Step`,
- * `Settings.Current.Save`), nearest first: the value's own type, then what it
- * inherits, then the type extensions in scope. The value's type is the one the
- * extractor read from its binding (the reference's `receiver`: `Repo` for
- * `r: Repo`), else, for a path to a module value, what that value's declaration
- * says it holds; a path that names a type is none. Null when F# would know it
- * and the source does not say.
- */
-function receiversOf(written: FsharpSite | null, qualifier: string, scope: FsharpRefScope, context: ResolutionContext): string[] | null {
-  // A local value's type is what its binding states; a path from a name is evaluated as F# would.
-  // A path that names a type is no value: what is written through it is the type's static member.
-  const onValue = written?.onValue === true;
-  if (!onValue && reachableTypes(qualifier, scope, context).length > 0) return null;
-  const owner = onValue ? written?.receiverType : qualifier;
-  if (owner === undefined) return null;
-  const owners = [owner];
-  const paths: string[] = [];
-  const add = (path: string): void => {
-    if (!paths.includes(path)) paths.push(path);
-  };
-  const extended = new Set<string>();
-  for (const owner of owners) {
-    const types = typesOfPath(owner, scope, context, 0);
-    for (const path of typeAndAncestors(types, context, true)) add(path);
-    for (const type of types) extended.add(type.name);
-    if (types.length === 0) extended.add(lastSegmentOf(owner));
-  }
-  // `type System.String with member s.Shout() = …` adds members to a type, a project's or not,
-  // where the extension is in scope.
-  for (const name of extended) for (const path of visibleExtensions(name, scope, context)) add(path);
-  return paths.length > 0 ? paths : null;
+/** `Shop.Core::Repo` as F# writes it: `Shop.Core.Repo`. */
+function dottedPath(node: Node): string {
+  return node.qualifiedName.split('::').join('.');
 }
 
 /**
- * The dotted paths of `types` and of what they inherit or implement, each type
- * before its ancestors. With `membersOnly`, those whose members a value of one
- * of `types` has: not an interface a class implements, which F# reaches only
- * through the interface.
+ * What a member's name is looked up in (see `MemberOwner`). A value's type is
+ * the one the extractor read from its binding (`Repo` for `r: Repo`), else, for
+ * a path to a module value, what that value's declaration says it holds; a path
+ * that names a type is that type. Null when F# would know the type and the
+ * source does not say, or when it leaves more than one.
  */
-function typeAndAncestors(types: readonly Node[], context: ResolutionContext, membersOnly = false): string[] {
-  const paths: string[] = [];
+function memberOwnerOf(written: FsharpSite | null, qualifier: string, scope: FsharpRefScope, context: ResolutionContext): MemberOwner | null {
+  const onValue = written?.onValue === true;
+  const path = onValue ? written?.receiverType : (written?.receiverType ?? qualifier);
+  if (path === undefined) return null;
+  const named = onValue ? [] : reachableTypes(path, scope, context);
+  const viaType = named.length > 0;
+  const meant = viaType ? named.flatMap((t) => abbreviated(t, context, 0)) : typesOfPath(path, scope, context, 0);
+  if (new Set(meant.map((t) => t.qualifiedName)).size > 1) return null;
+  const types = inheritedFrom(meant, context, true);
+  // `type System.String with member s.Shout() = …` adds members to a type, a project's or not, and to
+  // what inherits it, where the extension is in scope.
+  const extended = new Set(inheritedFrom(meant, context).map(({ node }) => node.name));
+  if (meant.length === 0) extended.add(lastSegmentOf(withoutTypeArguments(path)));
+  for (const t of meant) if (t.kind === 'type_alias') extended.add(lastSegmentOf(withoutTypeArguments(factsOf(t.filePath, context).abbreviations.get(t.id) ?? t.name)));
+  const extensions = new Set([...extended].flatMap((name) => visibleExtensions(name, scope, context)));
+  // A name of no project type is that of a type extended here (`Async.WhenAll`), or a value nothing states the type of.
+  return types.length > 0 || extensions.size > 0 ? { types, extensions, viaType: viaType || (!onValue && meant.length === 0) } : null;
+}
+
+/** The types an abbreviation stands for (`type Row = Shop.Record`), read where it is written; `type` itself for any other, and where the project does not declare them. */
+function abbreviated(type: Node, context: ResolutionContext, depth: number): Node[] {
+  const target = type.language === 'fsharp' ? factsOf(type.filePath, context).abbreviations.get(type.id) : undefined;
+  if (target === undefined || depth > MAX_TYPE_DEPTH) return [type];
+  const types = reachableTypes(target, scopeAtNode(type, context), context).filter((t) => t.id !== type.id);
+  return types.length > 0 ? types.flatMap((t) => abbreviated(t, context, depth + 1)) : [type];
+}
+
+/** Whether `node` is what the tree shows as the one case of `type Row = Record`, where `Record` is a type: then it is that type's name, and no case. */
+function isAbbreviatedType(node: Node, context: ResolutionContext): boolean {
+  if (node.kind !== 'enum_member' || node.language !== 'fsharp') return false;
+  const union = holderNodeOf(node, context);
+  return union?.kind === 'union' && abbreviated(union, context, 0).some((t) => t.id !== union.id);
+}
+
+/**
+ * `types` and what they inherit or implement, each with how far up it is. With
+ * `membersOnly`, those whose members a value of one of `types` has: not an
+ * interface a class implements, which F# reaches only through the interface.
+ */
+function inheritedFrom(types: readonly Node[], context: ResolutionContext, membersOnly = false): { node: Node; depth: number }[] {
+  const found = new Map<string, { node: Node; depth: number }>();
   let level = [...types];
   for (let depth = 0; level.length > 0 && depth <= 8; depth++) {
     const next: Node[] = [];
     for (const type of level) {
-      const path = type.qualifiedName.split('::').join('.');
-      if (paths.includes(path)) continue;
-      paths.push(path);
+      if (found.has(type.id)) continue;
+      found.set(type.id, { node: type, depth });
       next.push(...(context.getSupertypeNodes?.(type.id) ?? []).filter((t) => !membersOnly || t.kind !== 'interface' || type.kind === 'interface'));
     }
     level = next;
   }
-  return paths;
+  return [...found.values()];
+}
+
+/**
+ * How far up `types` the type is that declares member `member`, -1 when none
+ * does. Types of one name that take other type arguments are other types, so
+ * an F# member's is the one it is written in, or the one its extension beside
+ * the type extends; a C# type's parts are one type by their name.
+ */
+function depthOfMember(member: Node, types: MemberOwner['types'], context: ResolutionContext): number {
+  const holder = member.language === 'fsharp' ? holderNodeOf(member, context) : null;
+  if (holder && !isTypeExtension(holder)) return types.find(({ node }) => node.id === holder.id)?.depth ?? -1;
+  const path = containerOfNode(member);
+  const declared = holder ? factsOf(holder.filePath, context).declaredTypeParameters.get(holder.id) : undefined;
+  return types.find(({ node }) => dottedPath(node) === path &&
+    (declared === undefined || (factsOf(node.filePath, context).declaredTypeParameters.get(node.id) ?? declared) === declared))?.depth ?? -1;
 }
 
 /** Declarations a path can stand for as a value: what they hold, or what a call of them returns, is their `returnType`. */
@@ -666,14 +718,15 @@ function forPath(scope: FsharpRefScope, qualifiers: string[]): FsharpRefScope {
  * else the result type of the value, function or member it names — a union
  * case's union — each read by F#'s scope rules where that declaration is
  * written. `Repo` → the type `Repo`; `Repo.Load` → what `Repo`'s `Load`
- * returns; `Settings.Current` → what the module value `Current` holds.
+ * returns; `Settings.Current` → what the module value `Current` holds. A path
+ * not `counted` does not say how many type arguments its type has.
  */
-function typesOfPath(path: string, scope: FsharpRefScope, context: ResolutionContext, depth: number): Node[] {
+function typesOfPath(path: string, scope: FsharpRefScope, context: ResolutionContext, depth: number, counted = true): Node[] {
   if (depth > MAX_TYPE_DEPTH || path === '') return [];
-  const asType = reachableTypes(path, scope, context);
-  if (asType.length > 0) return asType;
+  const asType = reachableTypes(path, scope, context, counted);
+  if (asType.length > 0) return asType.flatMap((t) => abbreviated(t, context, depth + 1));
   const segments = pathSegments(path);
-  const last = segments.pop()!;
+  const last = withoutTypeArguments(segments.pop()!);
   return valuesAt(last, segments.join('.'), scope, context, depth).flatMap((value) => resultTypes(value, context, depth + 1));
 }
 
@@ -685,22 +738,22 @@ function valuesAt(name: string, prefix: string, scope: FsharpRefScope, context: 
     isFsharpCandidateReachable(at(qualifiers), scopeOfCandidate(n, context), n.filePath === scope.filePath);
   if (prefix === '') return named.filter((n) => n.language === 'fsharp' && reach([])(n));
   // Through a module or a type: `Settings.Current`, `Repo.Default`.
-  const through = named.filter(reach([prefix]));
+  const through = named.filter(reach([withoutTypeArguments(prefix)]));
   if (through.length > 0) return through;
   // On a value: a member of what the prefix evaluates to, the nearest type's first.
-  const owners = typeAndAncestors(typesOfPath(prefix, scope, context, depth + 1), context, true);
-  const members = named.filter((n) => MEMBER_KINDS.has(n.kind) && owners.includes(containerOfNode(n)));
-  const nearest = Math.min(...members.map((n) => owners.indexOf(containerOfNode(n))));
-  return members.filter((n) => owners.indexOf(containerOfNode(n)) === nearest);
+  const owners = inheritedFrom(typesOfPath(prefix, scope, context, depth + 1), context, true);
+  const members = named.filter(isTypeMember).map((node) => ({ node, depth: depthOfMember(node, owners, context) })).filter((m) => m.depth >= 0);
+  const nearest = Math.min(...members.map((m) => m.depth));
+  return members.filter((m) => m.depth === nearest).map((m) => m.node);
 }
 
 /** The project types a value, function or member yields, read where it is declared; a union case yields its union. */
 function resultTypes(value: Node, context: ResolutionContext, depth: number): Node[] {
   if (value.kind === 'enum_member') {
     const owner = value.qualifiedName.slice(0, value.qualifiedName.lastIndexOf('::'));
-    return context.getNodesByQualifiedName(owner).filter((n) => n.kind === 'union');
+    return context.getNodesByQualifiedName(owner).filter((n) => n.kind === 'union' || n.kind === 'enum');
   }
-  return value.returnType ? typesOfPath(value.returnType, scopeAtNode(value, context), context, depth) : [];
+  return value.returnType ? typesOfPath(value.returnType, scopeAtNode(value, context), context, depth, false) : [];
 }
 
 const NODE_SCOPES = new WeakMap<ResolutionContext, Map<string, FsharpRefScope>>();
@@ -768,14 +821,22 @@ function isDeclaredLater(candidate: Node, at: UnresolvedRef | undefined, context
   return candidate.filePath === at.filePath ? isNotYetInScope(candidate, at, context) : isCompiledLater(candidate, at, context);
 }
 
-/** The project types a type name written at a reference can mean, by F#'s scope rules for that reference. */
-function reachableTypes(written: string, scope: FsharpRefScope, context: ResolutionContext): Node[] {
+/**
+ * The project types a type name written at a reference can mean, by F#'s scope
+ * rules for that reference: ``Repo`1`` is the `Repo` of one type argument, and
+ * `Repo` the one of none, unless the path is not `counted`.
+ */
+function reachableTypes(counts: string, scope: FsharpRefScope, context: ResolutionContext, counted = true): Node[] {
+  const typeArgs = Number(/`(\d+)$/.exec(counts)?.[1] ?? 0);
+  const written = withoutTypeArguments(counts);
   const name = lastSegmentOf(written);
   const qualifier = written.length > name.length ? written.slice(0, written.length - name.length - 1) : '';
   const local = forPath(scope, qualifier === '' ? [] : [qualifier]);
-  const reached = context.getNodesByName(name).filter((n) =>
+  const named = context.getNodesByName(name).filter((n) =>
     SCOPED_LANGUAGES.has(n.language) && TYPE_KINDS.has(n.kind) && n.kind !== 'module' && !isTypeExtension(n) &&
-    (n.language !== 'fsharp' || (isFsharpCandidateReachable(local, scopeOfCandidate(n, context)) && !isDeclaredLater(n, scope.at, context))));
+    (isFsharpCandidateReachable(local, scopeOfCandidate(n, context)) || (n.language !== 'fsharp' && qualifier === '' && scopeOfCandidate(n, context).container === '')) &&
+    (n.language !== 'fsharp' || !isDeclaredLater(n, scope.at, context)));
+  const reached = counted ? ofWrittenArity(named, typeArgs, context) : named;
   if (qualifier !== '' || reached.length < 2 || reached.some((n) => n.language !== 'fsharp')) return reached;
   // A bare name means the type that came into scope last.
   const visibleFrom = visibilityIn(scope);
@@ -1212,7 +1273,7 @@ export function latestFsharpBindings(candidates: Node[], ref: UnresolvedRef, con
     return visible.filter((n) => n.startLine === last);
   }
   return visible.length > 1 && visible.every((n) => isTypeMember(n) && n.qualifiedName === visible[0]!.qualifiedName)
-    ? (overloadsFitting(visible, ref, context) ?? visible)
+    ? overloadMeant(visible.map((node) => ({ node, depth: 0 })), ref, context)
     : visible;
 }
 
@@ -1233,45 +1294,80 @@ function isExtensionMember(node: Node, context: ResolutionContext): boolean {
     !context.getNodesByQualifiedName(holder.qualifiedName).some((t) => TYPE_DEFINITION_KINDS.has(t.kind) && !isTypeExtension(t));
 }
 
-/**
- * Of the members a name written on a value can mean, the ones F# takes: those
- * of the value's type, then of each type it inherits, then those its optional
- * extensions add (`type Repo with …` in a module), which are one set of
- * overloads whatever modules they are written in. The first of these with an
- * overload the arguments fit is the one; the nearest when none of them does.
- */
-function membersOfValue(candidates: Node[], receivers: readonly string[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
-  const EXTENSIONS_LAST = receivers.length;
-  const depths = candidates.map((n) => (isExtensionMember(n, context) ? EXTENSIONS_LAST : receivers.indexOf(containerOfNode(n))));
-  const levels = [...new Set(depths.filter((d) => d >= 0))].sort((a, b) => a - b);
-  if (levels.length === 0) return candidates;
-  const at = levels.map((level) => {
-    const members = candidates.filter((_, i) => depths[i] === level);
-    // `Log` and `Log<'a>` share a path: written inside one of them, it is that one's member.
-    const around = members.filter((n) => {
-      const holder = n.filePath === ref.filePath ? holderNodeOf(n, context) : null;
-      return holder !== null && !isTypeExtension(holder) && containsPosition(holder, ref.line, ref.column);
-    });
-    return around.length > 0 ? around : members;
-  });
-  for (const members of at) {
-    const fitting = overloadsFitting(members, ref, context);
-    if (fitting !== null) return fitting;
-  }
-  return at[0]!;
+/** A member a name can mean: how far up the type is that declares it or that its extension extends, and, for an extension's, the line that brought it into scope. */
+interface MemberCandidate {
+  node: Node;
+  depth: number;
+  extension?: { visibleFrom: number };
 }
 
-/** What a type is, for matching an argument to a parameter: a .NET primitive by its name, the project's declarations, or nothing known. */
-type ArgumentTypeShape = { dotnet: string } | { project: Node[] } | null;
+/**
+ * Of `candidates`, the member F# takes for a name looked up in `owner`. A
+ * property or field hides what is further up and what extensions add. Methods
+ * are one set of overloads, the type's own, those it inherits and those
+ * extensions add, and the arguments choose between them (`overloadMeant`).
+ * None when the source does not say which: silent beats wrong.
+ */
+function memberMeant(candidates: readonly Node[], owner: MemberOwner, ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  const visibleFrom = visibilityIn(scopeOfRef(ref, context));
+  const all = candidates.flatMap((node): MemberCandidate[] => {
+    const holder = isExtensionMember(node, context) ? holderNodeOf(node, context) : null;
+    if (!holder) {
+      const depth = depthOfMember(node, owner.types, context);
+      return depth >= 0 ? [{ node, depth }] : [];
+    }
+    if (!owner.extensions.has(containerOfNode(node))) return [];
+    const from = scopeOfCandidate(holder, context).holders.map((h) => visibleFrom(h, holder.startLine, holder.filePath === ref.filePath));
+    const extended = owner.types.find(({ node: t }) => t.name === holder.name)?.depth ?? 0;
+    return [{ node, depth: extended, extension: { visibleFrom: Math.max(-1, ...from) } }];
+  });
+  // What a type declares hides what it inherits with the same parameters, a static member an instance one too.
+  const seen = all.filter((c) => c.extension || !all.some((o) => !o.extension && o.depth < c.depth && haveSameParameters(o.node, c.node, context)));
+  // A type's name reaches its static members, a value the others (`nameof Repo.Save` either).
+  const reached = seen.filter((c) => (c.node.isStatic === true) === owner.viaType);
+  const members = reached.length === 0 && writtenOf(ref, context)?.position !== 'call' ? seen : reached.length === 0 ? seen.filter((c) => c.node.language !== 'fsharp') : reached;
+  const own = members.filter((c) => !c.extension);
+  const nearest = Math.min(...own.map((c) => c.depth));
+  const hiding = own.filter((c) => c.depth === nearest && c.node.kind !== 'method');
+  if (hiding.length > 0) return hiding.map((c) => c.node);
+  const methods = members.filter((c) => c.node.kind === 'method');
+  if (methods.length > 0) return overloadMeant(methods, ref, context);
+  // Extension properties: the one opened last.
+  const last = Math.max(...members.map((c) => c.extension?.visibleFrom ?? -1));
+  return members.filter((c) => (c.extension?.visibleFrom ?? -1) === last).map((c) => c.node);
+}
 
-/** A written type as overload matching compares it: `int` → Int32, `Repo` → the project's `Repo`, `'T` → anything. */
-function shapeOfWritten(type: WrittenType, scope: FsharpRefScope, context: ResolutionContext): ArgumentTypeShape | 'any' {
+/**
+ * What a type is, for matching an argument to a parameter: a .NET primitive by
+ * its name, the project's declarations, or one the project does not declare,
+ * by the name it is written with.
+ */
+type TypeShape = { dotnet: string } | { project: Node[] } | { external: string } | null;
+
+/** A written type as overload matching compares it: `int` → Int32, `Repo` → the project's `Repo`, an abbreviation → what it stands for, `'T` → anything. */
+function shapeOfWritten(type: WrittenType, scope: FsharpRefScope, context: ResolutionContext, depth = 0): TypeShape | 'any' {
   if (type.kind === 'variable') return 'any';
   if (type.kind === 'compound') return null;
-  const dotnet = FSHARP_TYPE_ABBREVIATIONS[type.name] ?? (DOTNET_PRIMITIVES.has(lastSegmentOf(type.name)) ? lastSegmentOf(type.name) : null);
+  const dotnet = primitiveNamed(type.name);
   if (dotnet) return { dotnet };
-  const project = reachableTypes(type.name, scope, context);
-  return project.length > 0 ? { project } : null;
+  return shapeOfTypes(reachableTypes(type.name, scope, context, false), context, depth) ?? { external: lastSegmentOf(withoutTypeArguments(type.name)) };
+}
+
+function primitiveNamed(name: string): string | null {
+  const plain = name.replace(/^(?:global\.)?System\./, '');
+  return FSHARP_TYPE_ABBREVIATIONS[name] ?? (DOTNET_PRIMITIVES.has(plain) ? plain : null);
+}
+
+/** The shape of the type `types` declare; null for none, and for an abbreviation of something no one name says. */
+function shapeOfTypes(types: Node[], context: ResolutionContext, depth: number): TypeShape | 'any' {
+  const meant = types.flatMap((t) => abbreviated(t, context, depth));
+  const alias = meant.find((t) => t.kind === 'type_alias');
+  if (!alias) return meant.length > 0 ? { project: meant } : null;
+  const target = meant.length === 1 ? factsOf(alias.filePath, context).abbreviations.get(alias.id) : undefined;
+  // Two the source does not tell apart: matched against nothing.
+  if (target === undefined) return { project: [] };
+  const dotnet = primitiveNamed(target);
+  return dotnet ? { dotnet } : { external: lastSegmentOf(withoutTypeArguments(target)) };
 }
 
 /** The .NET primitive types an F# abbreviation names, by their own names. */
@@ -1281,16 +1377,15 @@ const DOTNET_PRIMITIVES: ReadonlySet<string> = new Set([
 ]);
 
 /** What an argument's type is, as the extractor read it from the tree and the project's declarations state it. */
-function shapeOfArgument(type: ArgumentType | undefined, scope: FsharpRefScope, context: ResolutionContext): ArgumentTypeShape | 'any' {
+function shapeOfArgument(type: ArgumentType | undefined, scope: FsharpRefScope, context: ResolutionContext): TypeShape | 'any' {
   if (!type) return null;
   switch (type.kind) {
     case 'written':
       return shapeOfWritten(type.type, scope, context);
     case 'of': {
-      const dotnet = FSHARP_TYPE_ABBREVIATIONS[type.path];
+      const dotnet = primitiveNamed(type.path);
       if (dotnet) return { dotnet };
-      const project = typesOfPath(type.path, scope, context, 0);
-      return project.length > 0 ? { project } : null;
+      return shapeOfTypes(typesOfPath(type.path, scope, context, 0), context, 0) ?? (type.path.includes('.') ? null : { external: withoutTypeArguments(type.path) });
     }
     case 'field': {
       // A name a union case's pattern binds holds that case's field.
@@ -1308,62 +1403,173 @@ function shapeOfArgument(type: ArgumentType | undefined, scope: FsharpRefScope, 
 }
 
 /**
- * How a parameter of type `param` takes an argument of type `arg`, as F# picks
- * between a method's overloads: 2 exactly, 1 through a conversion F# applies
- * to a method argument (an `int` where an `int64`, a `float` or an `obj` is
- * taken; a type where one it inherits is), 0 when either is unknown, -1 never.
+ * How a parameter takes an argument, best first: the very type; a type the
+ * argument's inherits, or a number F# widens for a method (`int` to `int64`,
+ * `float`); `obj`. A type variable takes anything and says nothing of how
+ * closely. `UNKNOWN` where the source does not say, `NEVER` where the types
+ * rule it out.
  */
-function argumentFits(arg: ArgumentTypeShape | 'any', param: ArgumentTypeShape | 'any', context: ResolutionContext): number {
-  if (arg === null || param === null || arg === 'any' || param === 'any') return 0;
-  if ('dotnet' in param && param.dotnet === 'Object') return 1;
+const EXACT = 5;
+const WIDENED = 4;
+const INHERITED = 3;
+const OBJECT = 2;
+const VARIABLE = 1;
+const UNKNOWN = 0;
+const NEVER = -1;
+
+function argumentFits(arg: TypeShape | 'any', param: TypeShape | 'any', context: ResolutionContext): number {
+  if (param === 'any') return VARIABLE;
+  if (arg === null || arg === 'any' || param === null) return UNKNOWN;
+  if ('dotnet' in arg && 'dotnet' in param && arg.dotnet === param.dotnet) return EXACT;
+  if ('dotnet' in param && param.dotnet === 'Object') return OBJECT;
+  if ('external' in arg || 'external' in param) return 'external' in arg && 'external' in param && arg.external === param.external ? EXACT : UNKNOWN;
   if ('dotnet' in arg && 'dotnet' in param) {
-    if (arg.dotnet === param.dotnet) return 2;
-    return arg.dotnet === 'Int32' && (param.dotnet === 'Int64' || param.dotnet === 'Double' || param.dotnet === 'IntPtr') ? 1 : -1;
+    return arg.dotnet === 'Int32' && (param.dotnet === 'Int64' || param.dotnet === 'Double' || param.dotnet === 'IntPtr') ? WIDENED : NEVER;
   }
-  // A project type may convert from a primitive (`op_Implicit`); a primitive takes no project type.
-  if ('dotnet' in arg) return 0;
-  if ('dotnet' in param) return -1;
-  const wanted = new Set(param.project.map((t) => t.id));
-  if (arg.project.some((t) => wanted.has(t.id))) return 2;
-  const inherited = new Set(typeAndAncestors(arg.project, context));
-  return param.project.some((t) => inherited.has(t.qualifiedName.split('::').join('.'))) ? 1 : -1;
+  const argTypes = 'project' in arg ? arg.project : [];
+  const paramTypes = 'project' in param ? param.project : [];
+  if (('project' in arg && argTypes.length === 0) || ('project' in param && paramTypes.length === 0)) return UNKNOWN;
+  if (argTypes.length > 0 && paramTypes.length > 0) {
+    const wanted = new Set(paramTypes.map((t) => t.id));
+    if (argTypes.some((t) => wanted.has(t.id))) return EXACT;
+    if (inheritedFrom(argTypes, context).some(({ node }) => wanted.has(node.id))) return INHERITED;
+  }
+  // A project type may convert to or from another by its `op_Implicit`, or, a C# one, by an operator the index does not name so.
+  const converts = [...argTypes, ...paramTypes].some((t) => t.language !== 'fsharp' ||
+    context.getNodesByName('op_Implicit').some((n) => containerOfNode(n) === dottedPath(t)));
+  return converts ? UNKNOWN : NEVER;
+}
+
+/** How a call fills one overload: how each argument fits the parameter it fills, and what F# holds against it. */
+interface OverloadFit extends MemberCandidate {
+  /** Per argument, the parameter it fills, undefined for one it sets a property with or an open-ended list takes. */
+  filled: { param: FsharpParameter | undefined; fit: number }[];
+  parameters: FsharpParameter[] | undefined;
+  /** Its one parameter takes the whole argument list: `()` itself, or a tuple. */
+  whole: boolean;
+  /** Its last parameter is a `[<ParamArray>]`. */
+  spread: boolean;
+  /** `[<Out>]` parameters the call leaves out, whose values come back beside its result. */
+  returned: boolean;
+  /** Optional parameters the call leaves out. */
+  omitted: number;
+}
+
+/** How a call with `args` fills `candidate`; null when it can't. */
+function fitOf(candidate: MemberCandidate, args: readonly FsharpArgument[] | undefined, shapes: readonly (TypeShape | 'any')[], ref: UnresolvedRef, context: ResolutionContext): OverloadFit | null {
+  const parameters = parametersOf(candidate.node, context);
+  if (!args || !parameters) return { ...candidate, filled: (args ?? []).map(() => ({ param: undefined, fit: UNKNOWN })), parameters, whole: false, spread: false, returned: false, omitted: 0 };
+  const last = parameters.length - 1;
+  const variadic = last >= 0 && parameters[last]!.paramArray;
+  const within = scopeAtNode(candidate.node, context);
+  // `m ()` and `m (a, b)` can pass a lone parameter of a type variable, a tuple, `obj` or no written type the list itself.
+  const alone = parameters.length === 1 && !variadic && (parameters[0]!.type?.kind !== 'name' || primitiveNamed(parameters[0]!.type.name) === 'Object') ? parameters[0]! : undefined;
+  const whole = { ...candidate, filled: args.map(() => ({ param: undefined, fit: UNKNOWN })), parameters, whole: true, spread: false, returned: false, omitted: 0 };
+  if (alone && args.length > 1 && args.every((a) => a.named === undefined)) return whole;
+  if (alone && args.length === 0 && !alone.optional && !alone.out) return whole;
+  const left = new Set(parameters);
+  const filled: OverloadFit['filled'] = [];
+  let position = 0;
+  for (const [i, arg] of args.entries()) {
+    let param: FsharpParameter | undefined;
+    if (arg.named !== undefined) {
+      // A named argument fills the parameter of its name, wherever it stands; without one it sets a property of the result.
+      param = parameters.find((p) => p.name === arg.named);
+      if (param === undefined) {
+        filled.push({ param, fit: EXACT });
+        continue;
+      }
+      if (!left.has(param)) return null;
+    } else {
+      if (position > last && !variadic) return null;
+      if (!variadic || position < last) param = parameters[position];
+      position++;
+    }
+    if (param) left.delete(param);
+    const shape = param?.type ? shapeOfWritten(param.type, param.type ? within : scopeOfRef(ref, context), context) : null;
+    const fit = param ? argumentFits(shapes[i]!, shape, context) : UNKNOWN;
+    if (fit === NEVER) return null;
+    filled.push({ param, fit });
+  }
+  if (variadic) left.delete(parameters[last]!);
+  if ([...left].some((p) => !p.optional && !p.out)) return null;
+  return { ...candidate, filled, parameters, whole: false, spread: variadic, returned: [...left].some((p) => p.out === true), omitted: [...left].filter((p) => p.optional).length };
+}
+
+/** Whether two methods are declared with the same parameter types, all written. */
+function haveSameParameters(a: Node, b: Node, context: ResolutionContext): boolean {
+  if (a.kind !== 'method' || b.kind !== 'method') return false;
+  const [x, y] = [parametersOf(a, context), parametersOf(b, context)];
+  return x !== undefined && x.length === y?.length && x.every((p, i) => sameWritten(p, y[i]));
+}
+
+/** Whether two parameters are written with one type. */
+const sameWritten = (a: FsharpParameter | undefined, b: FsharpParameter | undefined): boolean =>
+  a?.type !== undefined && a.type.kind === b?.type?.kind && (a.type.kind === 'variable' || a.written === b.written);
+
+/**
+ * Whether F# takes overload `a` over `b` for a call both fit; false when it
+ * takes `b`, neither, or the source does not say. The only one whose
+ * parameters have the very types of the arguments is taken. Otherwise F#
+ * prefers, in this order (asked of the compiler, case by case): one that takes
+ * each argument by a parameter of its own; that spreads no arguments into a list; that leaves out no `[<Out>]`, then no
+ * optional parameter; that takes the arguments more closely; a type's own to an
+ * extension's; the nearer type's of two extensions alike, then the one opened
+ * last; one that is not generic; and what a
+ * type declares to what it inherits.
+ */
+function isPreferred(a: OverloadFit, b: OverloadFit, context: ResolutionContext): boolean {
+  if (a.filled.length === 0 && (a.parameters === undefined || b.parameters === undefined)) return false;
+  if (a.whole !== b.whole) return b.whole;
+  const exact = (o: OverloadFit): boolean => o.filled.length > 0 && o.filled.every((f) => f.fit === EXACT);
+  if (exact(b) && !exact(a)) return false;
+  if (exact(a) && !exact(b)) {
+    // A nearer one whose parameter states no type may have the same.
+    const nearer = (!b.extension && a.extension !== undefined) || (!b.extension && b.depth < a.depth);
+    return !nearer || b.filled.every((f) => f.fit !== UNKNOWN || f.param?.type !== undefined);
+  }
+  let closer = false;
+  let further = false;
+  for (const [i, x] of a.filled.entries()) {
+    const y = b.filled[i]!;
+    if (sameWritten(x.param, y.param) || (x.fit === VARIABLE && y.fit !== UNKNOWN) || (y.fit === VARIABLE && x.fit !== UNKNOWN) || (x.fit === y.fit && (x.fit === EXACT || x.fit === OBJECT))) continue;
+    if (x.fit === EXACT) closer = true;
+    else if (y.fit === EXACT) further = true;
+    else if (x.fit === UNKNOWN || y.fit === UNKNOWN || x.fit === y.fit) return false;
+    else if (x.fit > y.fit) closer = true;
+    else further = true;
+  }
+  if (a.spread !== b.spread) return b.spread;
+  if (a.returned !== b.returned) return b.returned;
+  if ((a.omitted > 0) !== (b.omitted > 0)) return b.omitted > 0;
+  if (closer !== further) return closer;
+  if (closer) return false;
+  if (!a.extension !== !b.extension) return !a.extension;
+  if (a.extension && b.extension && a.depth !== b.depth && haveSameParameters(a.node, b.node, context)) return a.depth < b.depth;
+  if (a.extension && b.extension && a.extension.visibleFrom !== b.extension.visibleFrom) return a.extension.visibleFrom > b.extension.visibleFrom;
+  const generic = (o: OverloadFit): boolean => o.filled.some((f) => f.fit === VARIABLE);
+  if (generic(a) !== generic(b)) return generic(b);
+  return a.depth < b.depth;
+}
+
+/** Whether `a` overrides `b` and leaves the types `b` states unwritten: they are one method. */
+function overridesUntyped(a: OverloadFit, b: OverloadFit): boolean {
+  return !a.extension && !b.extension && a.depth < b.depth && a.parameters !== undefined && a.parameters.length === b.parameters?.length &&
+    a.node.decorators?.some((d) => d === 'override' || d === 'default') === true && a.parameters.every((p) => p.type === undefined);
 }
 
 /**
- * Of a type's overloads of one method, the ones the call's arguments fit, as
- * F# picks between them: by how many arguments the call passes, by the names
- * it passes some by, then by the arguments' types. All of them when the call
- * says too little; null when it fits none.
+ * Of the overloads `candidates` of one method, the one the call means: the only
+ * one its arguments fit, or the one F# prefers to every other that fits. None
+ * when none fits, or when the source does not say which is meant.
  */
-function overloadsFitting(overloads: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] | null {
+function overloadMeant(candidates: readonly MemberCandidate[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
   const args = writtenOf(ref, context)?.args;
-  if (!args) return overloads;
-  const scope = scopeOfRef(ref, context);
-  const argShapes = args.map((a) => shapeOfArgument(a.type, scope, context));
-  const scored = overloads.map((n) => {
-    const params = parametersOf(n, context);
-    if (!params) return { n, score: 0 };
-    const variadic = params.length > 0 && params[params.length - 1]!.paramArray === true;
-    const required = params.filter((p, i) => !p.optional && !(variadic && i === params.length - 1)).length;
-    if (args.length < required || (!variadic && args.length > params.length)) return { n, score: -1 };
-    let score = 1;
-    for (let i = 0; i < args.length; i++) {
-      const named = args[i]!.named;
-      // A named argument fills the parameter of its name, wherever it stands.
-      const param = named !== undefined ? params.find((p) => p.name === named) : variadic && i >= params.length - 1 ? undefined : params[i];
-      if (named !== undefined && param === undefined) return { n, score: -1 };
-      if (!param) continue;
-      const fit = argumentFits(argShapes[i]!, param.type ? shapeOfWritten(param.type, scope, context) : null, context);
-      if (fit < 0) return { n, score: -1 };
-      score += fit;
-    }
-    // Of overloads the call fits equally, F# prefers the one it fills without optional arguments left out.
-    if (args.length < params.length) score -= 0.5;
-    return { n, score };
-  });
-  const best = Math.max(...scored.map((s) => s.score));
-  if (best < 0) return null;
-  return scored.filter((s) => s.score === best).map((s) => s.n);
+  const shapes = (args ?? []).map((a) => shapeOfArgument(a.type, scopeOfRef(ref, context), context));
+  const fits = candidates.flatMap((c) => fitOf(c, args, shapes, ref, context) ?? []);
+  const fitting = fits.filter((b) => !fits.some((a) => overridesUntyped(a, b)));
+  const meant = fitting.length === 1 ? fitting : fitting.filter((a) => fitting.every((b) => a === b || isPreferred(a, b, context)));
+  return meant.map((o) => o.node);
 }
 
 const FACTS = new WeakMap<ResolutionContext, Map<string, ReturnType<typeof readFileFacts>>>();
@@ -1413,7 +1619,8 @@ export function matchFsharpReference(ref: UnresolvedRef, context: ResolutionCont
   if (written.labelOf && labelsParameter(written.path[written.path.length - 1]!, written.labelOf, ref, context)) return null;
   const position: FsharpPosition = TYPE_REFERENCE_KINDS.has(ref.referenceKind) ? 'type' : written.position;
   const meant = (n: Node): boolean => {
-    if (n.kind === 'module') return false;
+    // A module, or another name for one (`module F = Lib.Fn`), is no value.
+    if (n.kind === 'module' || n.kind === 'import' || isAbbreviatedType(n, context)) return false;
     switch (position) {
       case 'type': return TYPE_KINDS.has(n.kind);
       case 'pattern': return n.kind === 'enum_member' || n.kind === 'constant';
@@ -1423,13 +1630,14 @@ export function matchFsharpReference(ref: UnresolvedRef, context: ResolutionCont
   };
   const reached = ofWrittenArity(context.getNodesByName(written.path[written.path.length - 1]!)
     .filter((n) => meant(n) && isFsharpCandidateInScope(n, ref, context)), written.typeArgs ?? 0, context);
-  // A member on a value is looked up in the value's type, then in what that type inherits.
-  const receivers = reached.length > 1 && reached.every((n) => MEMBER_KINDS.has(n.kind)) ? scopeOfRef(ref, context).receivers : null;
-  // Through the type's name (`Repo.Load`), what extensions add are overloads of one another too.
-  const extending = !receivers && reached.length > 1 ? reached.filter((n) => isExtensionMember(n, context)) : [];
-  const ranked = receivers ? membersOfValue(reached, receivers, ref, context)
-    : extending.length === reached.length ? (overloadsFitting(extending, ref, context) ?? extending)
-      : latestFsharpBindings(reached.filter((n) => !extending.includes(n)), ref, context);
+  // A member is looked up in what it is written on; what a module or union of the name holds comes before a type's members.
+  const members = reached.filter(isTypeMember);
+  // `Set<int>.ofSeq`: only a type is written with type arguments.
+  const others = !written.onValue && /`\d+$/.test(written.receiverType ?? '') ? [] : reached.filter((n) => !isTypeMember(n));
+  const owner = members.length > 0 ? (scopeOfRef(ref, context).owner ?? null) : null;
+  const ranked = owner && (others.length === 0 || !owner.viaType)
+    ? memberMeant(members, owner, ref, context)
+    : latestFsharpBindings(others.length > 0 ? others : reached.filter((n) => !isExtensionMember(n, context)), ref, context);
   if (ranked.length === 0 || ranked.some((n) => n.qualifiedName !== ranked[0]!.qualifiedName)) return null;
   return { original: ref, targetNodeId: ranked[0]!.id, confidence: 0.9, resolvedBy: 'exact-match' };
 }
@@ -1488,18 +1696,18 @@ export function matchFsharpRecordConstruction(ref: UnresolvedRef, context: Resol
     if (written.copy.type === undefined) return null;
     types = typesOfPath(written.copy.type, scope, context, 0).filter((n) => TYPE_KINDS.has(n.kind) && n.kind !== 'module');
   } else if (first.length > 1) {
-    types = reachableTypes(first.slice(0, -1).join('.'), scope, context);
+    types = reachableTypes(first.slice(0, -1).join('.'), scope, context, false);
   } else {
     // The types with a field of the first label, among those the reference can name.
-    const owners = new Set(context.getNodesByName(labels[0]!)
+    types = context.getNodesByName(labels[0]!)
       .filter((n) => n.language === 'fsharp' && n.kind === 'field')
-      .map((n) => n.qualifiedName.slice(0, n.qualifiedName.lastIndexOf('::'))));
-    types = [...owners].flatMap((qn) => context.getNodesByQualifiedName(qn))
-      .filter((t) => t.language === 'fsharp' && TYPE_KINDS.has(t.kind) && t.kind !== 'module' && !isTypeExtension(t) &&
+      .flatMap((n) => holderNodeOf(n, context) ?? [])
+      .filter((t) => TYPE_KINDS.has(t.kind) && t.kind !== 'module' && !isTypeExtension(t) &&
         isFsharpCandidateReachable(forPath(scope, []), scopeOfCandidate(t, context)));
   }
   const hasField = (type: Node, label: string): boolean =>
-    context.getNodesByName(label).some((f) => f.kind === 'field' && f.qualifiedName === `${type.qualifiedName}::${label}`);
+    context.getNodesByName(label).some((f) => f.kind === 'field' && f.qualifiedName === `${type.qualifiedName}::${label}` &&
+      (f.language !== 'fsharp' || holderNodeOf(f, context)?.id === type.id));
   const built = latestFsharpBindings(types.filter((t) => t.kind !== 'type_alias' && labels.every((label) => hasField(t, label))), ref, context);
   if (built.length === 0 || built.some((t) => t.qualifiedName !== built[0]!.qualifiedName)) return null;
   return { original: ref, targetNodeId: built[0]!.id, confidence: 0.9, resolvedBy: 'exact-match' };
