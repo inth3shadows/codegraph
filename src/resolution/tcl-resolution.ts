@@ -31,8 +31,8 @@
  * a command reached through an import or a `namespace path`, a call from a
  * namespace to a global proc, and the commands of the known limits in
  * extraction/languages/tcl.ts. Not seen: an import with `-force` written in
- * another file than the call, and what such a file imports into the namespace
- * the import names.
+ * another file than the call, what such a file imports into the namespace the
+ * import names, and that a call runs before the `source` of its own proc's file.
  */
 import * as path from 'path';
 import type { Node } from '../types';

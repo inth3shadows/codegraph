@@ -118,7 +118,12 @@ sits at a command Tcl starts there. What it does not define, on purpose:
    nothing when the project defines what a `-force` import of the name names,
    or when an import can't be read (`namespace import -force ${lib}::*`). Not
    seen: a `-force` import written in another file than the call, or of a
-   namespace that itself imports the name in another file.
+   namespace that itself imports the name in another file; an import whose
+   subcommand is abbreviated (`namespace imp`, also `namespace ev` for `eval`)
+   or that is built as a string or a list (`eval "namespace import …"`); and,
+   where an import brings the same name, a file-scope call that runs before the
+   `source` of the file defining its own proc. In these the call links the
+   namespace's own proc, though the import's may be the one that runs.
 8. **A proc defined in a branch, or in another proc's body, counts as defined**,
    whether or not that code runs. Where a file defines a name several times, its
    own calls link one of them: the nearest above at file scope, else the last.
@@ -126,3 +131,5 @@ sits at a command Tcl starts there. What it does not define, on purpose:
 9. **A `source` links the file beside the sourcing one**, else the one at that
    path from the project root, else the only file whose path ends so; several,
    or an absolute path, give no edge. `package require` links nothing.
+10. **A `switch` with an expanded list among its arms** (`switch $x {*}{a b} …`)
+   loses the calls in the arms after it: how many words it adds is not counted.

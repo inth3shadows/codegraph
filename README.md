@@ -22,6 +22,11 @@
 >   compiler. A receiver whose type the code doesn't show gets no edge (upstream
 >   [#3376](https://github.com/colbymchenry/codegraph/pull/3376) by n-rodriguez, with the
 >   resolution fixed on the fork).
+> - **Tcl (`.tcl`) is indexed.** A call links to the proc Tcl's own lookup finds from the namespace
+>   it runs in, checked against the real `tclsh`; a command that comes through `namespace import`,
+>   or that can't be told apart, gets no edge (upstream
+>   [#3568](https://github.com/colbymchenry/codegraph/pull/3568) by zhiping-biubiu, with the
+>   reading and the resolution redone on the fork).
 > - **A member a CommonJS module doesn't export links nowhere.** `utils.missing()` on a
 >   `require('./utils')` that has no `missing` no longer links to an unrelated class's method of
 >   that name, while a module whose `module.exports` is an instance or class keeps its members
