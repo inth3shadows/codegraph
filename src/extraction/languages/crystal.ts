@@ -549,12 +549,13 @@ export function crystalDefRecord(node: SyntaxNode): string[] | undefined {
  * The constant path a def returns when its body is that and nothing else. A
  * `rescue` or `else` returns something else as well; an `ensure` doesn't. The
  * type a def declares is not its result's, as Crystal only checks it, but for
- * `Nil`, which discards the body's value.
+ * `Nil`, which discards the body's value: only a plain path of another name is
+ * sure not to be that. With `forall K`, a `K` in the body is no constant.
  */
 function resultOf(def: SyntaxNode): string | null {
   const body = getChildByField(def, 'body');
-  if (!body || getChildByField(def, 'rescue') || getChildByField(def, 'else')) return null;
-  if (def.childrenForFieldName('type').some((n) => n?.isNamed && /^(?:::)?(?:Nil|Void|NoReturn)$/.test(n.text))) return null;
+  if (!body || getChildByField(def, 'rescue') || getChildByField(def, 'else') || getChildByField(def, 'forall')) return null;
+  if (def.childrenForFieldName('type').some((n) => n?.isNamed && !/^(?:::)?(?!(?:Nil|Void|NoReturn)$)[A-Z]\w*(?:::[A-Z]\w*)*$/.test(n.text))) return null;
   let only: SyntaxNode | null = null;
   for (const child of namedChildrenOf(body)) {
     if (child.type === 'comment') continue;

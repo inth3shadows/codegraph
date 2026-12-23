@@ -237,10 +237,10 @@ function typeParametersAround(qn: string, context: ResolutionContext): ReadonlyS
   if (!memo) TYPE_PARAMETERS.set(context, (memo = new Map()));
   const hit = memo.get(qn);
   if (hit) return hit;
-  const names = new Set<string>();
-  for (let q = qn; q; q = q.includes('::') ? q.slice(0, q.lastIndexOf('::')) : '') {
-    for (const decl of typesNamed(q, context)) for (const p of typeRecord(decl, context).parameters) names.add(p);
-  }
+  // Each namespace is read once, however many are written in it.
+  const around = qn.includes('::') ? typeParametersAround(qn.slice(0, qn.lastIndexOf('::')), context) : [];
+  const names = new Set<string>(around);
+  for (const decl of typesNamed(qn, context)) for (const p of typeRecord(decl, context).parameters) names.add(p);
   memo.set(qn, names);
   return names;
 }

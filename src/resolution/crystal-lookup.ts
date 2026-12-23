@@ -70,8 +70,12 @@ export interface CrystalNamed {
   byOwner: Map<string, Def[]>;
   /** Whether a macro is among them. */
   macros: boolean;
-  /** Those written on a type by its name, `def A::Foo.m`, where `byOwner` files them under the type around them, or not at all. */
-  onNamed: Node[];
+  /**
+   * Those written on another type than the one around them, `def A::Foo.m`,
+   * which `byOwner` files under the one around or not at all: by the last name
+   * of each of the two, with the path written.
+   */
+  onNamed: Map<string, { node: Node; path: string; topLevel: boolean }[]>;
 }
 
 interface Memo {
@@ -122,21 +126,30 @@ export const PROGRAM = '';
 export const privateTo = (file: string): string => `private ${file}`;
 
 /** A def written on a type by its name; its first group is the type's path, its second the last name of that. */
-export const CRYSTAL_WRITTEN_ON = /^(?:\w+\s+)*def\s+(?:::)?((?:[A-Z]\w*::)*([A-Z]\w*))\./;
+const WRITTEN_ON = /^(?:\w+\s+)*def\s+(?:::)?((?:[A-Z]\w*::)*([A-Z]\w*))\./;
 
 /** The Crystal defs of the name, by the owner's qualified name, in the order of their files and lines. */
 export function defsNamed(name: string, context: ResolutionContext): CrystalNamed {
   return once(memoOf(context).named, name, () => {
     const byOwner = new Map<string, Def[]>();
     let macros = false;
-    const onNamed: Node[] = [];
+    const onNamed: CrystalNamed['onNamed'] = new Map();
     const nodes = context.getNodesByName(name)
       .filter((n) => n.language === 'crystal' && (n.kind === 'method' || n.kind === 'property' || n.kind === 'function'))
       .sort((a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : a.startLine - b.startLine || a.startColumn - b.startColumn));
     for (const node of nodes) {
       const cut = node.qualifiedName.lastIndexOf('::');
       let owner = cut < 0 ? PROGRAM : node.qualifiedName.slice(0, cut);
-      if (CRYSTAL_WRITTEN_ON.test(node.signature ?? '')) onNamed.push(node);
+      const on = WRITTEN_ON.exec(node.signature ?? '');
+      const around = owner.slice(owner.lastIndexOf(':') + 1);
+      if (on && on[2] !== around) {
+        for (const last of [on[2]!, around]) {
+          const written = { node, path: on[1]!, topLevel: owner === PROGRAM };
+          const same = onNamed.get(last);
+          if (same) same.push(written);
+          else onNamed.set(last, [written]);
+        }
+      }
       if (node.kind === 'function') {
         // `def Foo.m` at the top of a file is Foo's, and not the program's.
         if (node.isStatic === true) continue;
