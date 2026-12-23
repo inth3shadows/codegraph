@@ -48,7 +48,7 @@ import { pythonSelfCallReaches } from './name-matcher';
 import { readFileFacts } from '../extraction/languages/fsharp-store';
 import { fsharpConfigFiles, fsharpDotnetNameList, fsharpNamesIn, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
 import { isDotnetLookupReady, matchDotnetReferenceInFsharp, mayMeanFsharp, prepareDotnetLookup } from './dotnet-lookup';
-import { dotnetProjectFiles } from './dotnet-projects';
+import { dotnetProjectFiles, isFsharpFileVisibleFrom } from './dotnet-projects';
 import { msbuildDigestText, msbuildUsings } from './msbuild';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
@@ -3771,6 +3771,12 @@ export class ReferenceResolver {
     this.clearCaches();
     // Its manifests stay in the snapshot, whatever this sync resolves.
     this.readCargoCrates();
+  }
+
+  /** The files of `language` (C# or Razor) that can name what one of `fsharpFiles` declares: those of the projects that reference its project. */
+  dotnetFilesSeeing(fsharpFiles: readonly string[], language: Language): string[] {
+    return this.queries.getFilePathsOfLanguage(language)
+      .filter((f) => fsharpFiles.some((declared) => isFsharpFileVisibleFrom(declared, f, this.context)));
   }
 
   /**

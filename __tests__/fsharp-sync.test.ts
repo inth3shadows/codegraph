@@ -355,6 +355,35 @@ describe('round 4: whatever an F# file declares that another file is resolved by
     expect(edges(graph)).not.toContain(call);
   });
 
+  it('re-opens the parked C# failures of the projects that see the F# file, and of no other', async () => {
+    const csproj = (reference: string): string => `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>${reference}</ItemGroup></Project>`;
+    const use = (name: string): string => `using W = Shop.Widget;\npublic class ${name} { public object M() { return new W(); } public void N() { Missing.Call(); } }\n`;
+    const root = tempRoot();
+    const before: Files = {
+      'lib/Lib.fsproj': '<Project><ItemGroup><Compile Include="Lib.fs" /></ItemGroup></Project>',
+      'lib/Lib.fs': 'namespace Shop\n\ntype Other() =\n    member _.Go() = 1\n',
+      'app/App.csproj': csproj('<ProjectReference Include="../lib/Lib.fsproj" />'),
+      'app/Use.cs': use('Use'),
+      'alone/Alone.csproj': csproj(''),
+      'alone/Alone.cs': use('Alone'),
+    };
+    const edit: Files = { 'lib/Lib.fs': 'namespace Shop\n\ntype Other() =\n    member _.Go() = 1\n\ntype Widget() =\n    member _.Go() = 1\n' };
+    write(root, before);
+    const graph = await CodeGraph.init(root, { index: true });
+    graphs.push(graph);
+    const queries = (graph as unknown as { queries: { requeueFailedReferencesOfFiles(files: string[]): number } }).queries;
+    const spy = vi.spyOn(queries, 'requeueFailedReferencesOfFiles');
+    write(root, edit);
+    await graph.sync();
+    expect(spy.mock.calls.flatMap(([files]) => files)).toEqual(['app/Use.cs']);
+    const fresh = tempRoot();
+    write(fresh, { ...before, ...edit });
+    const full = await CodeGraph.init(fresh, { index: true });
+    graphs.push(full);
+    expect(edges(full)).toContain('instantiates Use::M -> Shop::Widget');
+    expect(edges(graph)).toEqual(edges(full));
+  });
+
   it('a body-only edit re-opens nothing outside its file', async () => {
     const root = tempRoot();
     write(root, { 'App.fsproj': project, 'Lib.fs': 'module Shop.Lib\n\nlet helper x = x + 1\n', 'Use.fs': 'module App.Use\n\nlet run () = Shop.Lib.helper 1\n' });

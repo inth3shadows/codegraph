@@ -6028,6 +6028,20 @@ export class QueryBuilder {
     return changed;
   }
 
+  /** Return every parked (status='failed') ref written in `files` to the pending set. */
+  requeueFailedReferencesOfFiles(files: string[]): number {
+    let changed = 0;
+    this.db.transaction(() => {
+      for (let i = 0; i < files.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+        const chunk = files.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+        changed += this.db
+          .prepare(`UPDATE unresolved_refs SET status = 'pending' WHERE status = 'failed' AND file_path IN (${chunk.map(() => '?').join(',')})`)
+          .run(...chunk).changes;
+      }
+    })();
+    return changed;
+  }
+
   /** Delete edges by primary key — the rebind pass's half of a re-resolution. */
   deleteEdgesByIds(edgeIds: number[]): number {
     if (edgeIds.length === 0) return 0;

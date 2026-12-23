@@ -32,6 +32,8 @@ interface ProjectIndex {
   compiledBy: Map<string, Set<string>> | null;
   /** Each project file and those it references, directly or through another. */
   referenced: Map<string, ReadonlySet<string>>;
+  /** Whether each project file's code sees any F# file. */
+  seesFsharp: Map<string, boolean>;
   /** Each project file's text. */
   texts: Map<string, string>;
 }
@@ -40,7 +42,7 @@ const INDEXES = new WeakMap<ResolutionContext, ProjectIndex>();
 
 function indexOf(context: ResolutionContext): ProjectIndex {
   let index = INDEXES.get(context);
-  if (!index) INDEXES.set(context, (index = { projects: new Map(), compiledBy: null, referenced: new Map(), texts: new Map() }));
+  if (!index) INDEXES.set(context, (index = { projects: new Map(), compiledBy: null, referenced: new Map(), seesFsharp: new Map(), texts: new Map() }));
   return index;
 }
 
@@ -169,16 +171,30 @@ function referencedFrom(project: string, context: ResolutionContext): ReadonlySe
  * Whether the C# or Razor code of file `from` can see what F# file `fsharpFile`
  * declares: its project references a project that compiles the file. Where
  * the code is in no project, or no project compiles the F# file, nothing says
- * which assemblies meet, and it can.
+ * which assemblies meet, and it can; a script no project compiles is in no
+ * assembly at all.
  */
 export function isFsharpFileVisibleFrom(fsharpFile: string, from: string, context: ResolutionContext): boolean {
   const project = dotnetProjectOf(dirOf(from), context).file;
   if (project === null) return true;
   const owners = compiledBy(context).get(fsharpFile);
-  if (!owners || owners.size === 0) return true;
+  if (!owners || owners.size === 0) return !/\.fsx$/i.test(fsharpFile);
   const seen = referencedFrom(project, context);
   for (const owner of owners) if (seen.has(owner)) return true;
   return false;
+}
+
+/** Whether the C# or Razor code of file `from` can see any F# file at all: asked before a C# file is parsed to look one of its names up in F#. */
+export function seesAnyFsharpFile(from: string, context: ResolutionContext): boolean {
+  const project = dotnetProjectOf(dirOf(from), context).file;
+  if (project === null) return true;
+  const index = indexOf(context);
+  let sees = index.seesFsharp.get(project);
+  if (sees === undefined) {
+    sees = (context.getFilePathsOfLanguage?.('fsharp') ?? []).some((f) => isFsharpFileVisibleFrom(f, from, context));
+    index.seesFsharp.set(project, sees);
+  }
+  return sees;
 }
 
 /**

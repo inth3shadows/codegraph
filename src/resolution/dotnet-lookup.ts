@@ -46,7 +46,7 @@ import {
   type CsharpUnit,
   type SyntaxNode,
 } from './csharp-syntax';
-import { clearDotnetProjects, dotnetProjectFiles, dotnetProjectOf, isFsharpFileVisibleFrom } from './dotnet-projects';
+import { clearDotnetProjects, dotnetProjectFiles, dotnetProjectOf, isFsharpFileVisibleFrom, seesAnyFsharpFile } from './dotnet-projects';
 import { msbuildUsings } from './msbuild';
 import {
   fsharpDeclarationsNamed,
@@ -1417,7 +1417,7 @@ class Lookup {
  * nothing the project declares.
  */
 export function matchDotnetReferenceInFsharp(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
-  if (!CSHARP_LANGUAGES.has(ref.language) || !hasFsharpFiles(context)) return null;
+  if (!CSHARP_LANGUAGES.has(ref.language) || !hasFsharpFiles(context) || !seesAnyFsharpFile(ref.filePath, context)) return null;
   // Without the C# grammar, a reference that may mean F# was set aside (`mayMeanFsharp`); the rest mean none.
   if (!isCsharpGrammarLoaded()) return null;
   // No tree read for an earlier reference is in use now.

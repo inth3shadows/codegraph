@@ -197,3 +197,17 @@ let shop () = global.Shop.Outer.inner 1
     expect(edgesFrom(project, 'Use.fs', 'calls').sort()).toEqual(['run -> global::Outer::inner', 'shop -> Shop::Outer::inner']);
   });
 });
+
+describe('a script is in no assembly', () => {
+  it('links no C# of a project to what a `.fsx` declares, unless a project compiles it', async () => {
+    const script = 'namespace Shop\n\nmodule Tools =\n    let run x = x\n';
+    const csharp = 'using Shop;\npublic class Use { public int M() { return Tools.run(1); } }\n';
+    const csproj = '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../lib/Lib.fsproj" /></ItemGroup></Project>';
+    const fsproj = (file: string): string => `<Project><ItemGroup><Compile Include="${file}" /></ItemGroup></Project>`;
+    const files = { 'lib/Other.fs': 'namespace Other\n\nmodule O =\n    let x = 1\n', 'lib/tools.fsx': script, 'app/App.csproj': csproj, 'app/Use.cs': csharp };
+    const loose = await indexed({ ...files, 'lib/Lib.fsproj': fsproj('Other.fs') });
+    expect(edgesFrom(loose, 'app/Use.cs', 'calls')).toEqual([]);
+    const compiled = await indexed({ ...files, 'lib/Lib.fsproj': fsproj('tools.fsx') });
+    expect(edgesFrom(compiled, 'app/Use.cs', 'calls')).toEqual(['M -> Shop::Tools::run']);
+  });
+});

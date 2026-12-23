@@ -1911,7 +1911,8 @@ export class CodeGraph {
         // resolution for the sweep below, as Tcl and Crystal do, and of C# and
         // Razor the edges into F#. If it is F# that moved, also what links a
         // C# namesake, in or on a type that F# may now stand for, and every
-        // parked failure. An edit inside a body re-opens nothing.
+        // parked failure. Only C# and Razor of a project that sees the file
+        // can mean it. An edit inside a body re-opens nothing.
         {
           const tFsharp = Date.now();
           const fsharpNow = this.queries.getFilePathsOfLanguage('fsharp');
@@ -1920,7 +1921,7 @@ export class CodeGraph {
             if (!dotnetBefore.has(f) && fsharpNow.length > 0 && /\.(fsx?|cs)$/i.test(f)) dotnetBefore.set(f, { text: '', names: [] });
           }
           const names = new Set<string>();
-          let fsharpMoved = false;
+          const fsharpMoved = new Set<string>();
           let csharpMoved = false;
           const compare = (f: string, before: { text: string; names: string[] } | undefined): void => {
             const now = this.resolver.dotnetDeclarationsOf(f);
@@ -1929,22 +1930,24 @@ export class CodeGraph {
               csharpMoved = true;
               return;
             }
-            fsharpMoved = true;
+            fsharpMoved.add(f);
             for (const name of [...(before?.names ?? []), ...now.names]) names.add(name);
           };
           for (const [f, before] of dotnetBefore) compare(f, before);
           for (const f of fsharpSignatureEdits) compare(f, undefined);
-          if (fsharpMoved || csharpMoved) {
+          if (fsharpMoved.size > 0 || csharpMoved) {
             this.resolver.clearCaches();
             let reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('fsharp');
             const namesakes = [...names].flatMap((name) => this.queries.getNodesByName(name))
               .filter((n) => n.language === 'csharp' || n.language === 'razor');
             const typeFiles = namesakes.filter((n) => n.kind === 'class' || n.kind === 'struct' || n.kind === 'interface' || n.kind === 'enum').map((n) => n.filePath);
             for (const language of ['csharp', 'razor'] as const) {
+              const seeing = this.resolver.dotnetFilesSeeing(fsharpMoved.size > 0 ? [...fsharpMoved] : fsharpNow, language);
               reopened += this.orchestrator.resurrectResolutionEdgesTouching(language, {
                 targetFiles: [...new Set([...fsharpNow, ...typeFiles])], sourceDirs: [], moduleLeaves: [], targetNodeIds: namesakes.map((n) => n.id),
+                sourceFiles: new Set(seeing),
               }).length;
-              if (fsharpMoved) reopened += this.queries.requeueFailedReferencesByLanguage(language);
+              if (fsharpMoved.size > 0) reopened += this.queries.requeueFailedReferencesOfFiles(seeing);
             }
             if (!refreshSynthesis) {
               refreshSynthesis = true;
