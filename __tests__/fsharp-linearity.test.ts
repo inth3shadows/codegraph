@@ -243,3 +243,38 @@ describe('FV2: an F# abstract member finds a `default` beside it without scannin
     expect(large / small).toBeLessThan(6);
   });
 });
+
+describe('V8: which of many overloads a call means is settled in one pass over them', () => {
+  /** How many list items `some`, `every`, `map`, `filter` and `reduce` are handed while a project with `n` overloads is indexed. */
+  const visited = async (n: number): Promise<number> => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-fsharp-overloads-'));
+    const each = (line: (i: number) => string, count = n): string => Array.from({ length: count }, (_, i) => line(i)).join('\n');
+    fs.writeFileSync(path.join(dir, 'A.fs'), `namespace Shop\n${each((i) => `type T${i}() = class end`)}\ntype Base() =\n${each((i) => `    member _.Go(x: T${i}) = 1`)}\ntype R() =\n    inherit Base()\n${each((i) => `    member _.Go(x: T${i}, y: int) = 1`)}\n`);
+    fs.writeFileSync(path.join(dir, 'Use.fs'), `module App.Use\nopen Shop\n${each((i) => `let f${i} (r: R) = r.Go(T${i}())`, 20)}\n`);
+    const names = ['some', 'every', 'map', 'filter', 'reduce'] as const;
+    const originals = names.map((name) => Array.prototype[name] as (...args: unknown[]) => unknown);
+    let items = 0;
+    try {
+      names.forEach((name, i) => {
+        (Array.prototype as unknown as Record<string, unknown>)[name] = function (this: unknown[], ...args: unknown[]): unknown {
+          items += this.length;
+          return originals[i]!.apply(this, args);
+        };
+      });
+      const graph = await CodeGraph.init(dir, { index: true });
+      const targets = graph.getOutgoingEdgesFrom(graph.getNodesInFile('Use.fs').map((node) => node.id))
+        .filter((e) => e.kind === 'calls').map((e) => graph.getNode(e.target)!).filter((node) => node.name === 'Go');
+      graph.close();
+      expect(targets.map((node) => node.startLine).sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, i) => n + 3 + i));
+    } finally {
+      names.forEach((name, i) => ((Array.prototype as unknown as Record<string, unknown>)[name] = originals[i]));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    return items;
+  };
+
+  it('four times the overloads, about four times the work', async () => {
+    const small = await visited(40);
+    expect((await visited(160)) / small).toBeLessThan(8);
+  });
+});

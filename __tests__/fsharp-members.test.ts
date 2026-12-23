@@ -782,4 +782,319 @@ let f5 (v: Low) = v.Yak("a")
       'Use.fs': { f1: 'A.fs:14', f2: 'A.fs:16', f3: 'A.fs:18', f4: 'A.fs:5', f5: 'A.fs:20' },
     });
   });
+
+  it("an extension of an interface a type implements comes after the type's own", async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type IRepo =
+    abstract Load: unit -> int
+type Repo() =
+    interface IRepo with
+        member _.Load() = 1
+module E1 =
+    type Repo with
+        member _.Save() = 1
+module E2 =
+    type IRepo with
+        member _.Save() = 2
+        member _.Only() = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.E1
+open Shop.E2
+let f1 (r: Repo) = r.Save()
+let f2 (r: IRepo) = r.Save()
+let f3 (r: Repo) = r.Only()
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:9', f2: 'A.fs:12', f3: 'A.fs:13' },
+    });
+  });
+
+  it('an extension declared below a call is not there yet', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Repo() = class end
+module E1 =
+    type Repo with
+        member _.Save() = 1
+        member _.Keep(x: int) = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.E1
+let f1 (r: Repo) = r.Save()
+let f2 (r: Repo) = r.Keep 1
+type Repo with
+    member _.Save() = 2
+    member _.Keep(x: int) = 2
+let f3 (r: Repo) = r.Save()
+let f4 (r: Repo) = r.Keep 1
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:5', f2: 'A.fs:6', f3: 'Use.fs:7', f4: 'Use.fs:8' },
+    });
+  });
+
+  it('an override is the one member, whatever type arguments or overloads its base has', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+[<AbstractClass>]
+type Base<'T>() =
+    abstract Put: 'T -> int
+    abstract Two: string * int -> int
+    abstract Run: int -> int
+    default _.Run(x: int) = x
+    abstract Run: string -> int
+    member this.All() = this.Run("a")
+type Repo() =
+    inherit Base<int>()
+    override this.Put(x: int) = 1
+    override this.Two(x, y: int) = 2
+    override _.Run(x: string) = 1
+    member this.Own() = base.Run(1)
+`,
+      'Use.fs': `module App.Use
+open Shop
+let calc () = 3
+let f1 (r: Repo) = r.Put(calc ())
+let f2 (r: Repo) = r.Two("a", 1)
+let f3 (r: Repo) = r.Run("a")
+let f4 (r: Repo) = r.Run(1)
+`,
+    }, {
+      'A.fs': { All: 'A.fs:8', Own: 'A.fs:7' },
+      'Use.fs': { f1: 'A.fs:12', f2: 'A.fs:13', f3: 'A.fs:14', f4: 'A.fs:7' },
+    });
+  });
+
+  it('a unit of measure, an [<Out>] or [<Optional>] of a signature, a tuple, unit and literal suffixes', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+open System.Runtime.InteropServices
+[<Measure>] type m
+type Pair = int * int
+type Nothing = unit
+[<AbstractClass>]
+type Base() =
+    abstract TryGet: key: string * [<Out>] value: byref<int> -> bool
+    abstract Opt: key: string * [<Optional>] value: int -> bool
+type Sink() =
+    member _.Put(x: float<m>) = 1
+    member _.Put(x: string) = 2
+    member _.Pr(p: Pair) = 1
+    member _.Un(u: unit) = 1
+    member _.No(u: Nothing) = 1
+    member _.Big(x: uint64) = 1
+    member _.Big(x: string) = 1
+    member _.By(x: byte) = 1
+    member _.By(x: char) = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (r: Base) = r.TryGet("a")
+let f2 (r: Base) = r.Opt("a")
+let f3 (s: Sink) (d: float<m>) = s.Put d
+let f4 (s: Sink) = s.Put 1.0<m>
+let f5 (s: Sink) = s.Pr(1, 2)
+let f6 (s: Sink) = s.Un()
+let f7 (s: Sink) = s.No()
+let f8 (s: Sink) = s.Big(1UL)
+let f9 (s: Sink) = s.By('a'B)
+let g1 (s: Sink) = s.By('a')
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:8', f2: 'A.fs:9', f3: 'A.fs:11', f4: 'A.fs:11', f5: 'A.fs:13', f6: 'A.fs:14', f7: 'A.fs:15', f8: 'A.fs:16', f9: 'A.fs:18', g1: 'A.fs:19' },
+    });
+  });
+
+  it('a named argument picks the overload that has it, and sets a property where none does', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Res() =
+    member val Prop = 0 with get, set
+[<AbstractClass>]
+type R() =
+    member _.Mk(x: string) = 1
+    member _.Mk(x: string, ?y: int) = 1
+    member _.Go(a: int) = Res()
+    member _.Go(b: string) = Res()
+    static member Of(x: string, ?z: int) = 1
+    static member Of(x: string, ?w: string) = 1
+    abstract Put: p0: int -> int
+    default _.Put(q0: int) = 1
+    abstract Two: p0: int -> int
+    default _.Two(q0: int) = 1
+    member _.Two(p0: string) = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (c: R) = c.Mk("a", y = 3)
+let f2 (c: R) = c.Mk("a", ?y = Some 3)
+let f3 () = R.Of("a", z = 3)
+let f4 () = R.Of("a", w = "b")
+let f5 (c: R) = c.Go(b = "a")
+let f6 (c: R) = c.Go(1, Prop = 3)
+let f7 (c: R) = c.Put(p0 = 1)
+let f8 (c: R) = c.Two(p0 = 1)
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:7', f2: 'A.fs:7', f3: 'A.fs:10', f4: 'A.fs:11', f5: 'A.fs:9', f6: 'A.fs:8', f7: 'A.fs:13', f8: 'A.fs:15' },
+    });
+  });
+
+  // F# picks by what `'T` is at the call: `Repo<int>` and `Repo<string>` go to different overloads.
+  it("a parameter of the type's own 'T may be any type, so it is not passed over", async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+open System.Runtime.InteropServices
+type Repo<'T>() =
+    member _.Put(x: 'T) = 2
+    member _.Out(x: int, [<Out>] y: byref<int>) = 1
+    member _.Out(x: 'T) = 1
+    member _.Opt(x: int, ?y: int) = 1
+    member _.Opt(x: 'T) = 1
+    member _.One(x: 'T) = 1
+module Ext =
+    type Repo<'T> with
+        member _.Put(x: int) = 7
+`,
+      'Use.fs': `module App.Use
+open Shop
+open Shop.Ext
+let f1 (d: Repo<int>) = d.Put(1)
+let f2 (d: Repo<string>) = d.Put(1)
+let f3 (s: Repo<int>) = s.Out(1)
+let f4 (s: Repo<string>) = s.Out(1)
+let f5 (s: Repo<int>) = s.Opt(1)
+let f6 (s: Repo<string>) = s.Opt(1)
+let f7 (s: Repo<int>) = s.One(1)
+`,
+    }, {
+      'Use.fs': { f1: null, f2: null, f3: null, f4: null, f5: null, f6: null, f7: 'A.fs:9' },
+    });
+  });
+
+  // The compiler takes `Base`'s for `f1` to `f3`; what an argument's type arguments are is not read.
+  it('Box<int> and Box<string> are two types', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Box<'T>() =
+    member _.It = 1
+type Base() =
+    member _.Put(x: Box<int>) = 1
+    member _.Pat(x: int list) = 1
+type D() =
+    inherit Base()
+    member _.Put(x: Box<string>) = 2
+    member _.Pat(x: string list) = 2
+type Run() =
+    member inline _.Up(x: ^A when ^A: (member Zed: int)) = 1
+    member inline _.Up(x: Box< ^B >) = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (d: D) (l: Box<int>) = d.Put(l)
+let f2 (d: D) = d.Put(Box<int>())
+let f3 (d: D) (z: int list) = d.Pat(z)
+let f4 (r: Run) (l: Box<int>) = r.Up(l)
+`,
+    }, {
+      'Use.fs': { f1: null, f2: null, f3: null, f4: 'A.fs:13' },
+    });
+  });
+
+  // The compiler takes `Base`'s overloads: by the list or value each is handed to, which is not read.
+  it('a method handed on without arguments is no overload in particular', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Base() =
+    member _.Put(x: int) = 1
+    member _.One(x: int) = 1
+type D() =
+    inherit Base()
+    member _.Put(x: string) = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (d: D) = [1] |> List.map d.Put
+let f2 (d: D) = 1 |> d.Put
+let f4 (d: D) = [1] |> List.map d.One
+`,
+    }, {
+      'Use.fs': { f1: null, f2: null, f4: null },
+    });
+  });
+
+  it('(()) hands the unit value, () nothing', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type T() =
+    member _.A(x: unit) = 1
+    member _.A([<System.ParamArray>] x: string[]) = 1
+    member _.B() = 1
+    member _.B(x: obj) = 1
+    member _.C() = 1
+    member _.C(x: 'a) = 1
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (t: T) = t.A(())
+let f2 (t: T) = t.A (())
+let f3 (t: T) = t.B(())
+let f4 (t: T) = t.B()
+let f5 (t: T) = t.C(())
+let f6 (t: T) = t.C()
+`,
+    }, {
+      'Use.fs': { f1: 'A.fs:3', f2: 'A.fs:3', f3: 'A.fs:6', f4: 'A.fs:5', f5: 'A.fs:8', f6: 'A.fs:7' },
+    });
+  });
+
+  // Not a compiler's answer: the referee reads F# alone. C#'s own headers say which overload fits.
+  it('the overload of a C# method, and an F# override of one', async () => {
+    await expectLinks({
+      'Ctl.cs': `namespace Shop;
+public class Ctl {
+  public virtual void Dispose() {}
+  public virtual int Go(int x) { return x; }
+  public int Stop() { return 1; }
+}
+public class Cfg {
+  public int Go() { return 1; }
+  public int Go(int x) { return x; }
+  public static int Mk(int x) { return x; }
+  public static int Mk(string x) { return 1; }
+  public int Many(string x, params object[] rest) { return 1; }
+  public int Many(int x, int y = 2) { return 1; }
+  public bool TryGet(string key, out int value) { value = 1; return true; }
+  public bool TryGet(int key) { return true; }
+}
+`,
+      'Use.fs': `module App.Use
+open Shop
+type Home() =
+    inherit Ctl()
+    override this.Dispose() = ()
+    override this.Go(x) = x
+    member this.Stop() = 2
+let f1 (h: Home) = h.Dispose()
+let f2 (h: Home) = h.Go(1)
+let f3 (h: Home) = h.Stop()
+let f4 (x: Cfg) = x.Go()
+let f5 (x: Cfg) = x.Go(1)
+let f6 () = Cfg.Mk 1
+let f7 () = Cfg.Mk "a"
+let f8 (x: Cfg) = x.Many("a", 1, 2)
+let f9 (x: Cfg) = x.Many(1)
+let g1 (x: Cfg) = x.TryGet("a")
+`,
+    }, {
+      'Use.fs': {
+        f1: 'Use.fs:5', f2: 'Use.fs:6', f3: 'Use.fs:7', f4: 'Ctl.cs:8', f5: 'Ctl.cs:9', f6: 'Ctl.cs:10', f7: 'Ctl.cs:11',
+        f8: 'Ctl.cs:12', f9: 'Ctl.cs:13', g1: 'Ctl.cs:14',
+      },
+    });
+  });
 });

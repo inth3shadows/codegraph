@@ -264,4 +264,24 @@ type Repo() =
     expect(edges(graph)).toEqual(edges(full));
     expect(edges(graph).filter((e) => e.startsWith('calls'))).toHaveLength(1);
   });
+
+  it('V4: a sync that ends early, and an edit taken back before the next one', async () => {
+    const lib = (attribute: string): string => `namespace Shop\nmodule Core =\n    ${attribute}\n    module M =\n        let go x = x\nmodule Other =\n    let go x = x\n`;
+    const use = (n: number): string => `module App.Use\nopen Shop.Other\nopen Shop.Core\nlet f () = go ${n}\n`;
+    const root = tempRoot();
+    write(root, { 'A.fs': lib('[<AutoOpen>]'), 'Use.fs': use(1) });
+    const first = await CodeGraph.init(root, { index: true });
+    const calls = (g: CodeGraph): string[] => edges(g).filter((e) => e.startsWith('calls'));
+    expect(calls(first)).toEqual(['calls App.Use::f -> Shop::Core::M::go']);
+    const stopped = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage').mockImplementation(() => { throw new Error('stopped here'); });
+    write(root, { 'A.fs': lib('// nothing'), 'Use.fs': use(2) });
+    await expect(first.sync()).rejects.toThrow('stopped here');
+    stopped.mockRestore();
+    first.close();
+    write(root, { 'A.fs': lib('[<AutoOpen>]') });
+    const graph = await CodeGraph.open(root);
+    graphs.push(graph);
+    await graph.sync();
+    expect(calls(graph)).toEqual(['calls App.Use::f -> Shop::Core::M::go']);
+  });
 });

@@ -1,13 +1,16 @@
 /**
  * generate.mjs OUT SEED COUNT: random F# projects (A.fs, B.fs, Use.fs) in
  * which one name can mean several things, for referee.sh and compare.mjs.
- * Every third project is of each family:
+ * Every fourth project is of each family:
  *
  *   names    modules, types and cases of one name; namespaces, `open`s, type arguments
  *   members  overloads through inheritance, extensions, statics and abbreviations
  *   scopes   object expressions, `inherit Base<…>`, records and generics of one name
+ *   calls    what a call hands a method: named, optional and `[<Out>]` arguments, lists, units, type arguments
  *
- * A line may not compile: compare.mjs counts those apart.
+ * A line may not compile: compare.mjs counts those apart. In a project with a
+ * file `whole`, as each of `calls` has, one that is not in the last file spoils
+ * all: the compiler leaves out what follows it in its module, extensions too.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -223,18 +226,117 @@ function scopesUse() {
   return lines;
 }
 
+// ---------------------------------------------------------------- calls
+
+/** Parameter types, each with an argument of it. */
+const HANDED = {
+  int: ['1', 'n'], string: ['"a"', 's'], int64: ['1L'], obj: ['(box 1)'], float: ['1.0'], 'float<m>': ['1.0<m>', 'len'],
+  'Box<int>': ['(Box<int>())', 'bi'], 'Box<string>': ['(Box<string>())'], 'seq<int>': ['[1]', '[|1|]'], 'int list': ['[1]'],
+  Pair: ['(1, "a")', 'pair'], Nothing: ['()'], IGo: ['(Low() :> IGo)', 'go'], Mid: ['(Mid())', '(Low())'], "'b": ['1', '"a"'],
+};
+const HANDED_TYPES = Object.keys(HANDED);
+const VALUES = '(n: int) (s: string) (len: float<m>) (bi: Box<int>) (pair: Pair) (go: IGo)';
+
+/** A method's parameters: `virtual` ones are written without names, as an `abstract` member's are. */
+function handedParameters(types, virtual) {
+  return types.map((t, i) => {
+    const last = i === types.length - 1;
+    if (last && !virtual && oneIn(6)) return `?p${i}: ${t}`;
+    if (last && oneIn(8)) return `[<Out>] p${i}: byref<int>`;
+    if (last && !virtual && oneIn(8)) return `[<ParamArray>] p${i}: ${pick(['int', 'string', 'obj'])}[]`;
+    if (last && oneIn(8)) return `[<Optional; DefaultParameterValue(1)>] p${i}: int`;
+    return virtual && oneIn(2) ? t : `p${i}: ${t}`;
+  });
+}
+
+/** The methods of `type`; each is added to `declared`, for calls to aim at. */
+function handedMembers(declared, type, result, { statics = true, own = false } = {}) {
+  const seen = new Set();
+  const lines = [];
+  times(2 + below(3), () => {
+    const name = pick(MEMBERS);
+    const types = times(oneIn(6) ? 0 : 1 + below(2), () => (own && oneIn(3) ? "'T" : pick(HANDED_TYPES)));
+    if (seen.has(`${name}(${types})`)) return;
+    seen.add(`${name}(${types})`);
+    const parameters = handedParameters(types, false).join(', ');
+    const isStatic = statics && oneIn(4);
+    declared.push({ type, name, types, isStatic });
+    lines.push(`${isStatic ? `static member ${name}` : `member _.${name}`}(${parameters}) = ${parameters.includes('byref') ? '1' : pick(['1', `${result}()`])}`);
+  });
+  return lines.length > 0 ? lines : ['member _.Pad() = 0'];
+}
+
+function callsLibrary(declared) {
+  const lines = ['namespace Shop', 'open System', 'open System.Runtime.InteropServices', '[<Measure>] type m', 'type Pair = int * string', 'type Nothing = unit', "type Box<'T>() =", '    member val Size = 0 with get, set', 'type IGo =', '    abstract Zed: string -> int'];
+  const slots = new Map();
+  times(1 + below(3), () => {
+    const types = times(1 + below(2), () => pick(HANDED_TYPES.filter((t) => t !== "'b" && t !== 'Mid' && t !== 'IGo')));
+    slots.set(types.join(), types);
+  });
+  lines.push('[<AbstractClass>]', 'type Top() =');
+  for (const types of slots.values()) {
+    declared.push({ type: 'Top', name: 'Go', types });
+    const written = handedParameters(types, true);
+    lines.push(`    abstract Go: ${written.join(' * ')} -> int`);
+    const plainType = (parameter) => parameter.replace(/^.*: /, '');
+    if (oneIn(2) && !written.some((p) => p.includes('[<'))) lines.push(`    default _.Go(${written.map((p, i) => (slots.size === 1 && oneIn(3) ? `q${i}` : `q${i}: ${plainType(p)}`)).join(', ')}) = 1`);
+  }
+  lines.push(...indent(handedMembers(declared, 'Top', 'Object').filter((l) => !/\b(Mid|IGo)\b/.test(l)), 4));
+  const mid = handedMembers(declared, 'Mid', 'Object').filter((l) => !/\bMid\b/.test(l));
+  lines.push('type Mid() =', '    member val Size = 0 with get, set', ...indent(mid, 4), ...(oneIn(2) ? ['    interface IGo with', '        member _.Zed(x) = 1'] : []));
+  lines.push('type Low() =', '    inherit Mid()', ...indent(handedMembers(declared, 'Low', 'Low'), 4), ...(mid.some((l) => l.includes('IGo')) || oneIn(2) ? ['    interface IGo with', '        member _.Zed(x) = 1'] : []));
+  lines.push("type Shelf<'T>() =", `    inherit ${pick(['Mid', 'Low'])}()`, ...indent(handedMembers(declared, 'Shelf<int>', 'Object', { own: true }), 4));
+  for (const module of ['E1', 'E2']) {
+    if (oneIn(3)) lines.push('[<AutoOpen>]');
+    lines.push(`module ${module} =`);
+    // A call above the module's own extensions, which it does not see.
+    const aim = pick(declared.filter((d) => d.type === 'Low' && !d.isStatic));
+    if (aim && oneIn(2)) lines.push(`    let early (v: Low) ${VALUES} = v.${aim.name}(${aim.types.map((t) => pick(HANDED[t])).join(', ')})`);
+    for (const type of ['Mid', 'Low', 'IGo', "Shelf<'T>"]) if (oneIn(2)) lines.push(`    type ${type} with`, ...indent(handedMembers(declared, type.replace("'T", 'int'), 'Object', { own: type.includes("'T"), statics: type !== 'IGo' }), 8));
+    lines.push('    let pad = 1');
+  }
+  return lines;
+}
+
+function callsUse(declared) {
+  const lines = ['module App.Use', 'open Shop', ...['E1', 'E2'].filter(() => oneIn(2)).map((m) => `open Shop.${m}`)];
+  const argument = () => pick(HANDED[pick(HANDED_TYPES)]);
+  const BELOW = { Mid: ['Mid', 'Low', 'Shelf<int>'], Low: ['Low', 'Shelf<int>'], IGo: ['IGo', 'Low'] };
+  times(24, (i) => {
+    // Most calls aim at one declared method, from its type or one below, now and then with an argument of another type.
+    const aim = oneIn(6) ? { type: pick(['Top', 'Mid', 'Low', 'IGo', 'Shelf<string>']), name: pick(MEMBERS), types: times(below(3), () => pick(HANDED_TYPES)) } : pick(declared);
+    const [type, member] = [pick(BELOW[aim.type] ?? [aim.type]), aim.name];
+    const handed = aim.types.map((t) => pick(HANDED[oneIn(8) ? pick(HANDED_TYPES) : t === "'T" ? 'int' : t]));
+    if (oneIn(5)) handed.pop();
+    if (handed.length > 0 && oneIn(6)) handed.push(`p${handed.length - 1} = ${handed.pop()}`);
+    if (oneIn(10)) handed.push(`${pick(['p1', 'Size'])} = ${argument()}`);
+    else if (oneIn(12)) handed.push('?p1 = None');
+    const list = handed.join(', ');
+    lines.push(`let f${i} (v: ${type}) ${VALUES} = ${pick([
+      ...times(5, () => `${aim.isStatic ? type : 'v'}.${member}(${list})`),
+      `${handed[0] ?? '()'} |> v.${member}`, `[1] |> List.map v.${member}`, `v.${member} ${handed[0] ?? '()'}`,
+    ])}`);
+  });
+  return lines;
+}
+
 // ----------------------------------------------------------------
 
 const FAMILIES = [
   (scope) => ({ 'A.fs': namesLibrary(scope), 'B.fs': namesLibrary(scope), 'Use.fs': namesUse() }),
   () => ({ 'A.fs': membersLibrary(), 'Use.fs': membersUse() }),
   () => ({ 'A.fs': scopesLibrary('Shop'), ...(oneIn(2) ? { 'B.fs': scopesLibrary('Vendor') } : {}), 'Use.fs': scopesUse() }),
+  () => {
+    const declared = [];
+    return { 'A.fs': callsLibrary(declared), 'Use.fs': callsUse(declared) };
+  },
 ];
 times(Number(count), (i) => {
   const files = FAMILIES[i % FAMILIES.length](new Declared());
   const dir = path.join(out, `s${seed}_${String(i).padStart(4, '0')}`);
   fs.mkdirSync(dir, { recursive: true });
   for (const [name, lines] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), lines.join('\n') + '\n');
+  if (i % FAMILIES.length === 3) fs.writeFileSync(path.join(dir, 'whole'), '');
   fs.writeFileSync(path.join(dir, 'order.txt'), Object.keys(files).join('\n') + '\n');
   const items = Object.keys(files).map((f) => `<Compile Include="${f}" />`).join('');
   fs.writeFileSync(path.join(dir, 'App.fsproj'), `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>${items}</ItemGroup></Project>\n`);

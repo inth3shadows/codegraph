@@ -5,12 +5,14 @@
  *
  *   right     the compiler means the declaration the edge goes to
  *   overload  another declaration of the same name in the same owner
+ *   unsure    one of several of that name, which the compiler finds in a signature file (`.fsi`)
  *   wrong     something else of that name
  *   nouse     the compiler reports no such name on the line (macros, `open`s)
  *   missing   a name the compiler resolves inside the project, with no edge
  *
  * OUT gets a row for each that is not right. The compiler still guesses on a
- * line it rejects, which proves nothing: those rows are counted apart. With
+ * line it rejects, which proves nothing: those rows are counted apart, and so
+ * is every row of a random program whose library it rejects. With
  * OLD, the OUT of an earlier build, the rows that are new are printed.
  */
 import fs from 'node:fs';
@@ -51,9 +53,12 @@ for (const project of fs.readdirSync(root).filter((d) => fs.existsSync(path.join
   const index = path.join(dir, '.codegraph');
   fs.rmSync(index, { recursive: true, force: true });
   const uses = rowsOf(path.join(dir, 'uses.tsv'))
-    .map(([file, line, , endLine, , role, kind, name, full, toFile, toLine]) => ({ file, line: +line, endLine: +endLine, role, kind, name: plain(name), full, toFile, toLine: +toLine }))
+    .map(([file, line, column, endLine, endColumn, role, kind, name, full, toFile, toLine]) => ({ file, line: +line, column: +column, endLine: +endLine, endColumn: +endColumn, role, kind, name: plain(name), full, toFile, toLine: +toLine }))
     .filter((u) => u.role === 'use' && u.file !== 'ext');
-  const rejected = new Set(rowsOf(path.join(dir, 'errors.tsv')).map(([file, line]) => `${file}:${line}`));
+  const errors = rowsOf(path.join(dir, 'errors.tsv'));
+  const rejected = new Set(errors.map(([file, line]) => `${file}:${line}`));
+  const last = fs.readFileSync(path.join(dir, 'order.txt'), 'utf8').split('\n').filter(Boolean).pop();
+  const spoilt = fs.existsSync(path.join(dir, 'whole')) && errors.some(([file]) => file !== last);
   const byLine = new Map();
   for (const u of uses) for (let l = u.line; l <= u.endLine; l++) byLine.set(`${u.file}:${l}`, [...(byLine.get(`${u.file}:${l}`) ?? []), u]);
 
@@ -66,7 +71,7 @@ for (const project of fs.readdirSync(root).filter((d) => fs.existsSync(path.join
     return texts.get(file);
   };
   const add = (verdict, file, line, kind, target, says) =>
-    rows.push([verdict, project, `${file}:${line}`, kind, target, says, (textOf(file).lines[line - 1] ?? '').trim(), rejected.has(`${file}:${line}`) ? 'rejected' : 'accepted']);
+    rows.push([verdict, project, `${file}:${line}`, kind, target, says, (textOf(file).lines[line - 1] ?? '').trim(), spoilt || rejected.has(`${file}:${line}`) ? 'rejected' : 'accepted']);
 
   const graph = await CodeGraph.init(dir, { index: true });
   const nodes = graph.getFiles().flatMap((f) => graph.getNodesInFile(f.path));
@@ -83,14 +88,19 @@ for (const project of fs.readdirSync(root).filter((d) => fs.existsSync(path.join
       const owned = dotted(to.qualifiedName);
       const inside = (u) => u.toFile === to.filePath && u.toLine >= to.startLine && u.toLine <= to.endLine;
       const inSignature = (u) => u.toFile === `${to.filePath}i` && dotted(u.full).endsWith(owned);
-      const named = at.filter((u) => u.name === name || u.name === name.split('.').pop() || (u.kind === 'ctor' && u.full.split('.').pop() === name));
+      // The name at the edge's own place where the compiler reports one there; else any on the line.
+      const covers = (u) => (u.line < edge.line || u.column <= edge.column) && (u.endLine > edge.line || u.endColumn > edge.column);
+      const alike = at.filter((u) => u.name === name || u.name === name.split('.').pop() || (u.kind === 'ctor' && u.full.split('.').pop() === name));
+      const there = edge.column == null ? [] : alike.filter(covers);
+      const named = there.length > 0 ? there : alike;
       const right = [
         ...at.filter((u) => u.kind === 'field' && edge.kind === 'instantiates' && inside(u)),
         ...named.filter((u) => (u.kind === 'namespace' && to.kind === 'namespace') || inSignature(u) || (inside(u) && (u.toLine === to.startLine || u.name === name || u.kind === 'ctor'))),
       ];
       const overload = named.some((u) => u.toFile !== 'ext' && u.full.split('.').pop() === name && `.${owned}`.endsWith(`.${dotted(u.full).split('.').slice(-2).join('.')}`));
       for (const u of right) linked.add(u);
-      const verdict = right.length > 0 ? 'right' : named.length === 0 ? 'nouse' : overload ? 'overload' : 'wrong';
+      const several = right.length > 0 && right.every(inSignature) && nodes.filter((n) => n.filePath === to.filePath && n.qualifiedName === to.qualifiedName).length > 1;
+      const verdict = several ? 'unsure' : right.length > 0 ? 'right' : named.length === 0 ? 'nouse' : overload ? 'overload' : 'wrong';
       add(verdict, from.filePath, edge.line, edge.kind, `${to.filePath}:${to.startLine}:${to.kind}:${to.qualifiedName}`, named.map((u) => `${u.kind}=${u.toFile}:${u.toLine}:${u.full}`).join(' | '));
     }
   }

@@ -128,7 +128,13 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
 - **Overloads the arguments don't settle link to none of them.** An overload is chosen as F# does,
   by the arguments passed and the types written in the source. Where only type inference tells them
   apart (`state.Cons x` on a `char` and a `string` overload), or a parameter's type is a tuple, a
-  function or a list, the call has no link.
+  function or a list, the call has no link. Nor has one where the choice turns on type arguments:
+  a parameter of the class's own `'T` beside another overload (`Repo<int>` and `Repo<string>` may
+  take different ones), or `Box<int>` beside `Box<string>`.
+- **An overloaded method handed on without its arguments has no link**: `List.map r.Load`,
+  `1 |> r.Load`.
+- **C#-style extension methods (`[<Extension>]`) are not looked for on a value.** `r.Go 1` links to
+  the type's own `Go`, also where only the extension's fits as closely.
 - **A member on a value whose type only inference gives has no link**: `x` in `fun x -> x.Name`, the
   result of a function with no written return type unless its body is a constructor call, and `this`
   inside an object expression.
@@ -139,8 +145,14 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
   later `open` that brings FSharp.Core's back.
 - **`Repo.Make 1` where only `Repo<'a>` has `Make`** has no link if a `Repo` without type arguments
   exists too: a name written without them means that one.
-- **A record type can take a call meant for a union case of its name** (`Repo 1` beside
-  `type Repo = { … }`): the index does not say which types are records.
+- **A record type can take a call meant for a union case or a generic class of its name** (`Repo 1`
+  or `Repo()` beside `type Repo = { … }`): the index does not say which types are records.
+- **`type SB = StringBuilder` is read as a union of one case**, as F# reads it when no type
+  `StringBuilder` is in scope, which one file does not show. Written `System.Text.StringBuilder`, it
+  is an abbreviation.
+- **Two declarations F# tells apart only by type arguments or by a module of the type's name** can be
+  taken for each other: an enum `E` and a union `E<'a>` with a case `A` each, or, inside
+  `module Opt`, its own `let On` and the case `Opt.On`.
 - **A function the grammar moves out of its module is found only in its own file.** A few
   constructs, such as `try … finally …` on one line in a `match`, end a module early in the tree.
   What follows sits in the namespace, where F# allows no `let`, so nothing in other files links to it.

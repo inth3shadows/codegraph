@@ -247,12 +247,13 @@ function isUnit(node: SyntaxNode): boolean {
   return node.type === 'unit' || (node.type === 'const' && codeChildren(node)[0]?.type === 'unit');
 }
 
-/** The arguments an application's argument list passes: `()` none, `(a, b)` two, `x` one. */
+/** The arguments an application's argument list passes: `()` none, `(a, b)` two, `x` one, `(())` one, the unit value. */
 function callArguments(application: SyntaxNode, source: string): FsharpArgument[] {
   // `f(a, b)` holds the parentheses itself, `f (a, b)` an expression in them. `null` is a token, not a named node.
   const parts = codeTokens(application).slice(1);
   const group = parts[0]?.type === '(' ? parts[1] : parts[0]?.type === 'paren_expression' ? codeTokens(parts[0])[1] : parts[0];
-  if (!group || group.type === ')' || isUnit(group)) return [];
+  if (!group || group.type === ')') return [];
+  if (isUnit(group)) return group === parts[0] ? [] : [{ type: { kind: 'written', type: { kind: 'name', name: 'unit' } } }];
   return tupleItems(group).map((item) => argumentOf(item, source));
 }
 
@@ -280,7 +281,7 @@ function argumentOf(node: SyntaxNode, source: string): FsharpArgument {
   if (label) {
     const value = label.infix.namedChildren[label.infix.namedChildCount - 1];
     const type = label.whole.equals(label.infix) && value ? argumentType(value, source) : undefined;
-    return { named: label.name, ...(type ? { type } : {}) };
+    return { named: label.name, ...(type ? { type } : {}), ...(isOptionalArgument(node, source) ? { option: true } : {}) };
   }
   const type = argumentType(node, source);
   return type ? { type } : {};
@@ -576,7 +577,7 @@ function parameterOf(node: SyntaxNode, source: string, attributes: readonly stri
   const [pattern = node, annotation] = node.type === 'typed_pattern' ? codeChildren(node) : [node];
   const type = annotation ? writtenType(annotation, source) : null;
   const optional = pattern.type === 'optional_pattern' || hasAttribute(attributes, 'Optional');
-  const out = hasAttribute(attributes, 'Out') || hasAttribute(attributes, 'OutAttribute');
+  const out = hasAttribute(attributes, 'Out');
   const named = pattern.type === 'optional_pattern' ? codeChildren(pattern)[0] : pattern;
   const nameNode = named?.type === 'identifier_pattern' ? codeChildren(named)[0] : named;
   const path = nameNode ? pathOf(nameNode, source) : null;
@@ -602,11 +603,13 @@ function signatureParameters(group: SyntaxNode, source: string): FsharpParameter
     const name = label ? childOfTypes(label, 'identifier') : null;
     const typeNode = codeChildren(spec).find(isTypeNode);
     const type = typeNode ? writtenType(typeNode, source) : null;
+    const attributes = attributeNames(childOfTypes(spec, 'attributes'), source);
     return {
       ...(name ? { name: getNodeText(name, source) } : {}),
       ...(type && typeNode ? { type, written: spelled(typeNode, source) } : {}),
-      optional: label !== null && hasToken(label, '?'),
-      paramArray: hasAttribute(attributeNames(childOfTypes(spec, 'attributes'), source), 'ParamArray'),
+      optional: (label !== null && hasToken(label, '?')) || hasAttribute(attributes, 'Optional'),
+      paramArray: hasAttribute(attributes, 'ParamArray'),
+      ...(hasAttribute(attributes, 'Out') ? { out: true } : {}),
     };
   });
   const only = parameters.length === 1 ? parameters[0]!.type : undefined;
@@ -627,8 +630,9 @@ function caseFields(fields: SyntaxNode, source: string): FsharpParameter[] {
 /**
  * A type as the tree writes it, as far as overloads are told apart by it: a
  * named type (`int`, `Repo`, `Map<string, int>` and `int list` by their
- * generic type), a type variable (`'T`), or one no single name stands for
- * (`int[]`, `int -> int`, `int * string`). Null for one it does not spell out.
+ * generic type and its arguments), a type variable (`'T`), or one no single
+ * name stands for (`int[]`, `int -> int`, `int * string`). Null for one it
+ * does not spell out.
  */
 function writtenType(node: SyntaxNode, source: string): WrittenType | null {
   const parts = codeChildren(node);
@@ -644,23 +648,37 @@ function writtenType(node: SyntaxNode, source: string): WrittenType | null {
     case 'generic_type': {
       const head = node.type === 'generic_type' ? (parts[0] ?? null) : node;
       const path = head ? pathOf(head, source) : null;
-      return path ? { kind: 'name', name: path.segments.join('.') } : null;
+      const args = node.type === 'generic_type' ? childOfTypes(node, 'type_attributes') ?? parts[1] ?? null : null;
+      return path ? { kind: 'name', name: path.segments.join('.'), ...(args ? { args: argumentsSpelled(args, source), ...holdsOwnVariable(args, source) } : {}) } : null;
     }
     case 'postfix_type': {
       // `int list`: the generic type written after its argument.
       const generic = parts[1] ? pathOf(parts[1], source) : null;
-      return generic ? { kind: 'name', name: generic.segments.join('.') } : null;
+      return generic ? { kind: 'name', name: generic.segments.join('.'), args: spelled(parts[0]!, source), ...holdsOwnVariable(parts[0]!, source) } : null;
     }
     case 'list_type':
     case 'function_type':
     case 'compound_type':
-      return { kind: 'compound' };
+      return { kind: 'compound', ...holdsOwnVariable(node, source) };
     case 'type_argument':
       // `'T` of the type around it is the one type its value has; a member's own is any type.
-      return ownTypeVariables(node, source).includes(txt(node, source)) ? { kind: 'compound' } : { kind: 'variable' };
+      return ownTypeVariables(node, source).includes(txt(node, source)) ? { kind: 'own', name: txt(node, source) } : { kind: 'variable' };
     default:
       return null;
   }
+}
+
+/** The arguments of a generic type as they are spelled, without the brackets around them. */
+function argumentsSpelled(args: SyntaxNode, source: string): string {
+  return spelled(args, source).replace(/^<\s*|\s*>$/g, '');
+}
+
+/** Whether a written type holds a type variable of the type around it: the same words in another type are another type. */
+function holdsOwnVariable(node: SyntaxNode, source: string): { own?: true } {
+  const own = ownTypeVariables(node, source);
+  if (own.length === 0) return {};
+  const variables = node.type === 'type_argument' ? [node] : node.descendantsOfType('type_argument');
+  return variables.some((v) => own.includes(getNodeText(v!, source))) ? { own: true } : {};
 }
 
 /**
@@ -933,14 +951,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, explicit = fa
 
   if (inner.type === 'method_or_prop_defn') {
     const nameNode = inner.childForFieldName('name');
-    // `member _.Dispose()` has no named children, so the node's own text is the
-    // whole `_.Dispose` — keep what follows the self identifier.
-    const methodField = nameNode?.childForFieldName('method') ?? nameNode?.namedChild(0) ?? null;
-    const symbolName = methodField
-      ? txt(methodField, source)
-      : nameNode
-        ? lastName(nameNode, source)
-        : '';
+    const symbolName = memberName(inner, source);
     if (!symbolName) return;
 
     // `member this.Add x y` repeats the `args` field, one per curried parameter.
@@ -982,11 +993,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, explicit = fa
     };
     if (access) extra.visibility = access;
     if (keywords.length > 0) extra.decorators = keywords;
-    // The first argument group is what a method's overloads differ by; in the misread
-    // `(a: int) : Result` above it is the typed pattern's own first part.
-    const firstArg = argNodes[0];
-    const group = firstArg?.type === 'typed_pattern' && firstArg.namedChild(0)?.type !== 'identifier_pattern' ? firstArg.namedChild(0) : firstArg;
-    const parameters = !isProperty && group ? parametersOf(group, source) : null;
+    const parameters = isProperty ? null : memberParameters(argNodes, source);
     const result = retNode ? typePath(retNode, source) : expressionType(body ?? null, source);
     if (result) extra.returnType = withoutTypeArguments(result);
 
@@ -1075,8 +1082,9 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, explicit = fa
     // `abstract Name : int` and `abstract Name : int with get, set` are properties; an arrow of the signature
     // itself makes a method. `abstract OnChange : (int -> unit)` is a property of a function type.
     const isMethod = curried !== null && (childOfTypes(curried, 'arguments_spec') !== null || hasToken(curried, '->'));
-    // `abstract M` with a `default M` beside it is one virtual member, which the `default` declares.
-    if (hasDefaultBeside(node, symbolName, source)) return;
+    const parameters = isMethod ? abstractParameters(inner, source) : null;
+    // `abstract M` with its `default M` beside it is one virtual member, which the `default` declares.
+    if (hasDefaultBeside(node, symbolName, parameters, source)) return;
     const abstractNode = ctx.createNode(isMethod ? 'method' : 'property', symbolName, node, {
       signature,
       isAbstract: true,
@@ -1084,40 +1092,89 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, explicit = fa
       ...(abstractResult ? { returnType: abstractResult } : {}),
     });
     if (abstractNode && curried) addTypeReferences(ctx, abstractNode.id, curried);
-    const group = curried ? childOfTypes(curried, 'arguments_spec') : null;
-    if (abstractNode && isMethod && group && !group.hasError) recordParameters(node, abstractNode.id, signatureParameters(group, source));
+    if (abstractNode && parameters) recordParameters(node, abstractNode.id, parameters);
   }
 }
 
-/** Whether the type body around an `abstract` member also has a `default` of that name. */
-function hasDefaultBeside(memberDefn: SyntaxNode, name: string, source: string): boolean {
+/** The name a `method_or_prop_defn` declares. `member _.Dispose()` has no named children: what follows the self identifier. */
+function memberName(member: SyntaxNode, source: string): string {
+  const nameNode = member.childForFieldName('name');
+  const own = nameNode?.childForFieldName('method') ?? nameNode?.namedChild(0) ?? null;
+  return own ? txt(own, source) : nameNode ? lastName(nameNode, source) : '';
+}
+
+/**
+ * The parameters of a member's first argument group, which its overloads differ
+ * by; in `(a: int) : Result`, read as one typed pattern, that is the pattern's
+ * own first part. Null for a member without arguments.
+ */
+function memberParameters(argNodes: readonly SyntaxNode[], source: string): FsharpParameter[] | null {
+  const first = argNodes[0];
+  const group = first?.type === 'typed_pattern' && first.namedChild(0)?.type !== 'identifier_pattern' ? first.namedChild(0) : first;
+  return group ? parametersOf(group, source) : null;
+}
+
+/** The parameters of the first argument group an `abstract` method's signature writes; null where the tree does not show them whole. */
+function abstractParameters(signature: SyntaxNode, source: string): FsharpParameter[] | null {
+  const curried = childOfTypes(signature, 'curried_spec');
+  const group = curried ? childOfTypes(curried, 'arguments_spec') : null;
+  return group && !group.hasError ? signatureParameters(group, source) : null;
+}
+
+/** What a type body declares virtual: its `default` members, and how many `abstract` ones it has of each name and parameter count (-1 when not known). */
+interface VirtualMembers {
+  defaults: Map<string, (FsharpParameter[] | null)[]>;
+  abstracts: Map<string, Map<number, number>>;
+}
+
+/**
+ * Whether the type body around an `abstract` member has its `default`: of that
+ * name with as many parameters, and, where several `abstract` ones have them,
+ * of the same types.
+ */
+function hasDefaultBeside(memberDefn: SyntaxNode, name: string, parameters: FsharpParameter[] | null, source: string): boolean {
   let body = parentOf(memberDefn);
   while (body && body.type === 'type_extension_elements') body = parentOf(body);
   if (!body) return false;
-  // The member itself is abstract, never one of the `default`s.
-  return defaultsIn(body, source).has(name);
+  const { defaults, abstracts } = virtualMembersIn(body, source);
+  const count = parameters?.length ?? -1;
+  const alike = (defaults.get(name) ?? []).filter((d) => (d?.length ?? -1) === count);
+  if ((abstracts.get(name)?.get(count) ?? 0) <= 1) return alike.length > 0;
+  return alike.some((d) => d === null || d.every((p, i) => p.written !== undefined && p.written === parameters?.[i]?.written));
 }
 
-/** Per parse tree, the names of the `default` members under each type body, by the body's id. */
-const DEFAULTS = new WeakMap<Tree, Map<number, Set<string>>>();
+const VIRTUAL_MEMBERS = new WeakMap<Tree, Map<number, VirtualMembers>>();
 
-/** The names of the `default` members under type body `body`: read once per body, for all of its abstract members. */
-function defaultsIn(body: SyntaxNode, source: string): Set<string> {
-  let perTree = DEFAULTS.get(body.tree);
-  if (!perTree) DEFAULTS.set(body.tree, (perTree = new Map()));
-  let names = perTree.get(body.id);
-  if (names) return names;
-  names = new Set();
+/** The virtual members under type body `body`: read once per body, for all of its abstract members. */
+function virtualMembersIn(body: SyntaxNode, source: string): VirtualMembers {
+  let perTree = VIRTUAL_MEMBERS.get(body.tree);
+  if (!perTree) VIRTUAL_MEMBERS.set(body.tree, (perTree = new Map()));
+  const known = perTree.get(body.id);
+  if (known) return known;
+  const members: VirtualMembers = { defaults: new Map(), abstracts: new Map() };
   for (const m of body.descendantsOfType('member_defn')) {
-    if (!m || !hasToken(m, 'default')) continue;
-    const inner = m.namedChildren.find((c) => c?.type === 'method_or_prop_defn');
+    if (!m) continue;
+    const signature = m.namedChildren.find((c) => c.type === 'member_signature');
+    if (signature) {
+      const nameNode = signature.namedChildren.find((c) => NAME_NODES.has(c.type));
+      const name = nameNode ? txt(nameNode, source) : '';
+      const count = abstractParameters(signature, source)?.length ?? -1;
+      const counts = members.abstracts.get(name) ?? new Map<number, number>();
+      members.abstracts.set(name, counts.set(count, (counts.get(count) ?? 0) + 1));
+      continue;
+    }
+    if (!hasToken(m, 'default')) continue;
+    const inner = m.namedChildren.find((c) => c.type === 'method_or_prop_defn');
     if (!inner) continue;
-    const nameNode = inner.childForFieldName('name');
-    const own = nameNode?.childForFieldName('method') ?? nameNode?.namedChild(0) ?? null;
-    names.add(own ? txt(own, source) : nameNode ? lastName(nameNode, source) : '');
+    const name = memberName(inner, source);
+    const args = inner.childrenForFieldName('args').filter((a): a is SyntaxNode => a !== null);
+    const parameters = memberParameters(args, source);
+    const alike = members.defaults.get(name);
+    if (alike) alike.push(parameters);
+    else members.defaults.set(name, [parameters]);
   }
-  perTree.set(body.id, names);
-  return names;
+  perTree.set(body.id, members);
+  return members;
 }
 
 /**

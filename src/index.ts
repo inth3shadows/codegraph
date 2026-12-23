@@ -1348,6 +1348,9 @@ export class CodeGraph {
         // file unchanged when it runs again, still knows what it declared.
         const dotnetBefore = new Map<string, DotnetDeclarations>();
         for (const [file, before] of this.queries.getMetadataUnder(DOTNET_BEFORE_METADATA_PREFIX)) dotnetBefore.set(file, JSON.parse(before) as DotnetDeclarations);
+        // A sync that ended early may have resolved against what the file held
+        // then, which is neither what it held before nor what it holds now.
+        const dotnetInterrupted = dotnetBefore.size > 0;
         const hasFsharp = this.queries.getFilePathsOfLanguage('fsharp').length > 0;
         const rememberDotnet = (filePath: string, content: string | undefined): void => {
           if (dotnetBefore.has(filePath)) return;
@@ -1904,7 +1907,7 @@ export class CodeGraph {
         // Crystal do. An edit inside a body re-opens nothing.
         {
           const tFsharp = Date.now();
-          const moved = fsharpSignatureEdits.length > 0 ||
+          const moved = dotnetInterrupted || fsharpSignatureEdits.length > 0 ||
             [...dotnetBefore].some(([f, before]) => this.resolver.dotnetDeclarationsOf(f).digest !== before.digest);
           if (moved) {
             this.resolver.clearCaches();

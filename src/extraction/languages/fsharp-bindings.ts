@@ -485,6 +485,8 @@ const LITERAL_TYPES: Readonly<Record<string, string>> = {
 export function literalType(node: SyntaxNode): string | null {
   if (node.type !== 'const') return null;
   const literal = node.namedChildren.find((c) => c.type !== 'block_comment' && c.type !== 'line_comment');
+  // `'a'B` is the character's byte.
+  if (literal?.type === 'char' && /'B$/.test(literal.text)) return 'byte';
   return (literal && LITERAL_TYPES[literal.type]) ?? null;
 }
 
@@ -518,7 +520,9 @@ export function expressionType(expr: SyntaxNode | null, source: string, depth = 
       // `Repo<int>()` and `Factory.make<int> ()`: the name beside its type arguments. `x :> Repo<int>` reads as `(x :> Repo)<int>`.
       const inner = expr.namedChild(0);
       if (!inner) return null;
-      return inner.type === 'typecast_expression' ? expressionType(inner, source, depth) : withTypeArguments(valuePath(inner, source, depth), typeArgumentCount(expr));
+      if (inner.type === 'typecast_expression') return expressionType(inner, source, depth);
+      // `1.0<m>` is a number with a unit of measure: ``float`1``.
+      return withTypeArguments(literalType(inner) ?? valuePath(inner, source, depth), typeArgumentCount(expr));
     }
     case 'declaration_expression':
       return expressionType(expr.childForFieldName('in'), source, depth);
