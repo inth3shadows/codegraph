@@ -390,6 +390,18 @@ describe('a large file indexes in the time its size asks for', () => {
     const hits = cg!.searchNodes(`area ${areas.count - 1}`).map((r) => r.node.name);
     expect(hits).toContain(`size${areas.count - 1}`);
   });
+  it('a Tcl file of namespaced procs: each named by its namespace, each call to the proc it names (#3568)', async () => {
+    // Each namespaced proc once looked for an owner among all the nodes before it.
+    const { text, count } = fill(1.2 * MB, (i) => `namespace eval ::ns${i % 7} {\n    proc thing${i} {name} {\n        set value [::helper $name]\n        return [::ns${(i + 1) % 7}::thing${i + 1} $value]\n    }\n}\n`,
+      'proc helper {x} {\n    return $x\n}\n', 'puts [::ns0::thing0 x]\n');
+    expect(await index({ 'src/big.tcl': text })).toBeLessThan(ALLOWED_MS);
+    expect(inFile('src/big.tcl', 'method')).toHaveLength(count);
+    const last = named('src/big.tcl', `thing${count - 1}`);
+    expect(last.qualifiedName).toBe(`::ns${(count - 1) % 7}::thing${count - 1}`);
+    expect(callersOf(last)).toEqual([`thing${count - 2}`]);
+    expect(cg!.getCallers(named('src/big.tcl', 'helper').id)).toHaveLength(count);
+    expect(callersOf(named('src/big.tcl', 'thing0'))).toEqual(['big.tcl']);
+  });
 });
 
 describe('the runs of name characters a pattern is not given', () => {

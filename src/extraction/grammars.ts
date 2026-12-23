@@ -54,6 +54,8 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
   fsharp: 'tree-sitter-fsharp.wasm',
+  crystal: 'tree-sitter-crystal.wasm',
+  tcl: 'tree-sitter-tcl.wasm',
 };
 
 /**
@@ -109,6 +111,7 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.twig': 'twig',
   '.rb': 'ruby',
   '.rake': 'ruby',
+  '.cr': 'crystal',
   '.swift': 'swift',
   '.kt': 'kotlin',
   '.kts': 'kotlin',
@@ -184,6 +187,11 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.tf': 'terraform',
   '.tfvars': 'terraform',
   '.tofu': 'terraform',
+  // Tcl: scripts (.tcl) and module/index files (.tm). Extracted by Tcl's own
+  // splitting rules (tcl-lexer.ts); the vendored grammar is loaded for the
+  // viewer's highlighting only.
+  '.tcl': 'tcl',
+  '.tm': 'tcl',
 };
 
 /** MPEG transport stream: fixed 188-byte packets, each opening with 0x47. */
@@ -641,6 +649,20 @@ export async function initGrammars(): Promise<void> {
  * of microsoft/tree-sitter-fsharp), unmodified, built with tree-sitter-cli
  * 0.27.0 `build --wasm` — docs/grammars/tree-sitter-fsharp.md has the
  * reproducible build and its SHA-256.
+ * Crystal: no npm/tree-sitter-wasms build exists at all; we vendor a wasm built
+ * from crystal-lang-tools/tree-sitter-crystal @ 50ca9e6 (MIT) with
+ * tree-sitter-cli 0.25.10 (`build --wasm` on the repo's CHECKED-IN parser.c —
+ * no `generate`), ABI 15. Crystal is not kernel-routed, so this is the only
+ * grammar artifact for the language. See docs/grammars/tree-sitter-crystal.md
+ * for the source hashes and the rebuild.
+ * Tcl: tree-sitter-wasms doesn't ship it either; we vendor a wasm built from
+ * tree-sitter-grammars/tree-sitter-tcl @ 850a72a (MIT) with tree-sitter-cli
+ * 0.27.1 / wasi-sdk 34, carrying one line in the grammar's scanner.c that makes
+ * a `;` glued to a word a command terminator rather than word continuation.
+ * That patch is closed unmerged upstream (issue #41 / PR #42), so it ships as
+ * the patch file beside docs/grammars/tree-sitter-tcl.md, which also records
+ * the artifact's sha256 and the rebuild command. Extraction does not use it
+ * (tcl-lexer.ts splits a Tcl file); the viewer highlights with it.
  *
  * TypeScript/TSX/JavaScript (+jsx, which shares the javascript grammar): the
  * tree-sitter-wasms builds are 2023-era (^0.20.x); we vendor wasm built from
@@ -670,7 +692,7 @@ export async function initGrammars(): Promise<void> {
  */
 const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   'pascal', 'scala', 'lua', 'luau', 'csharp', 'r', 'cfml', 'cfscript', 'cfquery',
-  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix', 'fsharp',
+  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix', 'crystal', 'tcl', 'fsharp',
   // Bash: tree-sitter-wasms ships 0.20.5 (ABI 13), whose scanner fails on a
   // plain `case … esac` under web-tree-sitter 0.25. Vendored: tree-sitter-bash
   // 0.25.1 (ABI 15) with docs/grammars/tree-sitter-bash.patch (`coproc`
@@ -1471,6 +1493,8 @@ export function getLanguageDisplayName(language: Language): string {
     erlang: 'Erlang',
     terraform: 'Terraform',
     arkts: 'ArkTS',
+    crystal: 'Crystal',
+    tcl: 'Tcl',
     unknown: 'Unknown',
   };
   return names[language] || language;

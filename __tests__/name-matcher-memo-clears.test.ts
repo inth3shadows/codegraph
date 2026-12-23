@@ -48,3 +48,22 @@ describe('name-matcher.ts memos', () => {
     expect(stale).toEqual([]);
   });
 });
+
+describe('tcl-resolution.ts memos', () => {
+  // A Tcl call's definitions are memoised per context and name (#3568, V3-3);
+  // a sync that moves a proc must not leave a call reading the old ones.
+  const tcl = fs.readFileSync(path.join(__dirname, '..', 'src', 'resolution', 'tcl-resolution.ts'), 'utf8').replace(/\r\n/g, '\n');
+  const index = fs.readFileSync(path.join(__dirname, '..', 'src', 'resolution', 'index.ts'), 'utf8').replace(/\r\n/g, '\n');
+  const memos = [...tcl.matchAll(MEMO)].map((m) => m[1]!);
+  const clears = /export function clearTclResolutionMemos\([^)]*\): void \{\n([\s\S]*?)\n\}\n/.exec(tcl)?.[1] ?? '';
+
+  it('every memo is dropped by clearTclResolutionMemos', () => {
+    expect(memos.length).toBeGreaterThan(0);
+    expect(memos.filter((name) => !new RegExp(`\\b${name}\\b`).test(clears))).toEqual([]);
+  });
+
+  it('the resolver drops them with its other caches', () => {
+    const clearCaches = /\n  clearCaches\(\): void \{\n([\s\S]*?)\n  \}\n/.exec(index)?.[1] ?? '';
+    expect(clearCaches).toContain('clearTclResolutionMemos(this.context)');
+  });
+});

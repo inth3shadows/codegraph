@@ -6,7 +6,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { Language, Node, UnresolvedReference, Edge } from '../types';
+import { Language, Node, UnresolvedReference, Edge, NODE_KINDS } from '../types';
 import { QueryBuilder } from '../db/queries';
 import { SynthesisStage } from '../db/synthesis-stage';
 import {
@@ -21,7 +21,7 @@ import {
   isImportableKind,
   CPP_DEFINE_SIGNATURE,
 } from './types';
-import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, matchPythonDefLocalClassRef, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
+import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, matchPythonDefLocalClassRef, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain, definesMethod } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
@@ -55,9 +55,11 @@ import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
+import { clearCrystalReceiverMemos, matchCrystalCall } from './crystal-receivers';
 import { importsBoundTo, importsReadBy } from './import-lookup';
-import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
+import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, resolveCrystalRequire, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { isBashRef, resolveBashRef, clearBashResolutionMemos } from './bash-resolution';
+import { isTclCallRef, isTclImportRef, resolveTclCall, resolveTclImport, clearTclResolutionMemos } from './tcl-resolution';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
@@ -67,7 +69,7 @@ import { synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
-import { IMPORT_TYPE_RECORDS_KEY, recordedImportType, resolverCandidates } from '../extraction/import-type-record';
+import { IMPORT_TYPE_RECORDS_KEY, isResolverRecord, recordedImportType, resolverCandidates } from '../extraction/import-type-record';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
@@ -916,6 +918,10 @@ export class ReferenceResolver {
     this.manualMocks = undefined;
     this.classExpressionFreeViews = new WeakMap();
     this.classExpressionFreeBases = new WeakMap();
+    this.tclFreeViews = new WeakMap();
+    this.tclFreeFileViews = new WeakMap();
+    this.tclFreeBases = new WeakMap();
+    this.tclNames = undefined;
     this.classExpressionIndex = undefined;
     this.classExpressionOnlyNameSet = null;
     this.nodeCache.clear();
@@ -960,8 +966,10 @@ export class ReferenceResolver {
     if (this.context) {
       clearImportResolverMemos(this.context);
       clearBashResolutionMemos(this.context);
+      clearTclResolutionMemos(this.context);
       clearNameMatcherMemos(this.context);
       clearRubyConstantPathMemos(this.context);
+      clearCrystalReceiverMemos(this.context);
       clearCppMacroVisibility(this.context);
       clearSwiftTypeVisibility(this.context);
       clearDartLibraryMemos(this.context);
@@ -1197,7 +1205,7 @@ export class ReferenceResolver {
           // populations; the per-key memo above still amortizes them.
           matches = [];
           for (const m of candidates) {
-            if (m.kind !== 'method') continue;
+            if (!definesMethod(m)) continue;
             if (!sameLanguageFamily(m.language, language)) continue;
             const qn = m.qualifiedName;
             if (qn === want || qn.endsWith(`::${want}`)) matches.push(m);
@@ -1220,7 +1228,7 @@ export class ReferenceResolver {
           if (!ownerIndex) {
             ownerIndex = new Map<string, Node[]>();
             for (const m of candidates) {
-              if (m.kind !== 'method') continue;
+              if (!definesMethod(m)) continue;
               if (!sameLanguageFamily(m.language, language)) continue;
               const qn = m.qualifiedName;
               const i2 = qn.lastIndexOf('::');
@@ -1622,7 +1630,7 @@ export class ReferenceResolver {
     if (!this.knownNames) return true; // no pre-filter available
     // In the view outside the class expressions, names only their classes
     // and members carry name nothing (classExpressionFreeContextFor).
-    const only = this.classExpressionFreeBases.has(this.context) ? this.classExpressionOnlyNames() : null;
+    const only = this.classExpressionFreeBases.has(this.tclFreeBases.get(this.context) ?? this.context) ? this.classExpressionOnlyNames() : null;
     const known = (n: string): boolean => this.knownNames!.has(n) && !(only?.has(n) ?? false);
 
     // Direct name match
@@ -1806,11 +1814,14 @@ export class ReferenceResolver {
     // expressions as if their classes were not (classExpressionFreeContextFor);
     // every strategy below reads the graph through this.context, so it
     // answers for that view.
-    const outer = this.context;
+    // Any other language's reference is resolved as if the project's Tcl
+    // were not indexed (tclFreeContextFor).
+    const outer = this.tclFreeBases.get(this.context) ?? this.context;
     const unviewed = this.classExpressionFreeBases.get(outer) ?? outer;
     const base = unviewed === this.mocklessContext && this.mocklessBase ? this.mocklessBase : unviewed;
     const mockless = this.mocklessContextFor(ref, base) ?? base;
-    const context = this.classExpressionFreeContextFor(ref, mockless) ?? mockless;
+    const viewed = this.classExpressionFreeContextFor(ref, mockless) ?? mockless;
+    const context = this.tclFreeContextFor(ref, viewed) ?? viewed;
     this.lastResolved = { ref, context };
     // The native route's switches are read once for the whole reference.
     return withRouteMode(() => this.resolveOneWith(context, ref));
@@ -1958,6 +1969,10 @@ export class ReferenceResolver {
     // sourced path is that exact file: never a project-wide name match (see
     // ./bash-resolution).
     if (isBashRef(ref)) return resolveBashRef(ref, this.context);
+    // A Tcl call is the command Tcl's lookup finds, by the names the extractor
+    // recorded on the reference: never a guess by name (see ./tcl-resolution).
+    if (isTclCallRef(ref)) return resolveTclCall(ref, this.context);
+    if (isTclImportRef(ref)) return resolveTclImport(ref, this.context);
     // A local C++ object construction (`T obj(args)`, ref `ns::T::T/1`)
     // resolves ONLY to a constructor of the lexically nearest `T` (#1839).
     if (isCppConstructorRef(ref)) return matchCppConstructor(ref, this.context);
@@ -2107,6 +2122,13 @@ export class ReferenceResolver {
       return this.gateLanguage(included, ref);
     }
 
+    // A Crystal `require` names a file, the requiring one's own, the standard
+    // library's or a vendored shard's, and never a symbol: `require "json"`
+    // is no project `def json` (see resolveCrystalRequire).
+    if (ref.language === 'crystal' && ref.referenceKind === 'imports') {
+      return this.gateLanguage(resolveCrystalRequire(ref, this.context), ref);
+    }
+
     // A PHP class written with a namespace in it — `new Alias\X()` through a
     // `use Ns as Alias;` namespace alias, `extends Sub\Base`, `\Ns\X::make()`
     // (#2256). The pre-filter below would drop most of these before any import
@@ -2120,6 +2142,12 @@ export class ReferenceResolver {
     // project declares (see ./ruby-constant-paths). The pre-filter below
     // drops a `::`-rooted name, and the strategies past it would take a
     // namesake by its last name.
+    // A Crystal call reaches a method of what it is on, the type the code
+    // gives its receiver or what the code around it runs on, or nothing (see
+    // ./crystal-receivers).
+    const crystalCall = matchCrystalCall(ref, this.context);
+    if (crystalCall !== undefined) return this.gateLanguage(crystalCall, ref);
+
     const rubyPath = matchRubyConstantPathRef(ref, this.context);
     if (rubyPath !== undefined) return this.gateLanguage(rubyPath, ref);
 
@@ -2540,8 +2568,10 @@ export class ReferenceResolver {
           ...(ref.original.referenceKind !== kind ? { refKind: ref.original.referenceKind } : {}),
           // An import type's record (import-type-record.ts) is part of the
           // reference too: resurrected without it, `import("./m").A.B` would
-          // be read as a name alone.
-          ...(recordedImportType(ref.original) ? { refCandidates: ref.original.candidates } : {}),
+          // be read as a name alone. So is what a Crystal call records of its
+          // receiver and its arguments, and a Tcl call's lookup chain
+          // (extraction/tcl-chain.ts): without it the call links nothing.
+          ...(recordedImportType(ref.original) || ((ref.original.language === 'crystal' || ref.original.language === 'tcl') && isResolverRecord(ref.original.candidates)) ? { refCandidates: ref.original.candidates } : {}),
           // Uniform marker for function-as-value edges (#756), regardless of
           // which strategy resolved them (import vs matchFunctionRef) — lets
           // tooling label "callback registration" and lets validation diff
@@ -5106,6 +5136,99 @@ export class ReferenceResolver {
         : undefined,
     };
   }
+
+  /**
+   * The context a reference of any language but Tcl is resolved in when the
+   * project has Tcl: the graph without the Tcl symbols (#3568). A Tcl command
+   * name is a proc, a builtin or an extension's command, which no Python,
+   * JavaScript or Ruby name means, and a Tcl symbol left in another
+   * language's candidates still counts: a lone Python `build` would stop
+   * being the only one. So another language's code means what it would were
+   * the Tcl files not there, and adding one changes none of its edges. The
+   * Tcl files go too: a COBOL `COPY UTILS.` read a `utils.tcl` beside it as
+   * its copybook, and a C `#include` or a JavaScript `import` of one linked
+   * it. Bash alone keeps them, for an `imports` reference: a script that runs
+   * or sources `gen.tcl` names the file. Null for a Tcl reference and in a
+   * project without Tcl.
+   */
+  private tclFreeContextFor(ref: UnresolvedRef, base: ResolutionContext): ResolutionContext | null {
+    if (ref.language === 'tcl') return null;
+    const names = this.tclNodeNames();
+    if (!names) return null;
+    const keepFiles = ref.language === 'bash' && ref.referenceKind === 'imports';
+    const views = keepFiles ? this.tclFreeFileViews : this.tclFreeViews;
+    let view = views.get(base);
+    if (!view) {
+      view = this.tclFreeView(base, names, keepFiles);
+      if (this.kernelSession) bindKernelContext(view, this.kernelSession);
+      views.set(base, view);
+      this.tclFreeBases.set(view, base);
+    }
+    return view;
+  }
+
+  /**
+   * `base` without its Tcl nodes, the Tcl files' own nodes kept when
+   * `keepFiles`. Only a name some Tcl node carries can lose one; those answers
+   * are kept.
+   */
+  private tclFreeView(base: ResolutionContext, names: Set<string>, keepFiles: boolean): ResolutionContext {
+    const isTcl = (n: Node): boolean => n.language === 'tcl' && (!keepFiles || n.kind !== 'file');
+    const keep = (nodes: Node[]): Node[] => (nodes.some(isTcl) ? nodes.filter((n) => !isTcl(n)) : nodes);
+    // A file's nodes are all of its language: a Tcl file's symbols go, any other's stay.
+    const inFile = (nodes: Node[]): Node[] => (nodes.length > 0 && nodes[0]!.language === 'tcl' ? keep(nodes) : nodes);
+    const byName = new Map<string, Node[]>();
+    const byLowerName = new Map<string, Node[]>();
+    const byKind = new Map<Node['kind'], Node[]>();
+    const lowerNames = new Set([...names].map((n) => n.toLowerCase()));
+    const { getMethodMatches, iterateNodesByKind, getExportedNodesInFile, getNodesInFileNamed } = base;
+    return {
+      ...base,
+      getNodesByName: (name) => {
+        if (!names.has(name)) return base.getNodesByName(name);
+        let nodes = byName.get(name);
+        if (!nodes) byName.set(name, (nodes = keep(base.getNodesByName(name))));
+        return nodes;
+      },
+      getNodesByLowerName: (lowerName) => {
+        if (!lowerNames.has(lowerName)) return base.getNodesByLowerName(lowerName);
+        let nodes = byLowerName.get(lowerName);
+        if (!nodes) byLowerName.set(lowerName, (nodes = keep(base.getNodesByLowerName(lowerName))));
+        return nodes;
+      },
+      getNodesByQualifiedName: (qualifiedName) => keep(base.getNodesByQualifiedName(qualifiedName)),
+      getNodesInFile: (filePath) => inFile(base.getNodesInFile(filePath)),
+      getExportedNodesInFile: getExportedNodesInFile ? (filePath) => inFile(getExportedNodesInFile(filePath)) : undefined,
+      getNodesInFileNamed: getNodesInFileNamed ? (filePath, name) => inFile(getNodesInFileNamed(filePath, name)) : undefined,
+      getNodesByKind: (kind) => {
+        let nodes = byKind.get(kind);
+        if (!nodes) byKind.set(kind, (nodes = keep(base.getNodesByKind(kind))));
+        return nodes;
+      },
+      getMethodMatches: getMethodMatches
+        ? (typeName, methodName, language) => keep(getMethodMatches(typeName, methodName, language))
+        : undefined,
+      iterateNodesByKind: iterateNodesByKind
+        ? function* (kind) {
+          for (const n of iterateNodesByKind(kind)) if (!isTcl(n)) yield n;
+        }
+        : undefined,
+    };
+  }
+
+  /** The names the project's Tcl nodes carry, null when it has none; read once per cache window. */
+  private tclNodeNames(): Set<string> | null {
+    if (this.tclNames !== undefined) return this.tclNames;
+    const names = new Set(this.queries.getNodeNamesOfLanguageKinds('tcl', NODE_KINDS));
+    this.tclNames = names.size > 0 ? names : null;
+    return this.tclNames;
+  }
+
+  /** tclFreeContextFor's views by the context each hides from (with and without the Tcl files' nodes), and each view's context; clearCaches drops them. */
+  private tclFreeViews = new WeakMap<ResolutionContext, ResolutionContext>();
+  private tclFreeFileViews = new WeakMap<ResolutionContext, ResolutionContext>();
+  private tclFreeBases = new WeakMap<ResolutionContext, ResolutionContext>();
+  private tclNames: Set<string> | null | undefined;
 
   /** classExpressionFreeContextFor's views, by the context each hides from and what it hides, and each view's context; clearCaches drops both. */
   private classExpressionFreeViews = new WeakMap<ResolutionContext, ResolutionContext>();
