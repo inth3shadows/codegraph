@@ -3,7 +3,7 @@ import { getNodeText, getChildByField, namedChildrenOf } from '../tree-sitter-he
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
 import type { Node } from '../../types';
 import { CRYSTAL_CALL_MARK, CRYSTAL_LOCAL_RECEIVER_MARK, CRYSTAL_PARAM_RECEIVER_MARK } from '../import-type-record';
-import { CRYSTAL_TAKES_UNKNOWN, crystalShapeRecord, crystalTakesRecord, type CrystalCallShape, type CrystalParameter, type CrystalTakes } from '../crystal-call-record';
+import { CRYSTAL_TAKES_UNKNOWN, crystalMadeRecord, crystalShapeRecord, crystalTakesRecord, type CrystalCallShape, type CrystalParameter, type CrystalTakes } from '../crystal-call-record';
 import {
   addToCrystalRecord, CRYSTAL_PATH, crystalInitializedPart, crystalMixinPart, crystalTypeHead, crystalUnreadInitializePart,
 } from '../crystal-type-record';
@@ -542,7 +542,32 @@ const TAKES_FORMS: Record<string, CrystalTakes['form']> = {
  */
 export function crystalDefRecord(node: SyntaxNode): string[] | undefined {
   const form = TAKES_FORMS[node.type];
-  return form && crystalTakesRecord(takesOf(node, form));
+  return form && crystalTakesRecord(takesOf(node, form), form === 'def' ? resultOf(node) : null);
+}
+
+/**
+ * The constant path a def returns when its body is that and nothing else. A
+ * `rescue` or `else` returns something else as well; an `ensure` doesn't. The
+ * type a def declares is not its result's: Crystal only checks it.
+ */
+function resultOf(def: SyntaxNode): string | null {
+  const body = getChildByField(def, 'body');
+  if (!body || getChildByField(def, 'rescue') || getChildByField(def, 'else')) return null;
+  let only: SyntaxNode | null = null;
+  for (const child of namedChildrenOf(body)) {
+    if (child.type === 'comment') continue;
+    if (only || child.type !== 'constant') return null;
+    only = child;
+  }
+  return constantPath(only);
+}
+
+/** The path of the class a constant's value makes, `A::Store` of `A::Store.new(1)`, '' for a bare `new`; null for any other value. */
+function madePath(value: SyntaxNode | null): string | null {
+  if (value?.type === 'identifier') return value.text === 'new' ? '' : null;
+  if (value?.type !== 'call' || getChildByField(value, 'method')?.text !== 'new') return null;
+  const receiver = getChildByField(value, 'receiver');
+  return receiver ? constantPath(receiver) : '';
 }
 
 function takesOf(node: SyntaxNode, form: CrystalTakes['form']): CrystalTakes {
@@ -1038,11 +1063,14 @@ export const crystalExtractor: LanguageExtractor = {
         }
         // `CONST = 42` at type scope — the core only extracts variables at file
         // scope, so a type-level constant would otherwise be dropped.
+        const value = getChildByField(node, 'rhs');
+        const made = madePath(value);
         const constant = ctx.createNode('constant', getNodeText(lhs, ctx.source), node, {
           signature: getNodeText(node, ctx.source),
+          ...(made === null ? {} : { typeParameters: crystalMadeRecord(made) }),
         });
         if (!constant) return false;
-        walkValue(getChildByField(node, 'rhs'), ctx, constant.id);
+        walkValue(value, ctx, constant.id);
         return true;
       }
 

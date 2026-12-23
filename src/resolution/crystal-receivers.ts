@@ -1,6 +1,6 @@
 /**
  * Where a Crystal call lands. One on a receiver — `x.m`, `@x.m`, `getter_name.m`,
- * `A::Store.new.m`, `Foo.m` — reaches a method of the type a declaration
+ * `A::Store.new.m`, `Foo.m`, `Foo.m1.m` — reaches a method of the type a declaration
  * gives that receiver, or nothing. Crystal, like Ruby, writes no type at most
  * call sites, and a method found by its name alone is any class's: so a
  * receiver is typed only by a declaration the syntax tree states with an
@@ -23,7 +23,9 @@
  * - what `T.new` made (`new T().m`, as the extractor records it);
  * - a constant path itself, `Foo.m` / `A::B.m`: a class-side method,
  *   up the superclasses' `def self.` methods and the modules extended,
- *   never an instance method or a getter.
+ *   never an instance method or a getter;
+ * - what a class method called with nothing returns, `App.conf.m`, when its
+ *   whole body is a constant its type sets to `T.new` (resultType).
  *
  * A bare call, `m` or `self.m`, is on what the code around it runs on
  * (selfOf). Which method of that type a call reaches, whatever it is written
@@ -41,8 +43,9 @@ import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { CRYSTAL_LOCAL_RECEIVER_MARK, recordedCrystalParamType } from '../extraction/import-type-record';
 import { readCrystalTypeRecord, type CrystalTypeRecord } from '../extraction/crystal-type-record';
-import { constantsNamed, innermostNamespace } from './ruby-constant-paths';
-import { isRubyDeclarationVisible, isRubySuiteFile } from './name-matcher';
+import { readCrystalMade, readCrystalResult } from '../extraction/crystal-call-record';
+import { constantsNamed, CRYSTAL_CONSTANT_KINDS, innermostNamespace } from './ruby-constant-paths';
+import { isRubyDeclarationVisible, isRubySuiteFile, rubyRunOf } from './name-matcher';
 import { clearCrystalLookupMemos, CRYSTAL_BARE_NAME, crystalAncestry, crystalMethodOf, crystalShapeOf, crystalTypeNames, type CrystalSelf } from './crystal-lookup';
 
 /** A method name as Crystal writes one, `save`, `ready?`, `flush!`, `name=`. */
@@ -57,6 +60,8 @@ const NAME_CALL = new RegExp(`^(self\\.)?([a-z_]\\w*)\\.(${METHOD})$`);
 const BARE_CALL = new RegExp(`^${METHOD}$`);
 /** `Foo.m`, `::A::B.m`. */
 const CONSTANT_CALL = new RegExp(`^(::)?([A-Z]\\w*(?:::[A-Z]\\w*)*)\\.(${METHOD})$`);
+/** `Foo.m1.m2`: a call on what a class method, called with nothing, returns. */
+const RESULT_CALL = new RegExp(`^(::)?([A-Z]\\w*(?:::[A-Z]\\w*)*)\\.(${METHOD})\\.(${METHOD})$`);
 /** A type written as a plain constant path, and where it is written: its lookup starts there. */
 interface WrittenType {
   path: string;
@@ -72,6 +77,7 @@ interface Declared {
 }
 
 const IVAR_TYPES = new WeakMap<ResolutionContext, Map<string, Node | null>>();
+const RESULT_TYPES = new WeakMap<ResolutionContext, Map<string, Node | null>>();
 const TYPE_RECORDS = new WeakMap<ResolutionContext, Map<string, CrystalTypeRecord>>();
 const TYPE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
 
@@ -79,6 +85,7 @@ const TYPE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<s
 export function clearCrystalReceiverMemos(context: ResolutionContext): void {
   clearCrystalLookupMemos(context);
   IVAR_TYPES.delete(context);
+  RESULT_TYPES.delete(context);
   TYPE_RECORDS.delete(context);
   TYPE_PARAMETERS.delete(context);
 }
@@ -120,7 +127,13 @@ export function matchCrystalCall(ref: UnresolvedRef, context: ResolutionContext)
     const owner = typeNamed(at, context);
     return onType(owner, true, constant[3]!, ref, context);
   }
-  // A receiver of any other shape (a chain, a literal, a call's result) has no type here.
+  const result = RESULT_CALL.exec(name);
+  if (result) {
+    const scope = innermostNamespace(ref, context)?.qualifiedName ?? '';
+    const owner = typeAt(result[2]!, result[1] !== undefined, scope, ref.filePath, context);
+    return owner && onInstance(resultType(owner, result[3]!, ref.filePath, context), result[4]!, ref, context);
+  }
+  // A receiver of any other shape (a longer chain, a literal, another call's result) has no type here.
   return null;
 }
 
@@ -202,6 +215,87 @@ function typeNamed(type: WrittenType, context: ResolutionContext): Node | null {
     }
   }
   return found;
+}
+
+/**
+ * The type a path names for code in the type `scope` ('' for the top level),
+ * found as Crystal finds it: its first name in each scope outward, in the
+ * scope's own type and then that type's ancestors, and each name after it in
+ * the type found and its ancestors. Null when that is no type the project
+ * declares (an `alias`, a constant, a type parameter), or nothing.
+ */
+function typeAt(path: string, absolute: boolean, scope: string, from: string, context: ResolutionContext): Node | null {
+  const [first, ...rest] = path.split('::') as [string, ...string[]];
+  if (!absolute && typeParametersAround(scope, context).has(first)) return null;
+  /** The type `name` is in `owner` or an ancestor; null for a name that is something else, undefined for none. */
+  const inside = (owner: string, name: string): Node | null | undefined => {
+    for (const q of owner ? crystalAncestry(owner, context, from) : ['']) {
+      const found = context.getNodesByQualifiedName(q ? `${q}::${name}` : name).filter((n) =>
+        n.language === 'crystal' && CRYSTAL_CONSTANT_KINDS.has(n.kind) && isRubyDeclarationVisible(n, from));
+      if (found.length > 0) return found.find((n) => TYPE_KINDS.has(n.kind)) ?? null;
+    }
+    return undefined;
+  };
+  let type: Node | null | undefined;
+  for (let q = absolute ? '' : scope; ; q = q.includes('::') ? q.slice(0, q.lastIndexOf('::')) : '') {
+    type = inside(q, first);
+    if (type !== undefined || !q) break;
+  }
+  for (const name of rest) type = type && inside(type.qualifiedName, name);
+  return type ?? null;
+}
+
+/**
+ * The class of what `owner.name` returns, called with nothing (`App.conf`):
+ * the one its body's constant is made from, `X` where `X = Conf.new`. Every def
+ * the call may run must give the same class, or it is null, as it is for a def
+ * with any other body, whatever type it declares: Crystal only checks that one.
+ */
+function resultType(owner: Node, name: string, from: string, context: ResolutionContext): Node | null {
+  let memo = RESULT_TYPES.get(context);
+  if (!memo) RESULT_TYPES.set(context, (memo = new Map()));
+  const key = `${rubyRunOf(from)}\0${owner.qualifiedName}\0${name}`;
+  let type = memo.get(key);
+  if (type === undefined) {
+    const found = crystalMethodOf(name, CRYSTAL_BARE_NAME, { type: owner.qualifiedName, onType: true }, false, context, from);
+    type = oneType((found?.nodes ?? []).map((def) => {
+      const path = readCrystalResult(def.typeParameters);
+      return path === null ? null : constantType(path, found!.owner, from, context);
+    }));
+    memo.set(key, type);
+  }
+  return type;
+}
+
+/**
+ * The class the constant `path`, read in a def of the type `scope`, is made
+ * from. The constant must be one the type it is read from declares itself,
+ * `scope` for a bare `X`: an outer or inherited one may be shadowed by one that
+ * macro code declares, which the index doesn't have.
+ */
+function constantType(path: string, scope: string, from: string, context: ResolutionContext): Node | null {
+  const absolute = path.startsWith('::');
+  const names = path.split('::').slice(absolute ? 1 : 0);
+  const constant = names.pop()!;
+  const owner = names.length > 0 ? typeAt(names.join('::'), absolute, scope, from, context)?.qualifiedName : absolute ? undefined : scope;
+  if (!owner) return null;
+  return oneType(context.getNodesByQualifiedName(`${owner}::${constant}`)
+    .filter((n) => n.language === 'crystal' && CRYSTAL_CONSTANT_KINDS.has(n.kind) && isRubyDeclarationVisible(n, from))
+    .map((n) => {
+      const made = n.kind === 'constant' ? readCrystalMade(n.typeParameters) : null;
+      if (made === null) return null;
+      const type = made === '' ? typesNamed(owner, context)[0]
+        : typeAt(made.replace(/^::/, ''), made.startsWith('::'), owner, from, context);
+      // A `new` the type defines, inherits or extends may make anything.
+      return type && (type.kind === 'class' || type.kind === 'struct') &&
+        !crystalTypeNames('new', { type: type.qualifiedName, onType: true }, context, from) ? type : null;
+    }));
+}
+
+/** The type all of them are; null for none, or when one is unknown or they differ. */
+function oneType(types: (Node | null)[]): Node | null {
+  const [first] = types;
+  return first && types.every((t) => t?.qualifiedName === first.qualifiedName) ? first : null;
 }
 
 /** What the type `decl` records of itself, read once. */
