@@ -147,6 +147,8 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
   exists too: a name written without them means that one.
 - **A record type can take a call meant for a union case or a generic class of its name** (`Repo 1`
   or `Repo()` beside `type Repo = { … }`): the index does not say which types are records.
+- **A static extension with type parameters of its own, added to a base type,** is linked through
+  `Child<int>.Go()` too, where F# does not see it.
 - **`type SB = StringBuilder` is read as a union of one case**, as F# reads it when no type
   `StringBuilder` is in scope, which one file does not show. Written `System.Text.StringBuilder`, it
   is an abbreviation.

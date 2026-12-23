@@ -1,6 +1,7 @@
 # F# links against the F# compiler
 
 Indexes F# projects, asks `FSharp.Compiler.Service` what each name in them means, and compares.
+The C# that F# calls is compiled first, by the Roslyn of the same SDK.
 Needs Docker with `mcr.microsoft.com/dotnet/sdk:8.0` (last run with
 `sha256:1b955f179b02df4f0eb5fadedaa898cbe44d620a64aab52eec72c8e91d1355b5`). The compiler runs with
 no network, and nothing in the projects is executed.
@@ -17,6 +18,11 @@ node scripts/fsharp-referee/compare.mjs dist /tmp/fs/random /tmp/fs/random.tsv
 python3 -I scripts/fsharp-referee/prepare.py /tmp/fs/repos /tmp/fs/real
 scripts/fsharp-referee/referee.sh /tmp/fs/real
 node scripts/fsharp-referee/compare.mjs dist /tmp/fs/real /tmp/fs/real.tsv
+
+# F# calling C#: random C# libraries, compiled, so that the F# compiler sees their methods
+node scripts/fsharp-referee/generate-csharp.mjs /tmp/fs/csharp 101 160
+scripts/fsharp-referee/referee.sh /tmp/fs/csharp into-csharp.fsx
+node scripts/fsharp-referee/compare-csharp.mjs dist /tmp/fs/csharp /tmp/fs/csharp.tsv
 ```
 
 To see what a change moved, compare with the build before it first, and pass its output as the last

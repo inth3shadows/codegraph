@@ -18,10 +18,13 @@ import path from 'node:path';
 const [out, seed, count] = process.argv.slice(2);
 if (!count) throw new Error('usage: generate.mjs OUT SEED COUNT');
 
-let state = (Number(seed) * 104729 + 7) >>> 0;
+let state = Number(seed) >>> 0;
+/** A whole number under `n` (splitmix32: the low bits of a plain linear generator repeat). */
 const below = (n) => {
-  state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
-  return (state >> 8) % n;
+  state = (state + 0x9e3779b9) >>> 0;
+  let x = Math.imul(state ^ (state >>> 16), 0x21f0aaad);
+  x = Math.imul(x ^ (x >>> 15), 0x735a2d97);
+  return ((x ^ (x >>> 15)) >>> 0) % n;
 };
 const pick = (list) => list[below(list.length)];
 const oneIn = (n) => below(n) === 0;
@@ -256,12 +259,13 @@ function handedMembers(declared, type, result, { statics = true, own = false } =
   times(2 + below(3), () => {
     const name = pick(MEMBERS);
     const types = times(oneIn(6) ? 0 : 1 + below(2), () => (own && oneIn(3) ? "'T" : pick(HANDED_TYPES)));
-    if (seen.has(`${name}(${types})`)) return;
-    seen.add(`${name}(${types})`);
+    const generic = oneIn(6) ? pick(["<'U>", "<'U, 'V>"]) : '';
+    if (seen.has(`${name}${generic}(${types})`)) return;
+    seen.add(`${name}${generic}(${types})`);
     const parameters = handedParameters(types, false).join(', ');
     const isStatic = statics && oneIn(4);
-    declared.push({ type, name, types, isStatic });
-    lines.push(`${isStatic ? `static member ${name}` : `member _.${name}`}(${parameters}) = ${parameters.includes('byref') ? '1' : pick(['1', `${result}()`])}`);
+    declared.push({ type, name, types, isStatic, generic });
+    lines.push(`${isStatic ? `static member ${name}` : `member _.${name}`}${generic}(${parameters}) = ${parameters.includes('byref') ? '1' : pick(['1', `${result}()`])}`);
   });
   return lines.length > 0 ? lines : ['member _.Pad() = 0'];
 }
@@ -312,8 +316,9 @@ function callsUse(declared) {
     if (oneIn(10)) handed.push(`${pick(['p1', 'Size'])} = ${argument()}`);
     else if (oneIn(12)) handed.push('?p1 = None');
     const list = handed.join(', ');
+    const written = !aim.generic || oneIn(2) ? '' : aim.generic === "<'U>" ? '<int>' : '<int, string>';
     lines.push(`let f${i} (v: ${type}) ${VALUES} = ${pick([
-      ...times(5, () => `${aim.isStatic ? type : 'v'}.${member}(${list})`),
+      ...times(5, () => `${aim.isStatic ? type : 'v'}.${member}${written}(${list})`),
       `${handed[0] ?? '()'} |> v.${member}`, `[1] |> List.map v.${member}`, `v.${member} ${handed[0] ?? '()'}`,
     ])}`);
   });

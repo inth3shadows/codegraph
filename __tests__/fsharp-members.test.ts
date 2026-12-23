@@ -1097,4 +1097,275 @@ let g1 (x: Cfg) = x.TryGet("a")
       },
     });
   });
+
+  it('a method with type parameters hides and is hidden by its own kind, and is named by writing them', async () => {
+    await expectLinks({
+      'A.fs': `namespace Shop
+type Base() =
+    member _.Make() = 1
+    member _.Run(x: int) = 1
+    static member Go() = 1
+type D() =
+    inherit Base()
+    member _.Make<'U>() = 2
+    member _.Run<'U>(x: int) = 2
+    static member Go<'U>() = 2
+    member _.Own() = 1
+    member _.Own<'U>() = 2
+    member _.Own<'U, 'V>() = 3
+`,
+      'Use.fs': `module App.Use
+open Shop
+let a (d: D) = d.Make()
+let b (d: D) = d.Run(1)
+let c () = D.Go()
+let e (d: D) = d.Own()
+let f (d: D) = d.Make<int>()
+let g (d: D) = d.Run<int>(1)
+let h () = D.Go<int>()
+let i (d: D) = d.Own<int>()
+let j (d: D) = d.Own<int, string>()
+`,
+    }, { 'Use.fs': { a: 'A.fs:3', b: 'A.fs:4', c: 'A.fs:5', e: 'A.fs:11', f: 'A.fs:8', g: 'A.fs:9', h: 'A.fs:10', i: 'A.fs:12', j: 'A.fs:13' } });
+  });
+
+  it('a number F# widens fits as the very type does, but for one that fits without', async () => {
+    // Null: F# takes one, or says the call is ambiguous, where the index leaves it open.
+    await expectLinks({
+      'A.fs': `namespace Shop
+open System
+type T0() =
+    member _.Go(x: obj) = 1
+    member _.Go(x: float) = 2
+type T1() =
+    member _.Go(x: obj) = 1
+    member _.Go(x: int64) = 2
+type T2() =
+    member _.Go(x: float) = 1
+    member _.Go(x: int64) = 2
+type T3() =
+    member _.Go(x: 'U) = 1
+    member _.Go(x: float) = 2
+type T4() =
+    member _.Go(x: obj) = 1
+    member _.Go(x: float, ?y: int) = 2
+type T5() =
+    member _.Go(x: float) = 1
+    member _.Go(x: obj, ?y: int) = 2
+type T6() =
+    member _.Go(x: obj) = 1
+    member _.Go(x: float, [<ParamArray>] y: int[]) = 2
+type T7() =
+    member _.Go(x: 'U) = 1
+    member _.Go(x: float, ?y: int) = 2
+type T8() =
+    member _.Go(x: int64) = 1
+    member _.Go(x: float, ?y: int) = 2
+type T9() =
+    member _.Go(x: int, ?y: int) = 1
+    member _.Go(x: float) = 2
+type T10() =
+    member _.Go(a: float, x: obj) = 1
+    member _.Go(a: float, x: float, ?y: int) = 2
+type T11() =
+    member _.Go(a: obj, x: float) = 1
+    member _.Go(a: float, x: obj) = 2
+type T12() =
+    member _.Go(a: float, x: obj) = 1
+    member _.Go(a: float, x: float) = 2
+type T13() =
+    member _.Go(a: obj, x: obj) = 1
+    member _.Go(a: float, x: float, ?y: int) = 2
+type B14() =
+    member _.Go(x: float) = 1
+type T14() =
+    inherit B14()
+    member _.Go(x: obj) = 2
+type B15() =
+    member _.Go(x: obj) = 1
+type T15() =
+    inherit B15()
+    member _.Go(x: float) = 2
+type B16() =
+    member _.Go(x: int) = 1
+type T16() =
+    inherit B16()
+    member _.Go(x: float) = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+let a0 (t: T0) = t.Go(1)
+let a1 (t: T1) = t.Go(1)
+let a2 (t: T2) = t.Go(1)
+let a3 (t: T3) = t.Go(1)
+let a4 (t: T4) = t.Go(1)
+let a5 (t: T5) = t.Go(1)
+let a6 (t: T6) = t.Go(1)
+let a7 (t: T7) = t.Go(1)
+let a8 (t: T8) = t.Go(1)
+let a9 (t: T9) = t.Go(1)
+let a10 (t: T10) = t.Go(1.5, 1)
+let a11 (t: T11) = t.Go(1.5, 1)
+let a12 (t: T12) = t.Go(1.5, 1)
+let a13 (t: T13) = t.Go(1.5, 1)
+let a14 (t: T14) = t.Go(1)
+let a15 (t: T15) = t.Go(1)
+let a16 (t: T16) = t.Go(1)
+`,
+    }, {
+      'Use.fs': {
+        a0: 'A.fs:5',
+        a1: 'A.fs:8',
+        a2: null,
+        a3: 'A.fs:14',
+        a4: 'A.fs:17',
+        a5: 'A.fs:19',
+        a6: 'A.fs:23',
+        a7: 'A.fs:26',
+        a8: null,
+        a9: 'A.fs:31',
+        a10: 'A.fs:35',
+        a11: null,
+        a12: 'A.fs:41',
+        a13: 'A.fs:44',
+        a14: 'A.fs:46',
+        a15: 'A.fs:54',
+        a16: 'A.fs:56'
+      },
+    });
+  });
+
+  it('a C# `in` parameter, and a C# method with type parameters', async () => {
+    await expectLinks({
+      'Lib.cs': `namespace Shop;
+public class Repo {
+  public int Run<U>(int a, object b) { return 1; }
+  public int Run(in int a, in int b) { return 1; }
+  public static int Make() { return 1; }
+}
+public class Tool : Repo {
+  public static int Make<U, V>() { return 1; }
+}
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (x: Repo) = x.Run(1, 1)
+let f2 () = Tool.Make()
+let f3 () = Tool.Make<int, string>()
+`,
+    }, { 'Use.fs': { f1: null, f2: 'Lib.cs:5', f3: 'Lib.cs:8' } });
+  });
+
+  it('an [<Out>] takes an address alone, and of two open-ended lists the more precise is meant', async () => {
+    // Null: the compiler takes one by a rule the index leaves out, or calls it ambiguous.
+    await expectLinks({
+      'A.fs': `namespace Shop
+open System
+open System.Runtime.InteropServices
+type T0() =
+    member _.Go([<Out>] a: byref<int>) = 1
+    member _.Go(a: int, ?b: int) = 2
+type T1() =
+    member _.Go([<Out>] a: byref<int>) = 1
+    member _.Go(a: obj) = 2
+type T2() =
+    member _.Go([<Out>] a: byref<int>) = 1
+    member _.Go(a: obj) = 2
+type T3() =
+    member _.Go([<Out>] a: byref<int>, b: int) = 1
+    member _.Go(a: int64, b: int) = 2
+type T4() =
+    member _.Go([<ParamArray>] a: string[]) = 1
+    member _.Go([<ParamArray>] a: obj[]) = 2
+type T5() =
+    member _.Go([<ParamArray>] a: int[]) = 1
+    member _.Go([<ParamArray>] a: string[]) = 2
+type T6() =
+    member _.Go(x: int, [<ParamArray>] a: string[]) = 1
+    member _.Go(x: int, [<ParamArray>] a: obj[]) = 2
+type T7() =
+    member _.Go(x: int, [<ParamArray>] a: obj[]) = 1
+    member _.Go(x: int64, [<ParamArray>] a: string[]) = 2
+type T8() =
+    member _.Go(x: obj, [<ParamArray>] a: string[]) = 1
+    member _.Go(x: float, [<ParamArray>] a: obj[]) = 2
+type T9() =
+    member _.Go([<ParamArray>] a: obj[]) = 1
+    member _.Go([<ParamArray>] a: obj[], ?z: int) = 2
+type B10() =
+    member _.Go<'U>([<ParamArray>] a: string[]) = 1
+type T10() =
+    inherit B10()
+    member _.Go<'U>([<ParamArray>] a: obj[]) = 2
+type B11() =
+    member _.Go<'U>([<ParamArray>] a: obj[]) = 1
+type T11() =
+    inherit B11()
+    member _.Go<'U>([<ParamArray>] a: string[]) = 2
+type B12() =
+    member _.Go<'U>([<ParamArray>] a: string[]) = 1
+type T12() =
+    inherit B12()
+    member _.Go<'U>([<ParamArray>] a: int[]) = 2
+type B13() =
+    member _.Go<'U>([<ParamArray>] a: string[]) = 1
+type T13() =
+    inherit B13()
+    member _.Go<'U>([<ParamArray>] a: string[]) = 2
+`,
+      'Use.fs': `module App.Use
+open Shop
+let a0 (t: T0) = (let mutable v = 1 in t.Go(1))
+let a1 (t: T1) = (let mutable v = 1 in t.Go(1))
+let a2 (t: T2) = (let mutable v = 1 in t.Go(&v))
+let a3 (t: T3) = (let mutable v = 1 in t.Go(1, 1))
+let a4 (t: T4) = (let mutable v = 1 in t.Go())
+let a5 (t: T5) = (let mutable v = 1 in t.Go())
+let a6 (t: T6) = (let mutable v = 1 in t.Go(1))
+let a7 (t: T7) = (let mutable v = 1 in t.Go(1))
+let a8 (t: T8) = (let mutable v = 1 in t.Go(1))
+let a9 (t: T9) = (let mutable v = 1 in t.Go())
+let a10 (t: T10) = t.Go<int>()
+let a11 (t: T11) = t.Go<int>()
+let a12 (t: T12) = t.Go<int>()
+let a13 (t: T13) = t.Go<int>()
+`,
+    }, {
+      'Use.fs': {
+        a0: 'A.fs:6', a1: 'A.fs:9', a2: null, a3: 'A.fs:15', a4: null,
+        a5: null, a6: null, a7: 'A.fs:26', a8: 'A.fs:30', a9: 'A.fs:32',
+        a10: null, a11: null, a12: null, a13: 'A.fs:53',
+      },
+    });
+  });
+
+  it('a C# overload whose parameter may not take the argument is not preferred, and `out int` is not `int`', async () => {
+    await expectLinks({
+      'Lib.cs': `using System.Collections.Generic;
+namespace Shop;
+public class Repo {
+  public int Go(int a = 1, int b = 1) { return 1; }
+  public int Run(int a, params object[] b) { return 1; }
+  public int Put(int a = 1, int b = 1) { return 1; }
+}
+public class Log : Repo {
+  public int Go(List<int> a) { return 1; }
+  public int Put(out int a, int b = 1) { a = 0; return 1; }
+}
+public class Box<T> : Repo {
+  public int Run(T a, bool b, float c) { return 1; }
+  public int Save(object a, int b = 1) { return 1; }
+  public int Save(float a, T b, params int[] c) { return 1; }
+}
+`,
+      'Use.fs': `module App.Use
+open Shop
+let f1 (x: Log) = x.Go(1)
+let f2 (x: Box<string>) = x.Run(1, true, 1.5f)
+let f3 (x: Log) = x.Put(b = 1)
+let f4 (x: Log) = x.Put()
+let f5 (x: Box<int>) = x.Save(1.5f, 1)
+`,
+    }, { 'Use.fs': { f1: 'Lib.cs:4', f2: null, f3: 'Lib.cs:6', f4: 'Lib.cs:6', f5: null } });
+  });
 });

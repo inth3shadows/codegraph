@@ -1223,6 +1223,9 @@ function fitOf(candidate: MemberCandidate, args: readonly FsharpArgument[], shap
       position++;
     }
     if (param) left.delete(param);
+    // An `[<Out>]` takes the address of a value (`&v`), so nothing whose own type is known.
+    const known = shapes[i]!;
+    if (param?.out && takesAddress(param, candidate.node) && known !== null && known !== 'any' && !('external' in known)) return null;
     const shape = param?.type ? shapeOfWritten(param.type, within, context) : null;
     const fit = param ? argumentFits(shapes[i]!, shape, context) : UNKNOWN;
     if (fit === NEVER) return null;
@@ -1232,6 +1235,10 @@ function fitOf(candidate: MemberCandidate, args: readonly FsharpArgument[], shap
   if ([...left].some((p) => !p.optional && !p.out)) return null;
   return { ...candidate, filled, parameters, whole: false, spread: variadic, returned: [...left].some((p) => p.out === true), omitted: [...left].filter((p) => p.optional).length };
 }
+
+/** Whether a parameter that hands a value back is one of an address: a C# `out`, an F# `byref`. */
+const takesAddress = (parameter: FsharpParameter, method: Node): boolean =>
+  method.language !== 'fsharp' || (parameter.type?.kind === 'name' && /^(?:byref|outref)$/.test(withoutTypeArguments(lastSegmentOf(parameter.type.name))));
 
 /** Whether what a call of `method` returns can have a property `name`: not when its type is a .NET primitive, or the project's and without one. */
 function mayHaveProperty(method: Node, name: string, context: ResolutionContext): boolean {
@@ -1285,18 +1292,40 @@ function typeKeyOf(parameter: FsharpParameter | undefined, at: Node, context: Re
 function parameterKeysOf(node: Node, context: ResolutionContext): (string | null)[] | undefined {
   let perContext = PARAMETER_KEYS.get(context);
   if (!perContext) PARAMETER_KEYS.set(context, (perContext = new Map()));
-  if (!perContext.has(node.id)) perContext.set(node.id, parametersOf(node, context)?.map((p) => typeKeyOf(p, node, context)));
+  if (!perContext.has(node.id)) perContext.set(node.id, parametersOf(node, context)?.map((p) => {
+    const key = typeKeyOf(p, node, context);
+    // A C# `out int` is the `byref<int>` F# writes, another type than `int`.
+    return key !== null && p.out && node.language !== 'fsharp' ? `~byref<${key}>` : key;
+  }));
   return perContext.get(node.id);
 }
 
 const PARAMETER_KEYS = new WeakMap<ResolutionContext, Map<string, (string | null)[] | undefined>>();
+
+/**
+ * How many type parameters the method `node` declares; undefined for an F# one
+ * that writes none and may have them all the same, by a type it leaves open or
+ * a variable in its signature.
+ */
+function methodTypeParameters(node: Node, context: ResolutionContext): number | undefined {
+  let perContext = METHOD_TYPE_PARAMETERS.get(context);
+  if (!perContext) METHOD_TYPE_PARAMETERS.set(context, (perContext = new Map()));
+  if (!perContext.has(node.id)) {
+    const written = node.language === 'fsharp' ? factsOf(node.filePath, context).declaredTypeParameters.get(node.id) : csharpTypeParameters(csharpDeclaration(node, context)).length;
+    const open = node.signature?.includes("'") || (parameterKeysOf(node, context) ?? [null]).includes(null);
+    perContext.set(node.id, written ?? (open ? undefined : 0));
+  }
+  return perContext.get(node.id);
+}
+
+const METHOD_TYPE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, number | undefined>>();
 
 /** Whether a parameter whose type has key `key` may have any type, as far as the source says: none is written, or it is a type variable of the type around it. */
 const mayBeAnyType = (key: string | null): boolean => key === null || /^'\w/.test(key);
 
 /**
  * The methods of `all` another hides: one a nearer type declares with the same
- * parameters, and the one an `override` or `default` is of. That one may state
+ * parameters and as many type parameters, and the one an `override` or `default` is of. That one may state
  * its types another way (`'T` of a generic base) or the override leave them
  * unwritten, so it is the only one further up its parameters can be.
  */
@@ -1312,6 +1341,7 @@ function hiddenMethods(all: readonly MemberCandidate[], context: ResolutionConte
   const hidden = new Set<string>();
   perContext.set(asked, hidden);
   const nearest = new Map<string, number>();
+  const signatureOf = (node: Node, keys: (string | null)[]): string => `${methodTypeParameters(node, context) ?? 0}\n${keys.join('\n')}`;
   const byLength = new Map<number, { candidate: MemberCandidate; keys: (string | null)[] }[]>();
   for (const candidate of own) {
     const keys = parameterKeysOf(candidate.node, context);
@@ -1320,12 +1350,12 @@ function hiddenMethods(all: readonly MemberCandidate[], context: ResolutionConte
     if (alike) alike.push({ candidate, keys });
     else byLength.set(keys.length, [{ candidate, keys }]);
     if (keys.includes(null)) continue;
-    const signature = keys.join('\n');
+    const signature = signatureOf(candidate.node, keys);
     nearest.set(signature, Math.min(nearest.get(signature) ?? Infinity, candidate.depth));
   }
   for (const alike of byLength.values()) {
     for (const { candidate, keys } of alike) {
-      if (!keys.includes(null) && nearest.get(keys.join('\n'))! < candidate.depth) hidden.add(candidate.node.id);
+      if (!keys.includes(null) && nearest.get(signatureOf(candidate.node, keys))! < candidate.depth) hidden.add(candidate.node.id);
     }
     const overrides = alike.filter(({ candidate }) => candidate.node.language === 'fsharp' && isOverride(candidate.node));
     for (const { candidate, keys } of overrides) {
@@ -1355,8 +1385,8 @@ function maySwap(a: Filled, b: Filled, sameType: boolean): boolean {
 /**
  * Whether F# takes overload `a` over `b` for a call both fit; false when it
  * takes `b`, neither, or the source does not say. The only one whose
- * parameters have the very types of the arguments is taken. Otherwise F#
- * prefers, in this order (asked of the compiler, case by case): one that takes
+ * parameters have the very types of the arguments is taken, a number F# widens
+ * counting as one; of two, the one that widens none. Otherwise F# prefers, in this order (asked of the compiler, case by case): one that takes
  * each argument by a parameter of its own; that spreads no arguments into a list; that leaves out no `[<Out>]`, then no
  * optional parameter; that takes the arguments more closely; a type's own to an
  * extension's; the nearer type's of two instance extensions alike, then the one
@@ -1377,19 +1407,27 @@ function isPreferred(a: OverloadFit, b: OverloadFit, context: ResolutionContext)
     return key !== null && key === bKeys?.[b.parameters!.indexOf(y)];
   };
   if (a.filled.some((x, i) => maySwap(x, b.filled[i]!, sameType(i)) || maySwap(b.filled[i]!, x, sameType(i)))) return false;
-  const exact = (o: OverloadFit): boolean => o.filled.length > 0 && o.filled.every((f) => f.fit === EXACT);
-  if (exact(b) && !exact(a)) return false;
-  if (exact(a) && !exact(b)) {
+  const allFit = (o: OverloadFit, least: number): boolean => o.filled.length > 0 && o.filled.every((f) => f.fit >= least);
+  const [aMeets, bMeets] = [allFit(a, WIDENED), allFit(b, WIDENED)];
+  if (bMeets && !aMeets) return false;
+  if (aMeets && bMeets && allFit(a, EXACT) !== allFit(b, EXACT)) return allFit(a, EXACT);
+  if (aMeets && !bMeets) {
+    // Where `a` widens a number, one whose parameter the source does not say the type of may not have to.
+    if (!allFit(a, EXACT) && b.filled.some((f) => f.fit === UNKNOWN) && !b.filled.some((f) => f.fit > UNKNOWN && f.fit < WIDENED)) return false;
     // One F# would take before `a` for the same types may have them: its parameter states none, or is a `'T` of its type.
     const before = b.extension ? a.extension !== undefined : a.extension !== undefined || b.depth < a.depth || (b.depth === a.depth && isOverride(b.node)) ||
       (a.spread && !b.spread) || (a.returned && !b.returned) || (a.omitted > 0 && b.omitted === 0);
-    return !before || b.filled.some((f) => f.fit !== EXACT && (f.fit !== UNKNOWN || (f.param?.type !== undefined && f.param.type.kind !== 'own')));
+    return !before || b.filled.some((f) => f.fit < WIDENED && (f.fit !== UNKNOWN || (f.param?.type !== undefined && f.param.type.kind !== 'own')));
   }
+  // Where `b` takes each argument by its very type or by a `'T` of its own type, that `'T` may be the argument's type, and `b` the one meant.
+  if (!bMeets && b.filled.length > 0 && b.filled.every((f) => f.fit >= WIDENED || (f.fit === UNKNOWN && f.param?.type?.kind === 'own'))) return false;
   let closer = false;
   let further = false;
   for (const [i, x] of a.filled.entries()) {
     const y = b.filled[i]!;
     if (sameType(i) || (x.fit === VARIABLE && y.fit !== UNKNOWN) || (y.fit === VARIABLE && x.fit !== UNKNOWN) || (x.fit === y.fit && (x.fit === EXACT || x.fit === OBJECT))) continue;
+    // `a` may not take at all what `b` takes by its very type: a `'T` of `a`'s type, a `List<int>` handed an `int`.
+    if (x.fit === UNKNOWN && (x.param?.type?.kind === 'own' || y.fit === EXACT)) return false;
     if (x.fit === EXACT) closer = true;
     else if (y.fit === EXACT) further = true;
     else if (x.fit === UNKNOWN || y.fit === UNKNOWN || x.fit === y.fit) return false;
@@ -1397,6 +1435,11 @@ function isPreferred(a: OverloadFit, b: OverloadFit, context: ResolutionContext)
     else further = true;
   }
   if (a.spread !== b.spread) return b.spread;
+  // Of two open-ended lists F# takes the one of the more precise element, `string` over `obj`, wherever it is declared.
+  if (a.spread && b.spread) {
+    const element = aKeys?.[aKeys.length - 1] ?? null;
+    if (element === null || element !== bKeys?.[bKeys.length - 1]) return false;
+  }
   if (a.returned !== b.returned) return b.returned;
   if ((a.omitted > 0) !== (b.omitted > 0)) return b.omitted > 0;
   if (closer !== further) return closer;
@@ -1404,7 +1447,10 @@ function isPreferred(a: OverloadFit, b: OverloadFit, context: ResolutionContext)
   if (!a.extension !== !b.extension) return !a.extension;
   if (a.extension && b.extension && !a.node.isStatic && a.depth !== b.depth && aKeys !== undefined && !aKeys.includes(null) && aKeys.join('\n') === bKeys?.join('\n')) return a.depth < b.depth;
   if (a.extension && b.extension && a.extension.visibleFrom !== b.extension.visibleFrom) return a.extension.visibleFrom > b.extension.visibleFrom;
-  const generic = (o: OverloadFit): boolean => o.filled.some((f) => f.fit === VARIABLE);
+  // A parameter of a type says more than one of a bare type variable, whatever else is generic.
+  const open = (o: OverloadFit): boolean => o.filled.some((f) => f.fit === VARIABLE);
+  if (open(a) !== open(b)) return open(b);
+  const generic = (o: OverloadFit): boolean => (methodTypeParameters(o.node, context) ?? 0) > 0;
   if (generic(a) !== generic(b)) return generic(b);
   return a.depth < b.depth;
 }
@@ -1420,10 +1466,10 @@ const isOverride = (node: Node): boolean => node.decorators?.some((d) => d === '
  */
 function overloadMeant(candidates: readonly MemberCandidate[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
   if (candidates.length === 1 && candidates[0]!.node.language !== 'fsharp') return [candidates[0]!.node];
-  const args = writtenOf(ref, context)?.args;
+  const { args, typeArgs } = writtenOf(ref, context) ?? {};
   if (!args) return candidates.length === 1 ? [candidates[0]!.node] : [];
   const shapes = args.map((a) => shapeOfArgument(a.type, scopeOfRef(ref, context), context));
-  const fitting = candidates.flatMap((c) => fitOf(c, args, shapes, context) ?? []);
+  const fitting = candidates.filter((c) => typeArgs === undefined || (methodTypeParameters(c.node, context) ?? typeArgs) === typeArgs).flatMap((c) => fitOf(c, args, shapes, context) ?? []);
   const first = fitting[0];
   if (first === undefined) return [];
   // The one F# prefers to every other beats each it is held against, so one pass finds the only one it can be.

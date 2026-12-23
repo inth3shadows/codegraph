@@ -122,14 +122,14 @@ export interface SiteKey {
 export interface FileFacts {
   sites: Array<{ key: SiteKey; site: FsharpSite }>;
   parameters: Array<{ nodeId: string; parameters: FsharpParameter[] }>;
-  /** How many type parameters each type of the file has as .NET compiles it (`Box<'T>` 1), and as F# declares it, units of measure included, where the tree shows it. */
+  /** How many type parameters each type of the file, and each member that writes them, has as .NET compiles it (`Box<'T>` 1), and as F# declares it, units of measure included, where the tree shows it. */
   typeParameters: Array<{ nodeId: string; count: number; declared: number }>;
   /** What each type abbreviation stands for, where one name says it: `int` of `type UserId = int`. Also what `type Row = Record` names, a union of one case unless `Record` is a type. */
   abbreviations: Array<{ nodeId: string; target: string }>;
 }
 
 /** Raised whenever `TABLES` or what a row means changes: a store of another version holds nothing this one reads. */
-const SCHEMA_VERSION = '3';
+const SCHEMA_VERSION = '4';
 
 const META = 'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)';
 
@@ -319,7 +319,7 @@ export interface StoredFacts {
   sites: Map<string, FsharpSite>;
   /** The parameters of its declarations, by node id: `[]` for one declared `()`, none for one whose parameters the tree does not show. */
   parameters: Map<string, FsharpParameter[]>;
-  /** The type parameter count of its types, by node id. */
+  /** The type parameter count of its types and of the members that write theirs, by node id. */
   typeParameters: Map<string, number>;
   /** The same as F# declares it, units of measure included. */
   declaredTypeParameters: Map<string, number>;

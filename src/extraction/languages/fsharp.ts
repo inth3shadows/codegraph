@@ -28,13 +28,13 @@ function recordParameters(at: SyntaxNode, nodeId: string, parameters: FsharpPara
   FILE_FACTS.get(at.tree)?.parameters.push({ nodeId, parameters });
 }
 
-/** Keep how many type parameters the type `nodeId`, written at `at`, has: as .NET compiles it, and as F# declares it. */
+/** Keep how many type parameters the type or method `nodeId`, written at `at`, has: as .NET compiles it, and as F# declares it. */
 function recordTypeParameters(at: SyntaxNode, nodeId: string, { count, declared }: { count: number; declared: number }): void {
   FILE_FACTS.get(at.tree)?.typeParameters.push({ nodeId, count, declared });
 }
 
 /**
- * How many type parameters a type's `type_name` declares: `Box<'T>` and the
+ * How many type parameters a type's `type_name`, or a member's definition, declares: `Box<'T>` and the
  * postfix `'T Tree` 1, none 0. .NET erases a unit-of-measure parameter
  * (`[<Measure>] 'u`), so `count` leaves it out; F# writes an argument for it,
  * so `declared` has it. Null when the tree does not show the list whole.
@@ -51,6 +51,12 @@ function typeParameterCounts(typeName: SyntaxNode, source: string): { count: num
     count: declared.filter((c) => !hasAttribute(attributeNames(childOfTypes(c, 'attributes'), source), 'Measure')).length,
     declared: declared.length,
   };
+}
+
+/** Keep how many type parameters the member `nodeId` writes, whose definition is `member`: `member _.Make<'U>()`. */
+function recordMemberTypeParameters(at: SyntaxNode, nodeId: string, member: SyntaxNode, source: string): void {
+  const counts = childOfTypes(member, 'type_arguments') ? typeParameterCounts(member, source) : null;
+  if (counts) recordTypeParameters(at, nodeId, counts);
 }
 
 /** The name the rest of codegraph reads a reference by: its path as written, a record's first label. */
@@ -315,6 +321,9 @@ function argumentType(node: SyntaxNode, source: string): ArgumentType | undefine
     const inner = codeChildren(node)[0];
     return inner ? argumentType(inner, source) : undefined;
   }
+  // `&v` is an address and `!r` what a cell holds: neither has the operand's own type.
+  const operator = node.type === 'prefixed_expression' ? childOfTypes(node, 'prefix_op') : null;
+  if (operator && !/^[-+]$/.test(txt(operator, source))) return undefined;
   const literal = literalType(node);
   if (literal) return { kind: 'written', type: { kind: 'name', name: literal } };
   const path = pathOf(node, source);
@@ -1000,6 +1009,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, explicit = fa
     const memberNode = ctx.createNode(kind, symbolName, node, extra);
     if (memberNode) {
       if (parameters) recordParameters(node, memberNode.id, parameters);
+      recordMemberTypeParameters(node, memberNode.id, inner, source);
       for (const a of argNodes) addTypeReferences(ctx, memberNode.id, a);
       for (const c of children) if (isTypeNode(c)) addTypeReferences(ctx, memberNode.id, c);
       ctx.pushScope(memberNode.id);
@@ -1093,6 +1103,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, explicit = fa
     });
     if (abstractNode && curried) addTypeReferences(ctx, abstractNode.id, curried);
     if (abstractNode && parameters) recordParameters(node, abstractNode.id, parameters);
+    if (abstractNode) recordMemberTypeParameters(node, abstractNode.id, inner, source);
   }
 }
 

@@ -147,8 +147,8 @@ function parameterOf(tokens: readonly string[], own: ReadonlySet<string>, method
   const name = declared[declared.length - 1];
   if (declared.length < 2 || !NAME.test(name!)) return null;
   const words = declared.slice(0, -1);
-  // F# passes a `ref` by its address, which no value's type says.
-  const type = modifiers.has('ref') ? { kind: 'compound' as const } : typeOf(words, own, methods);
+  // F# passes a `ref` and an `in` by its address, which no value's type says.
+  const type = modifiers.has('ref') || modifiers.has('in') ? { kind: 'compound' as const } : typeOf(words, own, methods);
   return {
     name: plain(name!),
     ...(type ? { type, written: words.map((t) => KEYWORD_TYPES[t] ?? t).join('') } : {}),
@@ -166,9 +166,9 @@ export interface CsharpDeclaration {
   name: string;
 }
 
-/** The type parameters a C# type declares: `T` and `U` of `class Pair<T, U>`. */
-export function csharpTypeParameters(type: CsharpDeclaration): string[] {
-  return headerOf(type.text, type.at, type.name)?.typeParameters ?? [];
+/** The type parameters a C# type or method declares: `T` and `U` of `class Pair<T, U>`. */
+export function csharpTypeParameters(declaration: CsharpDeclaration): string[] {
+  return headerOf(declaration.text, declaration.at, declaration.name)?.typeParameters ?? [];
 }
 
 /** The parameters the C# method `method` declares; `own` are the type parameters of the types around it. Undefined where its header does not read as one. */
