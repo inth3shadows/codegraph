@@ -26,11 +26,8 @@
  * A same-named function in a namespace none of that reaches — `map`, `bind`,
  * `format` — is never what the name means.
  *
- * Another .NET language names an F# declaration as .NET sees it
- * (`fsharpDotnetDeclaration`): a module is a static class, a namespace a
- * namespace. Which declaration a C# or Razor name means is C#'s lookup to
- * decide (./dotnet-lookup), over C#'s declarations and these together; no
- * name of another language is matched to an F# declaration here.
+ * No name of another language, C# and Razor included, is matched to an F#
+ * declaration.
  */
 
 import * as fs from 'fs';
@@ -186,9 +183,6 @@ interface FileNodeIndex {
   byQualifiedName: Map<string, Node[]>;
   /** Per container (`containerOfNode`), its `let` and type declarations in source order, with the latest one not joined by `and` at or before each. */
   groups?: Map<string, { declarations: Node[]; heads: (Node | null)[] }>;
-  /** Whether the file compiles its top level into a module of its own (`hasImplicitModule`). */
-  implicitModule?: boolean;
-  fileNode?: Node | null;
 }
 
 const FILE_NODE_INDEXES = new WeakMap<readonly Node[], FileNodeIndex>();
@@ -383,29 +377,6 @@ export function isFsharpCandidateReachable(ref: FsharpRefScope, candidate: Fshar
   // anything else only through an enclosing scope or an opened one.
   if (isMember) return (candidate.classLet === true && sameFile && isPathPrefix(c, ref.container)) || (candidate.isStatic === true && openTypes.has(c));
   return openTypes.has(c) || candidate.holders.some((h) => opens.has(h) || isPathPrefix(h, ref.module ?? ref.container));
-}
-
-/**
- * An F# declaration as .NET sees it, which is what another .NET language
- * writes: the namespace it is in; the module or type that holds it, where an
- * F# module is a static class; its metadata name — `<M>Module` for a module
- * beside a type of its name or one carrying
- * `[<CompilationRepresentation(ModuleSuffix)>]`, a `[<CompiledName>]`,
- * `New<Case>` for a union case with fields — without the type-parameter count
- * a generic type's metadata name ends in (``Wrapped`1``); and whether it is
- * static, as a module and everything it holds are.
- */
-export interface DotnetDeclaration {
-  /** The namespace it is declared in, `''` for the global one. */
-  namespace: string;
-  /** The module or type that holds it; null for one declared directly in a namespace. A file stands for the module its top level compiles into. */
-  owner: Node | null;
-  name: string;
-  /** A type or a module, rather than a member of one. */
-  isType: boolean;
-  /** The type parameters .NET gives a type — a unit of measure is none; null for a member, and where the index does not say. */
-  typeParameters: number | null;
-  isStatic: boolean;
 }
 
 interface FileScope {
@@ -904,260 +875,14 @@ function isAttribute(name: string, attribute: string): boolean {
   return simple === attribute || simple === `${attribute}Attribute`;
 }
 
-/** A metadata name without the type-parameter count a generic type's ends in: ``Wrapped`1`` is `Wrapped`. */
-function withoutTypeParameterCount(metadataName: string): string {
-  const tick = metadataName.lastIndexOf('`');
-  if (tick <= 0 || tick === metadataName.length - 1) return metadataName;
-  for (let i = tick + 1; i < metadataName.length; i++) {
-    const c = metadataName.charCodeAt(i);
-    if (c < 48 || c > 57) return metadataName;
-  }
-  return metadataName.slice(0, tick);
-}
-
-/** The name a `[<CompiledName>]` gives a declaration, as another language writes it. */
-function compiledNameOf(node: Node): string | null {
-  for (const d of node.decorators ?? []) {
-    const { name, args } = attributeOf(d);
-    if (isAttribute(name, 'CompiledName') && args.length > 0) return withoutTypeParameterCount(args[0]!);
-  }
-  return null;
-}
-
-/** The kinds of F# declaration an assembly can show another. */
-const DOTNET_KINDS: ReadonlySet<string> = new Set([
-  'module', 'class', 'struct', 'interface', 'union', 'enum',
-  'function', 'method', 'property', 'field', 'variable', 'constant', 'enum_member',
-]);
-
-/** The name .NET gives an F# declaration (see `DotnetDeclaration`). */
-function dotnetNameOf(node: Node, nodesInFile: readonly Node[]): string {
-  const given = compiledNameOf(node) ?? unionCaseDotnetName(node, nodesInFile);
-  if (given !== null) return given;
-  if (node.kind !== 'module') return node.name;
-  // `module A.B.C` at the top of a file is module `C` of namespace `A.B`.
-  const own = node.qualifiedName.includes('::') ? node.name : lastSegmentOf(node.name);
-  return hasModuleSuffix(node, nodesInFile) ? `${own}Module` : own;
-}
-
-/**
- * Whether an F# file compiles its top level into a module named after the
- * file: it declares something outside any namespace or module. A script is no
- * part of an assembly.
- */
-function hasImplicitModule(filePath: string, nodesInFile: readonly Node[]): boolean {
-  if (/\.fsx$/i.test(filePath)) return false;
-  const index = fileNodeIndex(nodesInFile);
-  return (index.implicitModule ??= nodesInFile.some((n) => DOTNET_KINDS.has(n.kind) && n.kind !== 'module' && !n.qualifiedName.includes('::')));
-}
-
-/** The file node among a file's nodes. */
-function fileNodeOf(nodesInFile: readonly Node[]): Node | null {
-  const index = fileNodeIndex(nodesInFile);
-  if (index.fileNode === undefined) index.fileNode = nodesInFile.find((n) => n.kind === 'file') ?? null;
-  return index.fileNode;
-}
-
-const DOTNET_DECLARATIONS = new WeakMap<ResolutionContext, Map<string, DotnetDeclaration | null>>();
-
-/**
- * F# declaration `node` as .NET sees it (see `DotnetDeclaration`); null for
- * what no other assembly can name: what F# erases (a type abbreviation) or
- * compiles under another type (a type extension), what a signature file leaves
- * out, what is `private` or `internal`, and the top of a script.
- */
-export function fsharpDotnetDeclaration(node: Node, context: ResolutionContext): DotnetDeclaration | null {
-  let perContext = DOTNET_DECLARATIONS.get(context);
-  if (!perContext) DOTNET_DECLARATIONS.set(context, (perContext = new Map()));
-  const cached = perContext.get(node.id);
-  if (cached !== undefined) return cached;
-  const declaration = readDotnetDeclaration(node, context);
-  perContext.set(node.id, declaration);
-  return declaration;
-}
-
-function readDotnetDeclaration(node: Node, context: ResolutionContext): DotnetDeclaration | null {
-  if (node.language !== 'fsharp') return null;
-  const nodes = context.getNodesInFile(node.filePath);
-  if (node.kind === 'file') {
-    return hasImplicitModule(node.filePath, nodes)
-      ? { namespace: '', owner: null, name: implicitModule(node.filePath), isType: true, typeParameters: 0, isStatic: true }
-      : null;
-  }
-  if (!DOTNET_KINDS.has(node.kind) || isTypeExtension(node) || isNameless(node, undefined, context)) return null;
-  if (isHiddenBySignature(node, context) || isAssemblyInternal(node, context)) return null;
-  const segments = node.qualifiedName.split('::').slice(0, -1);
-  const namespace: string[] = [];
-  let owner: Node | null = null;
-  if (segments.length === 0) {
-    if (node.kind === 'module') namespace.push(...node.name.split('.').slice(0, -1));
-    else {
-      // Outside any namespace or module: in the module the file's top level compiles into.
-      owner = hasImplicitModule(node.filePath, nodes) ? fileNodeOf(nodes) : null;
-      if (!owner) return null;
-    }
-  }
-  let qualified = '';
-  for (const segment of segments) {
-    qualified = qualified === '' ? segment : `${qualified}::${segment}`;
-    // A type and a module of one name share a qualified name: the one around the declaration is meant.
-    const around = nodesNamedIn(nodes, qualified).filter((n) => n.id !== node.id && containsLine(n, node.startLine));
-    const scope = around.find((n) => n.kind === 'namespace' || n.kind === 'module') ?? around[0];
-    if (!scope) return null;
-    if (scope.kind === 'namespace') {
-      if (segment !== GLOBAL_NAMESPACE) namespace.push(...segment.split('.'));
-    } else if (scope.kind === 'module') {
-      // `module A.B.C` at the top of a file is module `C` of namespace `A.B`.
-      if (owner === null) namespace.push(...segment.split('.').slice(0, -1));
-      owner = scope;
-    } else if (isTypeExtension(scope)) {
-      // What an extension in the type's own file adds is the type's; what one elsewhere adds, no other language can name.
-      const extended = nodesNamedIn(nodes, qualified).find((n) => TYPE_DEFINITION_KINDS.has(n.kind) && !isTypeExtension(n));
-      if (!extended) return null;
-      owner = extended;
-    } else {
-      owner = scope;
-    }
-  }
-  // What holds it must itself be nameable.
-  if (owner && owner.kind !== 'file' && !fsharpDotnetDeclaration(owner, context)) return null;
-  const isType = TYPE_KINDS.has(node.kind);
-  return {
-    namespace: namespace.join('.'),
-    owner,
-    name: dotnetNameOf(node, nodes),
-    isType,
-    typeParameters: !isType ? null : node.kind === 'module' ? 0 : (factsOf(node.filePath, context).typeParameters.get(node.id) ?? null),
-    isStatic: node.kind === 'module' || (!isType && (!MEMBER_KINDS.has(node.kind) || node.isStatic === true)),
-  };
-}
-
-interface DotnetNames {
-  /** Every name .NET gives an F# declaration, and every part of an F# namespace's path. */
-  names: Set<string>;
-  /** The declarations .NET names otherwise than F# does, by that name. */
-  renamed: Map<string, Node[]>;
-  /** The namespaces F# declares and those around them, by dotted path. */
-  namespaces: Set<string>;
-  /** The `namespace` declarations of each path. */
-  namespaceNodes: Map<string, Node[]>;
-  /** The files that declare something in each namespace of `namespaces`, or in one inside it. */
-  namespaceFiles: Map<string, Set<string>>;
-}
-
-const DOTNET_NAMES = new WeakMap<ResolutionContext, DotnetNames>();
-
-function dotnetNames(context: ResolutionContext): DotnetNames {
-  let index = DOTNET_NAMES.get(context);
-  if (index) return index;
-  index = { names: new Set(), renamed: new Map(), namespaces: new Set(), namespaceNodes: new Map(), namespaceFiles: new Map() };
-  const addNamespace = (path: string, file: string): void => {
-    for (const prefix of scopePrefixes(path)) {
-      if (prefix === '') continue;
-      index!.namespaces.add(prefix);
-      let files = index!.namespaceFiles.get(prefix);
-      if (!files) index!.namespaceFiles.set(prefix, (files = new Set()));
-      files.add(file);
-    }
-    for (const part of path.split('.')) if (part !== '') index!.names.add(part);
-  };
-  for (const file of fsharpFiles(context)) {
-    const nodes = context.getNodesInFile(file).filter((n) => n.language === 'fsharp');
-    const implicit = hasImplicitModule(file, nodes);
-    for (const n of nodes) {
-      if (n.kind === 'namespace') {
-        if (n.name === GLOBAL_NAMESPACE) continue;
-        addNamespace(n.name, file);
-        index.namespaceNodes.set(n.name, [...(index.namespaceNodes.get(n.name) ?? []), n]);
-        continue;
-      }
-      if (n.kind === 'module' && !n.qualifiedName.includes('::')) addNamespace(parentPath(n.name), file);
-      const name = n.kind === 'file' ? (implicit ? implicitModule(file) : null) : DOTNET_KINDS.has(n.kind) ? dotnetNameOf(n, nodes) : null;
-      if (name === null) continue;
-      index.names.add(name);
-      if (name !== n.name) index.renamed.set(name, [...(index.renamed.get(name) ?? []), n]);
-    }
-  }
-  DOTNET_NAMES.set(context, index);
-  return index;
-}
-
-/** Whether `name` is one .NET gives some F# declaration, or a part of an F# namespace's path. */
-export function isFsharpDotnetName(name: string, context: ResolutionContext): boolean {
-  return dotnetNames(context).names.has(name);
-}
-
-/** Every name .NET gives an F# declaration, and every part of an F# namespace's path: what a C# or Razor name must be to mean F#. */
-export function fsharpDotnetNameList(context: ResolutionContext): string[] {
-  return [...dotnetNames(context).names];
-}
-
-/** The F# declarations another assembly names `name`. */
-export function fsharpDeclarationsNamed(name: string, context: ResolutionContext): Node[] {
-  const written = context.getNodesByName(name).filter((n) => n.language === 'fsharp');
-  return [...written, ...(dotnetNames(context).renamed.get(name) ?? [])].filter((n) => fsharpDotnetDeclaration(n, context)?.name === name);
-}
-
-/** The namespaces F# declares and those around them, by dotted path. */
-export function fsharpNamespaces(context: ResolutionContext): ReadonlySet<string> {
-  return dotnetNames(context).namespaces;
-}
-
-/** The F# files that declare something in namespace `path` or in one inside it. */
-export function fsharpNamespaceFiles(path: string, context: ResolutionContext): ReadonlySet<string> {
-  return dotnetNames(context).namespaceFiles.get(path) ?? new Set();
-}
-
-/** The F# declarations of namespace `path`, in the order of their files. */
-export function fsharpNamespaceNodes(path: string, context: ResolutionContext): Node[] {
-  return [...(dotnetNames(context).namespaceNodes.get(path) ?? [])].sort((a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : a.startLine - b.startLine));
-}
-
-/** The project types a read or a call of F# declaration `value` gives, as F# reads its declared type where it is written. */
-export function fsharpResultTypes(value: Node, context: ResolutionContext): Node[] {
-  return resultTypes(value, context, 0);
-}
-
-/**
- * A union case as .NET sees it: a case with fields is built by the union type's
- * static method `New<Case>` (`Shape.NewCircle(r)`), a case without one is the
- * static property of its own name (`Shape.Empty`). Null for anything else.
- */
-function unionCaseDotnetName(candidate: Node, nodesInFile: readonly Node[]): string | null {
-  if (candidate.kind !== 'enum_member') return null;
-  const owner = candidate.qualifiedName.slice(0, candidate.qualifiedName.lastIndexOf('::'));
-  if (!nodesNamedIn(nodesInFile, owner).some((n) => n.kind === 'union')) return null;
-  return candidate.signature ? `New${candidate.name}` : candidate.name;
-}
-
-/**
- * Whether .NET names F# module `module` `<M>Module`: it carries
- * `[<CompilationRepresentation(ModuleSuffix)>]`, or a type of the same name is
- * declared beside it, which since F# 4.1 adds the suffix on its own.
- */
-function hasModuleSuffix(module: Node, nodesInFile: readonly Node[]): boolean {
-  return module.decorators?.some((d) => {
-    const { name, args } = attributeOf(d);
-    return isAttribute(name, 'CompilationRepresentation') && args.some((a) => lastSegmentOf(a) === 'ModuleSuffix');
-  }) === true ||
-    nodesNamedIn(nodesInFile, module.qualifiedName).some((n) => TYPE_DEFINITION_KINDS.has(n.kind));
-}
-
-function containsLine(node: Node, line: number): boolean {
-  return node.startLine <= line && (node.endLine ?? node.startLine) >= line;
-}
-
 const CANDIDATE_SCOPES = new WeakMap<ResolutionContext, Map<string, FsharpCandidateScope>>();
 
 /** Forget what was read from files and candidates; called when the resolver drops its caches after a sync. */
 export function clearFsharpScopeCaches(context: ResolutionContext): void {
-  DOTNET_DECLARATIONS.delete(context);
   EXTENSIONS.delete(context);
   COMPILE_ORDERS.delete(context);
   SIGNATURES.delete(context);
   DECLARED_SCOPES.delete(context);
-  DOTNET_NAMES.delete(context);
-  ASSEMBLY_INTERNAL.delete(context);
   NODE_SCOPES.delete(context);
   PRIVATE_SCOPES.delete(context);
   FSHARP_FILES.delete(context);
@@ -1191,26 +916,6 @@ function scopeOfCandidate(candidate: Node, context: ResolutionContext): FsharpCa
   return scope;
 }
 
-/**
- * Whether F# compiles `candidate` so that no other assembly sees it: it, or a
- * module or type around it, is `private` or `internal` (F# emits `private` as
- * `internal`), or it is a class's `let`. A C# project is always
- * another assembly than the F# one.
- */
-function isAssemblyInternal(candidate: Node, context: ResolutionContext): boolean {
-  let perContext = ASSEMBLY_INTERNAL.get(context);
-  if (!perContext) ASSEMBLY_INTERNAL.set(context, (perContext = new Map()));
-  const cached = perContext.get(candidate.id);
-  if (cached !== undefined) return cached;
-  const closed = (n: Node): boolean => n.visibility === 'private' || n.visibility === 'internal';
-  const internal = closed(candidate) || candidate.decorators?.[0] === 'let' ||
-    possibleHoldersOf(candidate, context.getNodesInFile(candidate.filePath)).some((n) =>
-      n.id !== candidate.id && closed(n) && TYPE_KINDS.has(n.kind) && containsPosition(n, candidate.startLine, candidate.startColumn));
-  perContext.set(candidate.id, internal);
-  return internal;
-}
-
-const ASSEMBLY_INTERNAL = new WeakMap<ResolutionContext, Map<string, boolean>>();
 
 /**
  * The line from which what the path `path` holds is in scope by its bare name
@@ -1957,14 +1662,6 @@ function signatureSpelling(name: string): string {
   return name.replace(/^``([\s\S]*)``$/, '$1').replace(/^\((.*)\)$/, (_, op: string) => `(${op.replace(/\s+/g, '')})`);
 }
 
-/** The names the declarations of F# file `filePath` have, F#'s and the ones .NET gives them (`[<CompiledName>]`, `New<Case>`, `<M>Module`). */
-export function fsharpNamesIn(filePath: string, nodesInFile: readonly Node[]): string[] {
-  const names = new Set<string>();
-  if (hasImplicitModule(filePath, nodesInFile)) names.add(implicitModule(filePath));
-  for (const n of nodesInFile) if (DOTNET_KINDS.has(n.kind)) names.add(n.name).add(dotnetNameOf(n, nodesInFile));
-  return [...names];
-}
-
 /**
  * Whether no name written in `from` reaches `candidate` as the index holds it:
  * a member of an `interface I with`, which only `I` leads to, or — from another
@@ -1988,8 +1685,7 @@ function opensExternalNamespace(ref: FsharpRefScope, context: ResolutionContext)
 /**
  * Is `candidate` something `ref` can mean? For an F# name, by F#'s scope
  * rules. A name of another language never means an F# declaration by its name
- * alone — what a C# or Razor name means in F# is C#'s lookup to say
- * (./dotnet-lookup) — but a file is a file to any language.
+ * alone, but a file is a file to any language.
  */
 export function isFsharpCandidateInScope(candidate: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (ref.language !== 'fsharp') return candidate.language !== 'fsharp' || candidate.kind === 'file';

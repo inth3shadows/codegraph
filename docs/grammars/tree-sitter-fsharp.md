@@ -120,6 +120,8 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
 
 ## Known limits of F# name resolution
 
+- **C# and Razor names link to no F# declaration.** F# names reach C#, but in a project that mixes
+  them, `codegraph callers` on F# code lists no C# or Razor callers.
 - **An `open` of a namespace outside the project hides C# types declared in no namespace.** After
   `open Vendor.Tools`, a bare `List` may be the vendor's, so it links nothing, even when the project
   has a global C# `List`. Writing `global.List` links it.
@@ -146,9 +148,7 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
   of them may link to a case of the same name in another type.
 - **A sync re-resolves the project's F# when a declaration moves.** Editing what an F# or C# file
   declares (a name, type, attribute, parameter, base type or `open`) re-opens every F# reference.
-  An edit inside a body re-opens nothing outside its file. In a project with F#, the same edit to a
-  C# or Razor file, and any edit to an `_Imports.razor`, also re-opens the C# and Razor references
-  written with a name F# declares.
+  An edit inside a body re-opens nothing outside its file.
 
 ## Checking the links against the F# compiler
 

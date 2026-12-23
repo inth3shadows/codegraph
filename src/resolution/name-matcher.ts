@@ -33,7 +33,6 @@ import { isMinifiedContent } from '../extraction/generated-detection';
 import { readCrystalTypeRecord } from '../extraction/crystal-type-record';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { isFsharpCandidateInScope, clearFsharpScopeCaches } from './fsharp-scope';
-import { clearDotnetLookupCaches } from './dotnet-lookup';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesNamedIn, nodesAroundLineIn } from './nodes-around';
@@ -221,7 +220,7 @@ const CODE_FAMILY: Record<string, string> = {
   // script's `build` or `install` must not bind to a Python or Go `build()`.
   bash: 'bash',
   // F# is .NET code, so it shares C#'s boundary here; it is in no name pool above, because what a
-  // C# or Razor name means in F# is C#'s lookup to say (dotnet-lookup), never a name match.
+  // C# or Razor name means in F# is never told by a name match.
   fsharp: 'dotnet',
   // So is a Tcl command name: a proc, a builtin or an extension's command,
   // never a Python `build()` or a Ruby `helper` (#3568).
@@ -26248,7 +26247,6 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   SWIFT_HIERARCHIES.delete(context);
   KOTLIN_FILE_SCOPES.delete(context);
   clearFsharpScopeCaches(context);
-  clearDotnetLookupCaches(context);
   RUBY_ANCESTRY.delete(context);
   PHP_TYPE_METHODS.delete(context);
   PHP_ANCESTRIES.delete(context);

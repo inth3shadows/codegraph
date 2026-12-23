@@ -826,46 +826,12 @@ namespace Near.Web
     return project.getOutgoingEdgesFrom([id]).filter((e) => e.kind === kind).map((e) => project.getNode(e.target)!.qualifiedName);
   };
 
-  it('links a C# call through the module, its full path, an alias and `using static`', () => {
-    expect(edgesOf('Web/Controller.cs', 'ViaModule', 'calls')).toEqual(['Shop.Domain::Pricing::discount']);
-    expect(edgesOf('Web/Controller.cs', 'ViaPath', 'calls')).toEqual(['Shop.Domain::Pricing::discount']);
-    expect(edgesOf('Web/Controller.cs', 'ViaAlias', 'calls')).toEqual(['Shop.Domain::Pricing::discount']);
-    expect(edgesOf('Web/Controller.cs', 'ViaStatic', 'calls')).toEqual(['Shop.Domain::Pricing::format']);
-  });
-
-  it('links a C# construction of F# types and a call of a member on the value', () => {
-    expect(edgesOf('Web/Controller.cs', 'Build', 'instantiates').sort()).toEqual(['Shop.Domain::Customer', 'Shop.Domain::Order']);
-    expect(edgesOf('Web/Controller.cs', 'Build', 'calls')).toEqual(['Shop.Domain::Order::Confirm']);
-  });
-
   it('links nothing a C# file does not import: not a bare module function, not another namespace\'s module', () => {
     expect(edgesOf('Web/NoUsing.cs', 'Run', 'calls')).toEqual([]);
   });
 
-  it('names a module as C# compiles it: `OrderModule` beside a type `Order`, and a function by its `[<CompiledName>]`', () => {
-    expect(edgesOf('Store/Web.cs', 'ViaTypeName', 'calls')).toEqual([]);
-    expect(edgesOf('Store/Web.cs', 'ViaModuleClass', 'calls')).toEqual(['Store::Order::create']);
-    expect(edgesOf('Store/Web.cs', 'ViaCompiledName', 'calls')).toEqual(['Store::Prices::discount']);
-    expect(edgesOf('Store/Web.cs', 'ViaFsharpName', 'calls')).toEqual([]);
-  });
-
-  it('links a static member of an F# type under `using static`', () => {
-    expect(edgesOf('Store/Web.cs', 'ViaStaticMember', 'calls')).toEqual(['Store::Order::Create']);
-  });
-
   it('leaves a member on a value to its type: a foreign type\'s value links nothing in F#', () => {
     expect(edgesOf('Store/Web.cs', 'OnForeignValue', 'calls')).toEqual([]);
-  });
-
-  it('takes a type of a namespace around the code before one a using imports, as C# looks names up', () => {
-    // From `namespace Near.Web`, `Invoice` is `Near.Invoice`, found in `Near` before `using Near.Domain;`.
-    expect(edgesOf('Near/Web/Billing.cs', 'Make', 'instantiates')).toEqual(['Near::Invoice']);
-  });
-
-  it('shows the C# callers of an F# function', () => {
-    const discountNode = project.getNodesInFile('Domain/Pricing.fs').find((n) => n.name === 'discount')!;
-    const callers = project.getCallers(discountNode.id).map((c) => c.node.filePath).sort();
-    expect(callers).toEqual(['Web/Controller.cs', 'Web/Controller.cs', 'Web/Controller.cs']);
   });
 });
 
@@ -1153,10 +1119,6 @@ let limit () = Ops.Limit
     expect(project.getOutgoingEdgesFrom([speak.id]).filter((e) => e.kind === 'calls').map((e) => project.getNode(e.target)!.qualifiedName))
       .toEqual(['Calc::Base::Speak']);
   });
-
-  it('links a C# call by a `[<CompiledName>]` no F# name resembles', () => {
-    expect(edgesOf('Web.cs', 'Run', 'calls')).toEqual(['Dom::compute']);
-  });
 });
 
 describe('F# compilation order', () => {
@@ -1267,12 +1229,6 @@ public class Draw
   it('links from another file only what the signature file declares', () => {
     expect(edgesOf('Use.fs', 'a', ['calls'])).toEqual(['Lib::shown']);
     expect(edgesOf('Use.fs', 'b', ['calls'])).toEqual([]);
-  });
-
-  it('links C#\'s `Shape.NewCircle(...)` to the union\'s case, and `Shape.Empty` to the union', () => {
-    expect(edgesOf('Draw.cs', 'Make', ['calls'])).toEqual(['Geo::Shape::Circle']);
-    // A static member read records its type alone in C# (`Color.Red` of a C# enum too): the union type.
-    expect(edgesOf('Draw.cs', 'None', ['calls', 'references'])).toEqual(['Geo::Shape']);
   });
 });
 
@@ -1436,11 +1392,6 @@ namespace Elsewhere { class Report { void Run() { Pricing.ApplyDiscount(1); var 
     expect(edgesOf('App.fs', 'run')).toEqual(['fsharp:global::Util::helper@3']);
   });
 
-  it('lets a C# namesake in a namespace around the code win over F# reached through a using', () => {
-    expect(edgesOf('Web.cs', 'Render', ['calls', 'instantiates']).sort()).toEqual(['csharp:Shop.Web::Customer@1', 'csharp:Shop.Web::Pricing::discount@1']);
-    expect(edgesOf('Other.cs', 'Run', ['calls', 'instantiates']).sort()).toEqual(['fsharp:Shop.Domain::Customer@5', 'fsharp:Shop.Domain::Pricing::discount@4']);
-  });
-
   it('never links C# to what F# keeps inside its assembly: a private module\'s contents, an internal binding', () => {
     expect(edgesOf('Other.cs', 'Closed')).toEqual([]);
   });
@@ -1549,11 +1500,6 @@ namespace Web {
     expect(edgesOf('B.fs', 'cache', ['instantiates'])).toEqual(['instantiates:fsharp:Shop::Cache@2']);
     expect(edgesOf('B.fs', 'tidy', ['calls'])).toEqual(['calls:fsharp:Shop::Helpers::tidy@5']);
     expect(edgesOf('Other.fs', 'tidy', ['calls'])).toEqual([]);
-  });
-
-  it('lets a C# type\'s own member or nested type win over what `using` and `using static` bring from F#', () => {
-    expect(edgesOf('Web.cs', 'Run', ['calls', 'instantiates'], 'Own')).toEqual(['calls:csharp:Web::Own::discount@4', 'instantiates:csharp:Web::Own::Customer@4']);
-    expect(edgesOf('Web.cs', 'Run', ['calls', 'instantiates'], 'Plain')).toEqual(['calls:fsharp:Shop.Domain::Pricing::discount@5', 'instantiates:fsharp:Shop.Domain::Customer@2']);
   });
 });
 
@@ -1684,13 +1630,6 @@ namespace Web {
     return project.getOutgoingEdgesFrom([id]).filter((e) => e.kind === 'calls').map((e) => project.getNode(e.target)!.qualifiedName);
   };
 
-  it('reaches the members it inherits from F#, bare and through `this` and `base`, static ones too', () => {
-    expect(callsOf('MyHandler', 'Bare')).toEqual(['Shop::Handler::Confirm']);
-    expect(callsOf('MyHandler', 'ViaThis')).toEqual(['Shop::Handler::Confirm']);
-    expect(callsOf('MyHandler', 'ViaBase')).toEqual(['Shop::Handler::Confirm']);
-    expect(callsOf('MyHandler', 'Static')).toEqual(['Shop::Handler::Shared']);
-  });
-
   it('lets its own member hide the inherited one', () => {
     expect(callsOf('Own', 'Bare')).toEqual(['Web::Own::Confirm']);
   });
@@ -1818,23 +1757,6 @@ namespace App.Ui
     expect(edgesOf('Get', 'references')).toEqual(['csharp:App.Shared::Result']);
   });
 
-  it('links an F# type written with as many type arguments as it declares', () => {
-    expect(edgesOf('Boxes', 'instantiates')).toEqual(['fsharp:Io.Proxies::Box']);
-    expect(edgesOf('Pairs', 'references')).toEqual(['fsharp:Io.Proxies::Pair']);
-  });
-
-  it('reads the metadata name of a generic type, Wrapped`1, as the name C# writes with one type argument', () => {
-    const id = project.getNodesInFile('App/Ui/Vm.cs').find((n) => n.name === 'Wraps')!.id;
-    const targets = project.getOutgoingEdgesFrom([id]).filter((e) => e.kind === 'references').map((e) => project.getNode(e.target)!)
-      .map((t) => `${t.kind}:${t.qualifiedName}`);
-    expect(targets).toEqual(['union:Io.Proxies::Wrapped']);
-  });
-
-  it('counts no unit-of-measure parameter, which .NET erases, and links no abbreviation, which it erases too', () => {
-    expect(edgesOf('Measures', 'references')).toEqual(['fsharp:Io.Proxies::Measured']);
-    expect(edgesOf('Abbrevs', 'references')).toEqual([]);
-  });
-
   it('guesses no project method for a library type because F# declares a namesake the file cannot see', () => {
     expect(edgesOf('Files', 'calls')).toEqual([]);
     expect(edgesOf('Tasks', 'calls')).toEqual([]);
@@ -1847,198 +1769,6 @@ namespace App.Ui
 
   it('takes a base type written with type arguments as a type declaring as many', () => {
     expect(edgesOf('Group', 'extends')).toEqual([]);
-  });
-
-  it('links an F# interface a C# class lists as a base', () => {
-    expect(edgesOf('DirProxy', 'implements')).toEqual(['fsharp:Io.Proxies::IDirectoryProxy']);
-  });
-
-  it('imports no F# type a using alias is named like: the alias names what it stands for', () => {
-    const imports = project.getNodesInFile('App/Ui/Vm.cs').flatMap((n) => project.getOutgoingEdgesFrom([n.id]))
-      .filter((e) => e.kind === 'imports').map((e) => project.getNode(e.target)!)
-      .filter((t) => t.language === 'fsharp').map((t) => t.qualifiedName).sort();
-    expect(imports).toEqual(['Io.Proxies']);
-  });
-
-  it('links a member of the F# type C# reads a value to have', () => {
-    expect(edgesOf('Proxy', 'calls')).toEqual(['fsharp:Io.Proxies::IDirectoryProxy::Exists']);
-  });
-});
-
-describe('C# and Razor names are read as written: the whole path, the type arguments, the directives', () => {
-  let dir = '';
-  let project: CodeGraph;
-
-  beforeAll(async () => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-dotnet-written-'));
-    const files: Record<string, string> = {
-      'Lib/Lib.fsproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="Model.fs" /><Compile Include="Build.fs" /></ItemGroup></Project>\n',
-      'Lib/Model.fs': `namespace Shop.Model
-
-type Color =
-    | Red
-    | Green
-
-type ImageAlbum() =
-    member _.Count = 0
-
-type VersionedIO<'a> =
-    | Fresh of 'a
-    | Stale of 'a * int
-
-type Customer = { Name: string }
-
-module Pricing =
-    let discount (rate: decimal) price = price * (1m - rate)
-`,
-      'Lib/Build.fs': `namespace Shop.Build
-
-type BuildInfo() =
-    static member Version = "1"
-    member _.Stamp() = 0
-
-type Grid<'T>() =
-    member _.Rows = 0
-`,
-      'Lib/Top.fs': `namespace global
-
-type Gt() =
-    member _.Id = 0
-`,
-      'App/App.csproj': '<Project Sdk="Microsoft.NET.Sdk.Razor"><PropertyGroup><RootNamespace>Shop.App</RootNamespace></PropertyGroup><ItemGroup><Using Include="Shop.Build" /><ProjectReference Include="..\\Lib\\Lib.fsproj" /></ItemGroup></Project>\n',
-      'App/Paint.cs': `using System.Collections.Immutable;
-using Shop.Model;
-using ImageAlbum = System.Collections.Immutable.ImmutableList<Shop.Model.Customer>;
-using Versions = Shop.Model.VersionedIO<int>;
-using M = Shop.Model;
-
-namespace Shop.App
-{
-    public class Paint
-    {
-        public object Qualified(System.Drawing.Color c) { return c; }
-        public object Bare(Color c) { return c; }
-        public object Aliased(ImageAlbum a) { return a; }
-        public object Generic(VersionedIO<int> v) { return v; }
-        public object Unwritten(VersionedIO v) { return v; }
-        public object ViaAlias(Versions v) { return v; }
-        public object ViaNamespaceAlias(decimal p) { return M.Pricing.discount(0.1m, p); }
-        public object AroundTheCode(decimal p) { return Model.Pricing.discount(0.1m, p); }
-        public object Global() { return new Gt(); }
-        public object GlobalQualified() { return new global::Shop.Model.ImageAlbum(); }
-        public object FromProjectUsing() { return new BuildInfo().Stamp(); }
-    }
-}
-`,
-      'App/Views/Card.cs': 'namespace Shop.Model.Views { public class Card { } }\n',
-      'Other/Far.cs': `using Shop;
-
-namespace Elsewhere
-{
-    public class Far
-    {
-        public object NotThroughAUsing(decimal p) { return Model.Pricing.discount(0.1m, p); }
-    }
-}
-`,
-      'App/_Imports.razor': '@using Shop.Model\n',
-      'App/Pages/Info.razor': `@page "/info"
-@inject BuildInfo Build
-
-<h1>@Build.Stamp()</h1>
-<Grid TItem="Customer" />
-
-@code {
-    private Color shade = Color.Red;
-    private int Stamp() { return Build.Stamp(); }
-}
-`,
-      'App/Pages/Plain.razor': `<p>plain</p>
-
-@code {
-    private System.Drawing.Color shade;
-    private BuildInfo info = new BuildInfo();
-}
-`,
-    };
-    for (const [rel, content] of Object.entries(files)) {
-      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
-      fs.writeFileSync(path.join(dir, rel), content);
-    }
-    project = await CodeGraph.init(dir, { index: true });
-  });
-
-  afterAll(() => {
-    project?.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  const fsharpTargets = (file: string, name: string | null, kind: string): string[] =>
-    project.getNodesInFile(file).filter((n) => name === null || n.name === name)
-      .flatMap((n) => project.getOutgoingEdgesFrom([n.id])).filter((e) => e.kind === kind)
-      .map((e) => project.getNode(e.target)!).filter((t) => t.language === 'fsharp')
-      .map((t) => `${t.kind}:${t.qualifiedName}`).sort();
-
-  it('reads a path from its first name: `System.Drawing.Color` is no project type named Color', () => {
-    expect(fsharpTargets('App/Paint.cs', 'Qualified', 'references')).toEqual([]);
-    expect(fsharpTargets('App/Paint.cs', 'Bare', 'references')).toEqual(['union:Shop.Model::Color']);
-  });
-
-  it('reads an alias as what it stands for, type arguments and all', () => {
-    expect(fsharpTargets('App/Paint.cs', 'Aliased', 'references')).toEqual([]);
-    expect(fsharpTargets('App/Paint.cs', 'ViaAlias', 'references')).toEqual(['union:Shop.Model::VersionedIO']);
-    expect(fsharpTargets('App/Paint.cs', 'ViaNamespaceAlias', 'calls')).toEqual(['function:Shop.Model::Pricing::discount']);
-  });
-
-  it('links a generic union written with as many type arguments as it declares, and with no other count', () => {
-    expect(fsharpTargets('App/Paint.cs', 'Generic', 'references')).toEqual(['union:Shop.Model::VersionedIO']);
-    expect(fsharpTargets('App/Paint.cs', 'Unwritten', 'references')).toEqual([]);
-  });
-
-  it('looks a path up in each namespace around the code, and through no using of a namespace above it', () => {
-    expect(fsharpTargets('App/Paint.cs', 'AroundTheCode', 'calls')).toEqual(['function:Shop.Model::Pricing::discount']);
-    expect(fsharpTargets('Other/Far.cs', 'NotThroughAUsing', 'calls')).toEqual([]);
-  });
-
-  it('reaches the global namespace from anywhere, bare and through `global::`', () => {
-    expect(fsharpTargets('App/Paint.cs', 'Global', 'instantiates')).toEqual(['class:global::Gt']);
-    expect(fsharpTargets('App/Paint.cs', 'GlobalQualified', 'instantiates')).toEqual(['class:Shop.Model::ImageAlbum']);
-  });
-
-  it('imports the F# namespace a using names, where C# declares only namespaces inside it', () => {
-    const imports = project.getNodesInFile('App/Paint.cs').flatMap((n) => project.getOutgoingEdgesFrom([n.id]))
-      .filter((e) => e.kind === 'imports').map((e) => project.getNode(e.target)!)
-      .map((t) => `${t.language}:${t.kind}:${t.qualifiedName}`).sort();
-    expect(imports).toContain('fsharp:namespace:Shop.Model');
-  });
-
-  it('takes a project file\'s `<Using>` items as usings of every file of the project', () => {
-    expect(fsharpTargets('App/Paint.cs', 'FromProjectUsing', 'instantiates')).toEqual(['class:Shop.Build::BuildInfo']);
-    expect(fsharpTargets('App/Paint.cs', 'FromProjectUsing', 'calls')).toEqual(['method:Shop.Build::BuildInfo::Stamp']);
-  });
-
-  it('links what a Razor file names in its directives, tags and code, through its own and `_Imports.razor`\'s usings', () => {
-    const all = [...new Set(['references', 'calls', 'instantiates', 'type_of'].flatMap((kind) => fsharpTargets('App/Pages/Info.razor', null, kind)))].sort();
-    expect(all).toEqual([
-      'class:Shop.Build::BuildInfo',
-      'class:Shop.Build::Grid',
-      'class:Shop.Model::Customer',
-      'method:Shop.Build::BuildInfo::Stamp',
-      'union:Shop.Model::Color',
-    ]);
-  });
-
-  it('links no F# type a Razor file writes a library path for', () => {
-    const all = [...new Set(['references', 'calls', 'instantiates', 'type_of'].flatMap((kind) => fsharpTargets('App/Pages/Plain.razor', null, kind)))].sort();
-    expect(all).toEqual(['class:Shop.Build::BuildInfo']);
-  });
-
-  it('looks a name up the same way after a sync: a new C# file, and a using an edit adds', async () => {
-    fs.writeFileSync(path.join(dir, 'App/Later.cs'), 'namespace Shop.App { public class Later { public object Make() { return new Shop.Model.ImageAlbum(); } } }\n');
-    fs.writeFileSync(path.join(dir, 'Other/Far.cs'), 'using Shop.Model;\nnamespace Elsewhere { public class Far { public object NotThroughAUsing(decimal p) { return Pricing.discount(0.1m, p); } } }\n');
-    await project.sync();
-    expect(fsharpTargets('App/Later.cs', 'Make', 'instantiates')).toEqual(['class:Shop.Model::ImageAlbum']);
-    expect(fsharpTargets('Other/Far.cs', 'NotThroughAUsing', 'calls')).toEqual(['function:Shop.Model::Pricing::discount']);
   });
 });
 
@@ -2094,37 +1824,9 @@ namespace Shop.App
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  const fsharpTargets = (file: string, name: string | null, kind: string): string[] =>
-    project.getNodesInFile(file).filter((n) => name === null || n.name === name)
-      .flatMap((n) => project.getOutgoingEdgesFrom([n.id])).filter((e) => e.kind === kind)
-      .map((e) => project.getNode(e.target)!).filter((t) => t.language === 'fsharp')
-      .map((t) => `${t.kind}:${t.qualifiedName}`).sort();
-
-  it('links an F# type of a project the C# project references, directly or through another project', () => {
-    expect(fsharpTargets('Cs/App/Use.cs', 'Direct', 'instantiates')).toEqual(['class:Shop.A::Order']);
-    expect(fsharpTargets('Cs/App/Use.cs', 'Transitive', 'instantiates')).toEqual(['class:Shop.C::Invoice']);
-  });
-
-  it('links nothing of an F# project the C# project does not reference, a file it compiles from elsewhere included', () => {
-    expect(fsharpTargets('Cs/App/Use.cs', 'Unreferenced', 'calls')).toEqual([]);
-    expect(fsharpTargets('Cs/App/Use.cs', 'LinkedFile', 'instantiates')).toEqual([]);
-    expect(fsharpTargets('Cs/App/Use.cs', null, 'imports')).toEqual(['namespace:Shop.A', 'namespace:Shop.C']);
-  });
-
   it('links a using of a namespace C# declares to C#\'s, however near an F# declaration of it is', () => {
     const imports = project.getNodesInFile('Cs/App/UsesMixed.cs').flatMap((n) => project.getOutgoingEdgesFrom([n.id]))
       .filter((e) => e.kind === 'imports').map((e) => project.getNode(e.target)!).map((t) => `${t.language}:${t.qualifiedName}`);
     expect(imports).toEqual(['csharp:Shop.Mixed']);
-  });
-
-  it('lets C# that no project compiles see every F# declaration', () => {
-    expect(fsharpTargets('Loose/Free.cs', 'Any', 'instantiates')).toEqual(['class:Shop.Linked::Note']);
-  });
-
-  it('looks again after a sync when a project file gains a reference', async () => {
-    fs.writeFileSync(path.join(dir, 'Cs/App/App.csproj'), appProject(['..\\..\\Fs\\LibA\\LibA.fsproj', '..\\Mid\\Mid.csproj', '..\\..\\Fs\\LibB\\LibB.fsproj']));
-    await project.sync();
-    expect(fsharpTargets('Cs/App/Use.cs', 'Unreferenced', 'calls')).toEqual(['function:global::Task::FromResult']);
-    expect(fsharpTargets('Cs/App/Use.cs', 'LinkedFile', 'instantiates')).toEqual(['class:Shop.Linked::Note']);
   });
 });

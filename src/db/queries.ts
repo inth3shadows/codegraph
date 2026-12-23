@@ -5842,8 +5842,7 @@ export class QueryBuilder {
     language: Language,
     targetFiles: string[],
     sourceDirs: string[],
-    importNodeSegments: string[] = [],
-    targetNodeIds: string[] = []
+    importNodeSegments: string[] = []
   ): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
     // Collect candidate edge ids through narrow indexed lookups, then load
     // the full rows edge-first (CROSS JOIN pins the join order; left to
@@ -5888,8 +5887,6 @@ export class QueryBuilder {
         .all(language) as Array<{ id: string; name: string }>;
       idsWhere('target', nodes.filter((n) => n.name.split('.').some((seg) => wanted.has(seg))).map((n) => n.id));
     }
-    // Edges into these nodes, wherever they are declared.
-    if (targetNodeIds.length > 0) idsWhere('target', targetNodeIds);
     return this.loadResolutionEdges(language, [...candidates]);
   }
 
@@ -6022,35 +6019,6 @@ export class QueryBuilder {
         const chunk = ids.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
         changed += this.db
           .prepare(`UPDATE unresolved_refs SET status = 'pending' WHERE id IN (${chunk.map(() => '?').join(',')})`)
-          .run(...chunk).changes;
-      }
-    })();
-    return changed;
-  }
-
-  /** Return a language's parked refs written in `files` whose written name `matches` to the pending set. */
-  requeueFailedReferencesWritten(language: Language, files: ReadonlySet<string>, matches: (name: string) => boolean): number {
-    const rows = this.db
-      .prepare("SELECT id, reference_name, file_path FROM unresolved_refs WHERE status = 'failed' AND language = ?")
-      .all(language) as Array<{ id: number; reference_name: string; file_path: string }>;
-    const requeue = this.db.prepare("UPDATE unresolved_refs SET status = 'pending' WHERE id = ?");
-    let changed = 0;
-    this.db.transaction(() => {
-      for (const r of rows) {
-        if (files.has(r.file_path) && matches(r.reference_name)) changed += requeue.run(r.id).changes;
-      }
-    })();
-    return changed;
-  }
-
-  /** Return every parked (status='failed') ref written in `files` to the pending set. */
-  requeueFailedReferencesOfFiles(files: string[]): number {
-    let changed = 0;
-    this.db.transaction(() => {
-      for (let i = 0; i < files.length; i += SQLITE_PARAM_CHUNK_SIZE) {
-        const chunk = files.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
-        changed += this.db
-          .prepare(`UPDATE unresolved_refs SET status = 'pending' WHERE status = 'failed' AND file_path IN (${chunk.map(() => '?').join(',')})`)
           .run(...chunk).changes;
       }
     })();

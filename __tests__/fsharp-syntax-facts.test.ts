@@ -189,9 +189,6 @@ module Pricing =
     it('reads `namespace global` past a comment', () => {
       expect(edgesOf('App.fs', 'run', ['calls'])).toEqual(['calls:global::Util::g@4']);
     });
-    it('reads `CompiledName` written without parentheses', () => {
-      expect(edgesOf('Web.cs', 'Render', ['calls'])).toEqual(['calls:Shop::Pricing::discount@5']);
-    });
   });
 });
 

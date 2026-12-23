@@ -1,8 +1,7 @@
 /**
- * What resolution reads from MSBuild project files (`.fsproj`, `.csproj`,
- * `.props`): the F# compile order, the `<Using>` items, the root namespace and
- * the projects a project references. Each is read from the file's elements by
- * name, wherever they stand, as MSBuild evaluates a project without conditions.
+ * What resolution reads from an MSBuild project file (`.fsproj`): the F#
+ * compile order, read from the file's elements by name, wherever they stand,
+ * as MSBuild evaluates a project without conditions.
  */
 
 /** An element of an MSBuild file: its attributes by lower-cased name, and the text between its tags. */
@@ -59,58 +58,7 @@ export function fsprojCompileItems(xml: string): string[] {
   return [...groups.get('compilebefore')!, ...groups.get('compile')!, ...groups.get('compileafter')!];
 }
 
-/** A project file's compile items as patterns, with `/` separators: which files it compiles, a wildcard's too, less those its item excludes. */
-export function fsprojCompilePatterns(xml: string): Array<{ include: string[]; exclude: string[] }> {
-  const paths = (list: string | undefined): string[] =>
-    (list ?? '').split(';').map((i) => i.trim().replace(/\\/g, '/')).filter((i) => i !== '' && !i.includes('$('));
-  return msbuildElements(xml, COMPILE_ITEMS)
-    .map((element) => ({ include: paths(element.attributes.get('include')), exclude: paths(element.attributes.get('exclude')) }))
-    .filter((item) => item.include.length > 0);
-}
-
-/** A `<Using Include="X" [Static="true"] [Alias="A"] />` item: the `global using` directive it stands for. */
-export interface MsbuildUsing {
-  /** The namespace or type `Include` names, by its full path: `Shop.Model`. */
-  path: string;
-  alias: string | null;
-  isStatic: boolean;
-}
-
-/** The `<Using>` items of an MSBuild file. */
-export function msbuildUsings(xml: string): MsbuildUsing[] {
-  const usings: MsbuildUsing[] = [];
-  for (const element of msbuildElements(xml, new Set(['using']))) {
-    const include = element.attributes.get('include')?.trim();
-    if (include === undefined || include === '') continue;
-    usings.push({
-      path: include,
-      alias: element.attributes.get('alias')?.trim() || null,
-      isStatic: element.attributes.get('static')?.trim().toLowerCase() === 'true',
-    });
-  }
-  return usings;
-}
-
-/** The namespace a project's `<RootNamespace>` names; null where it names none. */
-export function msbuildRootNamespace(xml: string): string | null {
-  const named = msbuildElements(xml, new Set(['rootnamespace'])).map((e) => e.text.trim()).filter((t) => /^[\w.]+$/.test(t));
-  return named.length > 0 ? named[named.length - 1]! : null;
-}
-
-/** The project files a project's `<ProjectReference>` items name, relative to its folder, with `/` separators. */
-export function msbuildProjectReferences(xml: string): string[] {
-  return msbuildElements(xml, new Set(['projectreference'])).flatMap(includedPaths);
-}
-
 /** What resolution reads from a project file, as text: what a sync compares to tell whether it changed. */
 export function msbuildDigestText(xml: string): string {
-  return [
-    ...fsprojCompileItems(xml),
-    '',
-    ...msbuildUsings(xml).map((u) => `${u.isStatic ? 'static ' : ''}${u.alias === null ? '' : `${u.alias} = `}${u.path}`),
-    '',
-    msbuildRootNamespace(xml) ?? '',
-    '',
-    ...msbuildProjectReferences(xml),
-  ].join('\n');
+  return fsprojCompileItems(xml).join('\n');
 }

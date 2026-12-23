@@ -12,8 +12,6 @@ import { CodeGraph } from '../src';
 import { QueryBuilder } from '../src/db/queries';
 import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { extractFromSource } from '../src/extraction/tree-sitter';
-import { clearCsharpUnits, csharpUnitOf } from '../src/resolution/csharp-syntax';
-import type { ResolutionContext } from '../src/resolution/types';
 import { msbuildElements } from '../src/resolution/msbuild';
 
 /** Characters `String.prototype.toLowerCase` read while `run` ran. */
@@ -41,35 +39,6 @@ const savedTimeout = process.env.CODEGRAPH_PARSE_TIMEOUT_MS;
 afterEach(() => {
   if (savedTimeout === undefined) delete process.env.CODEGRAPH_PARSE_TIMEOUT_MS;
   else process.env.CODEGRAPH_PARSE_TIMEOUT_MS = savedTimeout;
-});
-
-describe('FS7: the C# a lookup into F# reads is parsed within the index parse budget', () => {
-  const bigCsharp = (): string => {
-    let text = 'class Big {\n';
-    // Under 100 KB, so the budget is not scaled past the one set.
-    for (let i = 0; i < 2_500; i++) text += `  int M${i}(int a) { return a + ${i}; }\n`;
-    return `${text}}\n`;
-  };
-  const contextFor = (text: string): ResolutionContext => ({ readFile: () => text }) as unknown as ResolutionContext;
-
-  it('gives up a parse past the budget, reading nothing of the file', () => {
-    process.env.CODEGRAPH_PARSE_TIMEOUT_MS = '1';
-    const context = contextFor(bigCsharp());
-    try {
-      expect(csharpUnitOf('Big.cs', context)).toBeNull();
-    } finally {
-      clearCsharpUnits(context);
-    }
-  });
-
-  it('reads the same file within the default budget', () => {
-    const context = contextFor(bigCsharp());
-    try {
-      expect(csharpUnitOf('Big.cs', context)?.root.type).toBe('compilation_unit');
-    } finally {
-      clearCsharpUnits(context);
-    }
-  });
 });
 
 describe('FS8: an MSBuild file is lower-cased once, not once per element', () => {
@@ -197,60 +166,6 @@ describe('FS10: F# scope rules read a file\'s nodes once, not once per candidate
   }, 300_000);
 });
 
-/** Children the runtime listed through `namedChildren` while `run` ran: what walking a syntax tree costs. */
-async function namedChildrenListedDuring(run: () => Promise<void>): Promise<number> {
-  const proto = Object.getPrototypeOf(getParser('csharp')!.parse('class A {}')!.rootNode) as object;
-  const original = Object.getOwnPropertyDescriptor(proto, 'namedChildren')!;
-  let listed = 0;
-  Object.defineProperty(proto, 'namedChildren', {
-    configurable: true,
-    get(this: unknown) {
-      const children = original.get!.call(this) as unknown[];
-      listed += children.length;
-      return children;
-    },
-  });
-  try {
-    await run();
-  } finally {
-    Object.defineProperty(proto, 'namedChildren', original);
-  }
-  return listed;
-}
-
-describe('FS12: a C# name looked up in F# finds its local binder without walking the statements before it', () => {
-  const longMethod = (statements: number): string => {
-    let source = 'using Shop;\nclass Use {\n  int M(int p) {\n    var total = 0;\n';
-    for (let i = 0; i < statements; i++) source += `    var v${i} = Pricing.discount(p + ${i});\n`;
-    return `${source}    return total;\n  }\n}\n`;
-  };
-
-  it('resolves four times the calls in one method with about four times the tree walking, linking each', async () => {
-    const work = async (statements: number): Promise<number> => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-fsharp-fs12-'));
-      fs.writeFileSync(path.join(dir, 'Lib.fs'), 'namespace Shop\n\nmodule Pricing =\n    let discount x = x\n');
-      fs.writeFileSync(path.join(dir, 'Use.cs'), longMethod(statements));
-      let project: CodeGraph | null = null;
-      try {
-        const listed = await namedChildrenListedDuring(async () => {
-          project = await CodeGraph.init(dir, { index: true });
-        });
-        const p = project! as CodeGraph;
-        const calls = p.getOutgoingEdgesFrom(p.getNodesInFile('Use.cs').map((n) => n.id))
-          .filter((e) => e.kind === 'calls' && p.getNode(e.target)!.qualifiedName === 'Shop::Pricing::discount');
-        expect(calls.length).toBe(statements);
-        return listed;
-      } finally {
-        (project as CodeGraph | null)?.close();
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-    };
-    const small = await work(250);
-    const large = await work(1_000);
-    expect(large / small).toBeLessThan(6);
-  }, 300_000);
-});
-
 /**
  * What walking syntax trees cost while `run` ran, in the units the runtime
  * spends: children listed (`namedChildren`, `children`), nodes a
@@ -296,16 +211,6 @@ function countTreeWork(): { work: () => number; restore: () => void } {
   return { work: () => work, restore: () => { for (const [key, descriptor] of saved) Object.defineProperty(proto, key, descriptor); } };
 }
 
-async function treeWorkDuring(run: () => Promise<void>): Promise<number> {
-  const counting = countTreeWork();
-  try {
-    await run();
-  } finally {
-    counting.restore();
-  }
-  return counting.work();
-}
-
 function treeWorkDuringSync(run: () => void): number {
   const counting = countTreeWork();
   try {
@@ -315,45 +220,6 @@ function treeWorkDuringSync(run: () => void): number {
   }
   return counting.work();
 }
-
-/** Index `files` in a project of its own, run `check` on it, and return the tree work indexing took. */
-async function indexedWork(files: Record<string, string>, check: (project: CodeGraph) => void): Promise<number> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-fsharp-work-'));
-  for (const [rel, content] of Object.entries(files)) fs.writeFileSync(path.join(dir, rel), content);
-  let project: CodeGraph | null = null;
-  try {
-    const work = await treeWorkDuring(async () => {
-      project = await CodeGraph.init(dir, { index: true });
-    });
-    check(project! as CodeGraph);
-    return work;
-  } finally {
-    (project as CodeGraph | null)?.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-function callsInto(project: CodeGraph, file: string, qualifiedName: string): number {
-  return project.getOutgoingEdgesFrom(project.getNodesInFile(file).map((n) => n.id))
-    .filter((e) => e.kind === 'calls' && project.getNode(e.target)!.qualifiedName === qualifiedName).length;
-}
-
-const PRICING = 'namespace Shop\n\nmodule Pricing =\n    let discount x = x\n';
-
-describe('FV1: a C# name in one of many methods of a class is looked up without listing the class\'s members', () => {
-  const manyMethods = (methods: number): string => {
-    let source = 'using Shop;\nclass Use {\n';
-    for (let i = 0; i < methods; i++) source += `  int M${i}(int p) { return Pricing.discount(p + ${i}); }\n`;
-    return `${source}}\n`;
-  };
-  it('resolves four times the methods with about four times the tree work, linking each', async () => {
-    const work = (methods: number): Promise<number> => indexedWork({ 'Lib.fs': PRICING, 'Use.cs': manyMethods(methods) },
-      (p) => expect(callsInto(p, 'Use.cs', 'Shop::Pricing::discount')).toBe(methods));
-    const small = await work(250);
-    const large = await work(1_000);
-    expect(large / small).toBeLessThan(6);
-  }, 300_000);
-});
 
 describe('FV2: an F# abstract member finds a `default` beside it without scanning the type\'s members', () => {
   const manyAbstract = (members: number): string => {
@@ -376,32 +242,4 @@ describe('FV2: an F# abstract member finds a `default` beside it without scannin
     const large = work(4_000);
     expect(large / small).toBeLessThan(6);
   });
-});
-
-describe('FV8: a C# name deep in nested code is looked up without walking every scope above it', () => {
-  const elseIfChain = (branches: number): string => {
-    let source = 'using Shop;\nclass Use {\n  int M(int p) {\n    int r = 0;\n    ';
-    for (let i = 0; i < branches; i++) source += `if (p == ${i}) r = Pricing.discount(${i});\n    else `;
-    return `${source}r = 1;\n    return r;\n  }\n}\n`;
-  };
-  const BUILDER = 'namespace Shop\n\ntype Builder() =\n    member this.Then(x: int) = this\n';
-  const fluentChain = (calls: number): string => {
-    let source = 'using Shop;\nclass Use {\n  object M() {\n    return new Builder()';
-    for (let i = 0; i < calls; i++) source += `\n      .Then(${i})`;
-    return `${source};\n  }\n}\n`;
-  };
-  it('resolves an else-if chain four times as long with about four times the tree work, linking each', async () => {
-    const work = (branches: number): Promise<number> => indexedWork({ 'Lib.fs': PRICING, 'Use.cs': elseIfChain(branches) },
-      (p) => expect(callsInto(p, 'Use.cs', 'Shop::Pricing::discount')).toBe(branches));
-    const small = await work(150);
-    const large = await work(600);
-    expect(large / small).toBeLessThan(6);
-  }, 300_000);
-  it('resolves a fluent chain four times as long with about four times the tree work, linking its first calls', async () => {
-    const work = (calls: number): Promise<number> => indexedWork({ 'Lib.fs': BUILDER, 'Use.cs': fluentChain(calls) },
-      (p) => expect(callsInto(p, 'Use.cs', 'Shop::Builder::Then')).toBeGreaterThanOrEqual(1));
-    const small = await work(150);
-    const large = await work(600);
-    expect(large / small).toBeLessThan(6);
-  }, 300_000);
 });

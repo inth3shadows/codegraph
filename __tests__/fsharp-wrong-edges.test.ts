@@ -199,20 +199,6 @@ let shop () = global.Shop.Outer.inner 1
   });
 });
 
-describe('a script is in no assembly', () => {
-  it('links no C# of a project to what a `.fsx` declares, unless a project compiles it', async () => {
-    const script = 'namespace Shop\n\nmodule Tools =\n    let run x = x\n';
-    const csharp = 'using Shop;\npublic class Use { public int M() { return Tools.run(1); } }\n';
-    const csproj = '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../lib/Lib.fsproj" /></ItemGroup></Project>';
-    const fsproj = (file: string): string => `<Project><ItemGroup><Compile Include="${file}" /></ItemGroup></Project>`;
-    const files = { 'lib/Other.fs': 'namespace Other\n\nmodule O =\n    let x = 1\n', 'lib/tools.fsx': script, 'app/App.csproj': csproj, 'app/Use.cs': csharp };
-    const loose = await indexed({ ...files, 'lib/Lib.fsproj': fsproj('Other.fs') });
-    expect(edgesFrom(loose, 'app/Use.cs', 'calls')).toEqual([]);
-    const compiled = await indexed({ ...files, 'lib/Lib.fsproj': fsproj('tools.fsx') });
-    expect(edgesFrom(compiled, 'app/Use.cs', 'calls')).toEqual(['M -> Shop::Tools::run']);
-  });
-});
-
 /** The same with the line each target is declared on, which tells overloads and types of one name apart: `<source> -> <target>:<line>`. */
 function edgesToLines(project: CodeGraph, file: string, ...kinds: string[]): string[] {
   const nodes = project.getNodesInFile(file);
@@ -604,32 +590,18 @@ let go (r: Lib.Repo) = r.Save "a"
   });
 });
 
-describe('SK5-7, O3: C# sees a script when a project it references compiles the script, and no other', () => {
-  const script = 'namespace Shop\ntype Scr() =\n    member _.Run(n: int) = n\n';
-  const use = 'using Shop;\nnamespace App { public class U { public object F() { return new Scr(); } } }\n';
-  const project = (inner: string): string => `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>${inner}</ItemGroup></Project>`;
-  const built = async (files: Record<string, string>): Promise<string[]> => edgesFrom(await indexed(files), 'app/Use.cs', 'instantiates');
-  const appReferencing = (to: string): Record<string, string> => ({ 'app/Use.cs': use, 'app/App.csproj': project(`<ProjectReference Include="${to}" />`) });
-
-  it.each([
-    ['by a wildcard', 'lib/Lib.fsproj', '<Compile Include="*.fsx" />', 'lib/S.fsx'],
-    ['by a wildcard over folders', 'lib/Lib.fsproj', '<Compile Include="src\\**\\*.fsx" />', 'lib/src/deep/S.fsx'],
-    ['from another folder', 'lib/Lib.fsproj', '<Compile Include="../scripts/S.fsx" />', 'scripts/S.fsx'],
-  ])('compiled %s', async (_how, fsproj, item, file) => {
-    const files = { ...appReferencing('../lib/Lib.fsproj'), [fsproj]: project(item), [file]: script };
-    expect(await built(files)).toEqual(['F -> Shop::Scr']);
-  });
-
-  it.each([
-    ['listed nowhere', '<Compile Include="A.fs" />', 'lib/S.fsx'],
-    ['taken out of the wildcard', '<Compile Include="*.fsx" Exclude="S.fsx" />', 'lib/S.fsx'],
-    ['in a folder the wildcard does not reach', '<Compile Include="*.fsx" />', 'lib/deep/S.fsx'],
-  ])('not one %s', async (_how, item, file) => {
-    expect(await built({ ...appReferencing('../lib/Lib.fsproj'), 'lib/Lib.fsproj': project(item), 'lib/A.fs': 'module A\nlet a = 1\n', [file]: script })).toEqual([]);
-  });
-
-  it('nor, from C# of no project, one that no project compiles', async () => {
-    expect(await built({ 'app/Use.cs': use, 'S.fsx': script })).toEqual([]);
-    expect(await built({ 'app/Use.cs': use, 'S.fs': script })).toEqual(['F -> Shop::Scr']);
+describe('C# and Razor names link to no F# declaration, and to nothing in its place', () => {
+  it('whatever names them, and a C# namesake elsewhere is not one', async () => {
+    const project = await indexed({
+      'lib/Lib.fsproj': '<Project><ItemGroup><Compile Include="Lib.fs" /></ItemGroup></Project>',
+      'lib/Lib.fs': 'namespace Shop\n\ntype Widget() =\n    member _.Go() = 1\n\nmodule Tools =\n    let make (x: int) = x\n',
+      'app/App.csproj': '<Project><ItemGroup><ProjectReference Include="../lib/Lib.fsproj" /></ItemGroup></Project>',
+      'app/Use.cs': 'using Shop;\nnamespace App { public class Use { public int A() { return Tools.make(1); } public object B() { return new Widget(); } public int C() { return Own(); } int Own() { return 1; } } }\n',
+      'app/Page.razor': '@using Shop\n\n<p>@Tools.make(1)</p>\n',
+    });
+    const fsharp = ['app/Use.cs', 'app/Page.razor'].flatMap((f) => project.getNodesInFile(f)).flatMap((n) => project.getOutgoingEdgesFrom([n.id]))
+      .map((e) => project.getNode(e.target)!).filter((n) => n.language === 'fsharp');
+    expect(fsharp).toEqual([]);
+    expect(edgesFrom(project, 'app/Use.cs', 'calls')).toEqual(['C -> App::Use::Own']);
   });
 });

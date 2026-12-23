@@ -46,10 +46,8 @@ import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { readFileFacts } from '../extraction/languages/fsharp-store';
-import { fsharpConfigFiles, fsharpDotnetNameList, fsharpNamesIn, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
-import { isDotnetLookupReady, matchDotnetReferenceInFsharp, mayMeanFsharp, prepareDotnetLookup } from './dotnet-lookup';
-import { dotnetProjectFiles, filesSeeingFsharp } from './dotnet-projects';
-import { msbuildDigestText, msbuildUsings } from './msbuild';
+import { fsharpConfigFiles, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
+import { msbuildDigestText } from './msbuild';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -389,7 +387,7 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
-    : /\.(fsproj|csproj|props)$/i.test(file) ? msbuildDigestText(readTextOrEmpty(abs))
+    : /\.fsproj$/i.test(file) ? msbuildDigestText(readTextOrEmpty(abs))
     : /\.fsi$/i.test(file) ? signatureNames(readTextOrEmpty(abs)).join('\n')
     : aliasConfigFields(abs) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
@@ -471,9 +469,7 @@ export function changedModuleConfigs(was: ModuleConfigSnapshot, now: ModuleConfi
 /**
  * The languages whose imports a changed config file governs: the ES-module
  * family for a tsconfig / jsconfig, Go for a go.mod, Rust for a Cargo manifest,
- * C and C++ for a compile database, F# for an `.fsproj`'s compile order, and
- * C# and Razor for what an `.fsproj` compiles and a `.csproj` or `.props`
- * references or imports, which decide the F# they see. An F# signature file
+ * C and C++ for a compile database, and F# for an `.fsproj`'s compile order. An F# signature file
  * governs only its own `.fs`: the sync re-opens what points there instead
  * (see `CodeGraph.sync`).
  */
@@ -484,24 +480,18 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     else if (rel === PROJECT_CONFIG_FILENAME) languages.add('php');
     else if (/(?:^|\/)Cargo\.toml$/.test(rel)) languages.add('rust');
     else if (/(?:^|\/)compile_commands\.json$/.test(rel)) for (const language of ['c', 'cpp'] as const) languages.add(language);
-    else if (/\.fsproj$/i.test(rel)) for (const language of ['fsharp', 'csharp', 'razor'] as const) languages.add(language);
-    else if (/\.(csproj|props)$/i.test(rel)) for (const language of ['csharp', 'razor'] as const) languages.add(language);
+    else if (/\.fsproj$/i.test(rel)) languages.add('fsharp');
     else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }
   return languages;
 }
 
-/** What an F#, C# or Razor file declares that names elsewhere are resolved by (see `dotnetDeclarationsOf`). */
+/** What an F# or C# file declares that F# names elsewhere are resolved by (see `dotnetDeclarationsOf`). */
 export interface DotnetDeclarations {
   /** Null for a file the index holds nothing of. */
   language: Language | null;
   /** Two of one file are equal when nothing it declares moved. */
   digest: string;
-  names: string[];
-}
-
-function isRazorImportsFile(file: string): boolean {
-  return file.slice(file.lastIndexOf('/') + 1) === '_Imports.razor';
 }
 
 /**
@@ -838,15 +828,6 @@ export class ReferenceResolver {
     }
     if (refs.length > 0) this.queries.replaceResolutionEdgesWithUnresolvedRefs(edgeIds, refs);
     return refs.length;
-  }
-
-  /**
-   * Loads what resolution reads that only loads asynchronously, before the
-   * references are resolved, which is synchronous: the C# grammar, where a
-   * C# or Razor name may mean an F# declaration (see ./dotnet-lookup).
-   */
-  async prepare(): Promise<void> {
-    await prepareDotnetLookup(this.context);
   }
 
   /**
@@ -2178,12 +2159,6 @@ export class ReferenceResolver {
     // no strategy past here guesses beyond that.
     if (isFsharpSymbolReference(ref)) return this.gateLanguage(matchFsharpReference(ref, this.context), ref);
 
-    // A C# or Razor name of an F# declaration is the one C#'s own lookup finds for the name as the
-    // syntax tree has it (see ./dotnet-lookup). Where that is no F# declaration, C#'s resolution
-    // goes on below as it does in a project without F#: nothing there reaches an F# declaration.
-    const intoFsharp = matchDotnetReferenceInFsharp(ref, this.context);
-    if (intoFsharp) return intoFsharp;
-
     // Fast pre-filter: skip if no symbol with this name exists anywhere
     // AND the name doesn't match a local import. The import escape is
     // necessary because re-export rename chains (`import { login }
@@ -2680,13 +2655,6 @@ export class ReferenceResolver {
     unresolvedRefs: UnresolvedReference[],
     onProgress?: (current: number, total: number) => void
   ): ResolutionResult {
-    // Called without `prepare()` (the synchronous public `resolveReferences()`), a C# or Razor
-    // reference that may mean F# cannot be looked up yet: it stays as it is for the next pass
-    // that can. Every other reference resolves as it does in a project without F#.
-    if (!isDotnetLookupReady(this.context)) {
-      unresolvedRefs = unresolvedRefs.filter((ref) => !mayMeanFsharp(
-        { language: ref.language || this.getLanguageFromNodeId(ref.fromNodeId), referenceName: ref.referenceName }, this.context));
-    }
     const prerequisites = unresolvedRefs.filter(ReferenceResolver.isPrerequisite);
     if (prerequisites.length > 0 && prerequisites.length < unresolvedRefs.length) {
       const first = this.resolveAndPersist(prerequisites, (current) => onProgress?.(current, unresolvedRefs.length));
@@ -2741,7 +2709,6 @@ export class ReferenceResolver {
    * a large edit lands many popular symbol names at once.
    */
   async resolveAndPersistListYielding(refs: UnresolvedReference[]): Promise<ResolutionResult> {
-    await this.prepare();
     const prerequisites = refs.filter(ReferenceResolver.isPrerequisite);
     if (prerequisites.length > 0 && prerequisites.length < refs.length) {
       const first = await this.resolveAndPersistListYielding(prerequisites);
@@ -3131,7 +3098,6 @@ export class ReferenceResolver {
     const lp = (k: string, t0: number): void => { if (loopProf) loopProf[k] = (loopProf[k] ?? 0) + (Date.now() - t0); };
     let tLp = 0;
 
-    await this.prepare();
     await this.warmCachesYielding(maybeYield);
 
     const total = this.queries.getUnresolvedReferencesCount();
@@ -3752,8 +3718,6 @@ export class ReferenceResolver {
     const files = new Set<string>(this.moduleConfigFiles);
     for (const name of MODULE_CONFIG_ROOT_FILES) files.add(path.join(this.projectRoot, name));
     for (const rel of fsharpConfigFiles(this.context)) files.add(path.join(this.projectRoot, rel));
-    // What C# and Razor see of F# depends on their projects; without F# the C# side reads none of them.
-    if ((this.context.getFilePathsOfLanguage?.('fsharp').length ?? 0) > 0) for (const rel of dotnetProjectFiles(this.context)) files.add(path.join(this.projectRoot, rel));
     for (const rel of Object.keys(was)) files.add(path.join(this.projectRoot, rel));
     return moduleConfigSnapshot(this.projectRoot, files, was);
   }
@@ -3786,35 +3750,19 @@ export class ReferenceResolver {
     this.readCargoCrates();
   }
 
-  /** Whether a C# or Razor reference written `referenceName` may mean F#, told by its name alone. */
-  mayMeanFsharp(language: Language, referenceName: string): boolean {
-    return mayMeanFsharp({ language, referenceName }, this.context);
-  }
-
-  /** The files of `language` (C# or Razor) that can name what one of `fsharpFiles` declares: those of the projects that reference its project. */
-  dotnetFilesSeeing(fsharpFiles: readonly string[], language: Language): string[] {
-    return filesSeeingFsharp(this.queries.getFilePathsOfLanguage(language), fsharpFiles, this.context);
-  }
-
   /**
-   * What an F# or C# file declares that an F# name elsewhere, or a C# or Razor
-   * name of F#, is resolved by, as one string a sync compares before and after:
+   * What an F# or C# file declares that an F# name elsewhere is resolved by,
+   * as one string a sync compares before and after:
    * each declaration in source order (a later `let` shadows an earlier one)
    * with its type, attributes and parameters, each `open`, and the types its
    * types are written to inherit. No line is in it, so an edit inside a body
-   * leaves it as it was. `names` are the F# and .NET names of an F# file's
-   * declarations. A Razor imports file declares nothing and brings its
-   * `using`s into every file below it: it is compared whole.
+   * leaves it as it was.
    */
   dotnetDeclarationsOf(file: string): DotnetDeclarations {
-    if (isRazorImportsFile(file)) {
-      const hash = this.queries.getFileByPath(file)?.contentHash;
-      return { language: hash === undefined ? null : 'razor', digest: hash ?? '', names: [] };
-    }
     const nodes = this.queries.getNodesByFile(file)
       .filter((n) => n.kind !== 'file')
       .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
-    if (nodes.length === 0) return { language: null, digest: '', names: [] };
+    if (nodes.length === 0) return { language: null, digest: '' };
     const language = nodes[0]!.language;
     const fsharp = language === 'fsharp';
     const facts = fsharp ? readFileFacts(this.projectRoot, file) : null;
@@ -3830,21 +3778,7 @@ export class ReferenceResolver {
     return {
       language,
       digest: createHash('sha256').update([...declared, ...this.queries.getSupertypeNamesWrittenIn(file), ...bases].join('\n')).digest('hex'),
-      names: fsharp ? fsharpNamesIn(file, nodes) : [],
     };
-  }
-
-  /**
-   * The names a C# or Razor reference may mean F# by once project files
-   * `changedProjectFiles` changed: a name .NET gives an F# declaration (see
-   * ./fsharp-scope), or an alias a `<Using>` item of one of them now gives.
-   */
-  dotnetReopenNames(changedProjectFiles: readonly string[]): string[] {
-    const names = new Set(fsharpDotnetNameList(this.context));
-    for (const rel of changedProjectFiles) {
-      for (const using of msbuildUsings(readTextOrEmpty(path.join(this.projectRoot, rel)))) if (using.alias) names.add(using.alias);
-    }
-    return [...names];
   }
 
   /** The fingerprint of the workspace map this resolver resolves by (see `workspaceFingerprint`). */

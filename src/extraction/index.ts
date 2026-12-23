@@ -3991,33 +3991,19 @@ export class ExtractionOrchestrator {
    * The narrow form, for modules or packages that appeared or vanished below
    * an unchanged set of roots: re-open the edges whose target lies in
    * `targetFiles` or whose source lies under `sourceDirs`, and re-queue the
-   * parked failures naming one of `moduleLeaves`. With `sourceFiles`, only
-   * edges written in one of them. Returns the files whose references were
-   * re-opened.
+   * parked failures naming one of `moduleLeaves`. Returns the files whose
+   * references were re-opened.
    */
   resurrectResolutionEdgesTouching(
     language: Language,
-    scope: { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[]; targetNodeIds?: string[]; sourceFiles?: ReadonlySet<string> }
+    scope: { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] }
   ): string[] {
     const files = new Set<string>();
-    const edges = this.queries.getResolutionEdgesTouchingFiles(language, scope.targetFiles, scope.sourceDirs, scope.moduleLeaves, scope.targetNodeIds)
-      .filter((e) => scope.sourceFiles === undefined || scope.sourceFiles.has(e.sourceFilePath));
+    const edges = this.queries.getResolutionEdgesTouchingFiles(language, scope.targetFiles, scope.sourceDirs, scope.moduleLeaves);
     for (const e of edges) files.add(e.sourceFilePath);
     this.reopenEdges(edges);
     this.queries.requeueFailedReferencesByLanguage(language, scope.moduleLeaves, files);
     return [...files];
-  }
-
-  /**
-   * Re-open the references of a language in `files`, resolved or parked, whose
-   * name as written `matches`. Returns how many.
-   */
-  resurrectReferencesWritten(language: Language, files: string[], matches: (name: string) => boolean): number {
-    const edges = this.queries.getResolutionEdgesFromFiles(language, files).filter((e) => {
-      const written = e.metadata?.refName;
-      return typeof written === 'string' && matches(written);
-    });
-    return this.reopenEdges(edges) + this.queries.requeueFailedReferencesWritten(language, new Set(files), matches);
   }
 
   /**
