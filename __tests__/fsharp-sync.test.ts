@@ -250,3 +250,124 @@ describe('FV7/FS6: an F# edit re-opens only the references naming a name whose m
     }
   });
 });
+
+describe('round 4: whatever an F# file declares that another file is resolved by, a sync follows', () => {
+  const ends = async (before: Files, edit: Files, has: string[], hasNot: string[] = []): Promise<void> => {
+    const { synced, full } = await syncedAndFull(before, edit);
+    for (const e of has) expect(full).toContain(e);
+    for (const e of hasNot) expect(full).not.toContain(e);
+    expect(synced).toEqual(full);
+  };
+  const widget = 'namespace Shop\n\ntype Widget() =\n    member _.Go() = 1\n';
+  const project = '<Project><ItemGroup><Compile Include="Lib.fs" /><Compile Include="Use.fs" /></ItemGroup></Project>';
+
+  it('F3-7: a C# alias to a type whose signature drops it, and one whose signature shows it', async () => {
+    const use = 'using W = Shop.Widget;\npublic class Use { public object M() { return new W(); } }\n';
+    const shown = 'namespace Shop\n\ntype Widget =\n    new: unit -> Widget\n';
+    const hidden = 'namespace Shop\n\ntype Other = int\n';
+    await ends({ 'Lib.fs': widget, 'Lib.fsi': shown, 'Use.cs': use }, { 'Lib.fsi': hidden }, [], ['instantiates Use::M -> Shop::Widget']);
+    await ends({ 'Lib.fs': widget, 'Lib.fsi': hidden, 'Use.cs': use }, { 'Lib.fsi': shown }, ['instantiates Use::M -> Shop::Widget']);
+  });
+
+  it('F3-7: a C# alias to a type that gains a `[<CompiledName>]`', async () => {
+    await ends(
+      { 'Lib.fs': 'namespace Shop\n\nmodule Lib =\n    let make x = x\n', 'Use.cs': 'using L = Shop.Lib;\npublic class Use { public int M() { return L.make(1); } }\n' },
+      { 'Lib.fs': 'namespace Shop\n\nmodule Lib =\n    [<CompiledName("Make")>]\n    let make x = x\n' },
+      [], ['calls Use::M -> Shop::Lib::make'],
+    );
+  });
+
+  it('F3-8: `using static` and an alias of a module that a type of its name renames', async () => {
+    const lib = (type: string): string => `namespace Shop\n\n${type}module Widget =\n    let make x = x\n`;
+    await ends(
+      { 'Lib.fs': lib(''), 'A.cs': 'using static Shop.Widget;\npublic class A { public int M() { return make(1); } }\n', 'B.cs': 'using W = Shop.Widget;\npublic class B { public int M() { return W.make(1); } }\n' },
+      { 'Lib.fs': lib('type Widget = { N: int }\n\n') },
+      [], ['calls A::M -> Shop::Widget::make', 'calls B::M -> Shop::Widget::make'],
+    );
+  });
+
+  it('F3-2: `[<AutoOpen>]` and `[<RequireQualifiedAccess>]` added or dropped', async () => {
+    const tools = (attribute: string): string => `namespace Shop\n\n${attribute}module Tools =\n    let helper x = x\n`;
+    const use = 'module App.Use\n\nopen Shop\n\nlet run () = helper 1\n';
+    const on = tools('[<AutoOpen>]\n');
+    await ends({ 'App.fsproj': project, 'Lib.fs': tools(''), 'Use.fs': use }, { 'Lib.fs': on }, ['calls App.Use::run -> Shop::Tools::helper']);
+    await ends({ 'App.fsproj': project, 'Lib.fs': on, 'Use.fs': use }, { 'Lib.fs': tools('') }, [], ['calls App.Use::run -> Shop::Tools::helper']);
+    const color = (attribute: string): string => `namespace Shop\n\n${attribute}type Color =\n    | Red of int\n    | Blue\n`;
+    const paint = 'module App.Use\n\nopen Shop\n\nlet run () = Red 1\n';
+    await ends({ 'App.fsproj': project, 'Lib.fs': color(''), 'Use.fs': paint }, { 'Lib.fs': color('[<RequireQualifiedAccess>]\n') }, [], ['calls App.Use::run -> Shop::Color::Red']);
+  });
+
+  it('a value whose stated type changes moves the member called on it in another file', async () => {
+    const lib = (type: string): string =>
+      `module Shop.Lib\n\ntype Repo() =\n    member _.Save() = 1\n\ntype Log() =\n    member _.Save() = 2\n\nlet current : ${type} = ${type}()\n`;
+    await ends(
+      { 'App.fsproj': project, 'Lib.fs': lib('Repo'), 'Use.fs': 'module App.Use\n\nlet run () = Shop.Lib.current.Save()\n' },
+      { 'Lib.fs': lib('Log') },
+      ['calls App.Use::run -> Shop.Lib::Log::Save'], ['calls App.Use::run -> Shop.Lib::Repo::Save'],
+    );
+  });
+
+  it('a parameter type that changes moves the overload a call in another file takes', async () => {
+    const lib = (first: string, second: string): string =>
+      `module Shop.Lib\n\ntype Out() =\n    static member Write(x: ${first}) = 1\n    static member Write(x: ${second}) = 2\n`;
+    const root = tempRoot();
+    const before: Files = { 'App.fsproj': project, 'Lib.fs': lib('int', 'string'), 'Use.fs': 'module App.Use\n\nlet run () = Shop.Lib.Out.Write("a")\n' };
+    write(root, before);
+    const graph = await CodeGraph.init(root, { index: true });
+    graphs.push(graph);
+    const line = (): number | undefined => {
+      const run = graph.getNodesInFile('Use.fs').find((n) => n.name === 'run')!;
+      return graph.getCallees(run.id).find((c) => c.edge.kind === 'calls')?.node.startLine;
+    };
+    expect(line()).toBe(5);
+    write(root, { 'Lib.fs': lib('string', 'int') });
+    await graph.sync();
+    expect(line()).toBe(4);
+  });
+
+  it('a type that inherits another moves the member called on it in another file', async () => {
+    const lib = (base: string): string =>
+      `module Shop.Lib\n\ntype A() =\n    member _.Go() = 1\n\ntype B() =\n    member _.Go() = 2\n\ntype C() =\n    inherit ${base}()\n\nlet c : C = C()\n`;
+    await ends(
+      { 'App.fsproj': project, 'Lib.fs': lib('A'), 'Use.fs': 'module App.Use\n\nlet run () = Shop.Lib.c.Go()\n' },
+      { 'Lib.fs': lib('B') },
+      ['calls App.Use::run -> Shop.Lib::B::Go'], ['calls App.Use::run -> Shop.Lib::A::Go'],
+    );
+  });
+
+  it('F3-1: a C# file that declares the namespace an F# file opens', async () => {
+    await ends(
+      { 'Use.fs': 'module App.Use\n\nopen Vendor.Tools\n\nlet make () = List()\n', 'Global.cs': 'public class List { }\n', 'Tool.cs': 'public class Tool { }\n' },
+      { 'Tool.cs': 'namespace Vendor.Tools { public class Tool { } }\n' },
+      ['instantiates App.Use::make -> List'],
+    );
+  });
+
+  it('F3-4: a call through `using static` follows a changed `[<CompiledName>]`', async () => {
+    const root = tempRoot();
+    write(root, { 'Lib.fs': 'namespace Shop\n\nmodule Lib =\n    [<CompiledName("Apply")>]\n    let apply x = x\n', 'Use.cs': 'using static Shop.Lib;\npublic class Use { public int M() { return Apply(1); } }\n' });
+    const graph = await CodeGraph.init(root, { index: true });
+    graphs.push(graph);
+    const call = 'calls Use::M -> Shop::Lib::apply';
+    expect(edges(graph)).toContain(call);
+    write(root, { 'Lib.fs': 'namespace Shop\n\nmodule Lib =\n    [<CompiledName("Run")>]\n    let apply x = x\n' });
+    await graph.sync();
+    expect(edges(graph)).not.toContain(call);
+  });
+
+  it('a body-only edit re-opens nothing outside its file', async () => {
+    const root = tempRoot();
+    write(root, { 'App.fsproj': project, 'Lib.fs': 'module Shop.Lib\n\nlet helper x = x + 1\n', 'Use.fs': 'module App.Use\n\nlet run () = Shop.Lib.helper 1\n' });
+    const graph = await CodeGraph.init(root, { index: true });
+    graphs.push(graph);
+    const spy = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage');
+    try {
+      write(root, { 'Lib.fs': '// moved down a line\nmodule Shop.Lib\n\nlet helper x = x + 2\n' });
+      await graph.sync();
+      expect(spy.mock.calls.filter(([language]) => language === 'fsharp')).toEqual([]);
+      expect(edges(graph)).toContain('calls App.Use::run -> Shop.Lib::helper');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

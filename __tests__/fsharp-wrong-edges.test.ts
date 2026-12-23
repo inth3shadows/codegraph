@@ -174,3 +174,26 @@ type Derived() =
     expect(out.filter((e) => e.startsWith('make')).every((e) => e === 'make -> Widget')).toBe(true);
   });
 });
+
+describe('F3-5: a path from `global.` through a module of the global namespace', () => {
+  it('links `global.Outer.inner` to the module function, and not to a namesake in a namespace', async () => {
+    const project = await indexed({
+      'Outer.fs': `namespace global
+
+module Outer =
+    let inner x = x
+`,
+      'Shop.fs': `namespace Shop
+
+module Outer =
+    let inner x = x
+`,
+      'Use.fs': `module Use
+
+let run () = global.Outer.inner 1
+let shop () = global.Shop.Outer.inner 1
+`,
+    });
+    expect(edgesFrom(project, 'Use.fs', 'calls').sort()).toEqual(['run -> global::Outer::inner', 'shop -> Shop::Outer::inner']);
+  });
+});

@@ -117,3 +117,12 @@ The answer depends only on the file's own bytes, so a full index, a sync of one
 edited file and a fresh re-index agree. A project can always decide for itself
 in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
 `.fs` file as F#, and that mapping is never second-guessed.
+
+## Known limits of F# name resolution
+
+- **An `open` of a namespace outside the project hides C# types declared in no namespace.** After
+  `open Vendor.Tools`, a bare `List` may be the vendor's, so it links nothing, even when the project
+  has a global C# `List`. Writing `global.List` links it.
+- **A sync re-resolves the project's F# when a declaration moves.** Editing what an F# or C# file
+  declares (a name, type, attribute, parameter, base type or `open`) re-opens every F# reference.
+  An edit inside a body re-opens nothing outside its file.

@@ -341,9 +341,10 @@ export function isFsharpCandidateReachable(ref: FsharpRefScope, candidate: Fshar
   // A qualifier the tree shows to be a local value names no module or type.
   const viaContainer = ref.onValue ? [] : ref.qualifiers;
   if (viaContainer.length > 0) {
-    // A path written from `global.` is a full path, never one relative to what is around or opened.
+    // A path written from `global.` is a full path, never one relative to what is around or opened;
+    // what `namespace global` declares is written so too (`global.Outer.inner`).
     const through = (path: string, q: string): boolean =>
-      path === q || (!ref.rooted && path.endsWith(`.${q}`) && exposed(path.slice(0, path.length - q.length - 1)));
+      path === q || (ref.rooted ? path === `${GLOBAL_NAMESPACE}.${q}` : path.endsWith(`.${q}`) && exposed(path.slice(0, path.length - q.length - 1)));
     // A union case is written through its type (`Shape.Circle`) or through the module or
     // namespace its type is declared in (`Box.Circle`): its holders.
     const paths = candidate.kind === 'enum_member' ? [c, ...candidate.holders] : [c];
@@ -1614,32 +1615,12 @@ function signatureSpelling(name: string): string {
   return name.replace(/^``([\s\S]*)``$/, '$1').replace(/^\((.*)\)$/, (_, op: string) => `(${op.replace(/\s+/g, '')})`);
 }
 
-/**
- * What F# file `filePath` shows other code by name, as one entry per name and
- * declaration: each declaration .NET can name, under its F# name and under the
- * name .NET gives it (a `[<CompiledName>]`, `New<Case>`, `<M>Module`), with
- * where it is declared, what it is, how it is declared accessible and whether
- * its signature file (whose names are `signature`, null without one) hides it.
- * A sync compares a file's entries before and after an edit of the file or of
- * its signature: the names of the entries that differ are the names whose
- * meaning may have moved. Each entry starts with its name and a NUL.
- */
-export function fsharpVisibleNameEntries(filePath: string, nodesInFile: readonly Node[], signature: ReadonlySet<string> | null): string[] {
-  const entries = new Set<string>();
-  const implicit = hasImplicitModule(filePath, nodesInFile);
-  for (const n of nodesInFile) {
-    if (n.language !== 'fsharp') continue;
-    if (n.kind === 'file') {
-      if (implicit) entries.add(`${implicitModule(filePath)}\0implicit`);
-      continue;
-    }
-    if (!DOTNET_KINDS.has(n.kind)) continue;
-    const hidden = signature !== null && !signature.has(signatureSpelling(n.name));
-    const place = `${n.qualifiedName}\0${n.kind}\0${n.visibility ?? ''}\0${hidden ? 'hidden' : 'shown'}`;
-    entries.add(`${n.name}\0fsharp\0${place}`);
-    entries.add(`${dotnetNameOf(n, nodesInFile)}\0dotnet\0${place}`);
-  }
-  return [...entries].sort();
+/** The names the declarations of F# file `filePath` have, F#'s and the ones .NET gives them (`[<CompiledName>]`, `New<Case>`, `<M>Module`). */
+export function fsharpNamesIn(filePath: string, nodesInFile: readonly Node[]): string[] {
+  const names = new Set<string>();
+  if (hasImplicitModule(filePath, nodesInFile)) names.add(implicitModule(filePath));
+  for (const n of nodesInFile) if (DOTNET_KINDS.has(n.kind)) names.add(n.name).add(dotnetNameOf(n, nodesInFile));
+  return [...names];
 }
 
 /** Whether an `open` in effect where `ref` is written opens a path the project does not declare (`open System`). */

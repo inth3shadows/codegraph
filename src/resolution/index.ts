@@ -45,7 +45,8 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
-import { fsharpConfigFiles, fsharpDotnetNameList, fsharpVisibleNameEntries, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
+import { readFileFacts } from '../extraction/languages/fsharp-store';
+import { fsharpConfigFiles, fsharpDotnetNameList, fsharpNamesIn, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
 import { isDotnetLookupReady, matchDotnetReferenceInFsharp, mayMeanFsharp, prepareDotnetLookup } from './dotnet-lookup';
 import { dotnetProjectFiles } from './dotnet-projects';
 import { msbuildDigestText, msbuildUsings } from './msbuild';
@@ -3773,19 +3774,29 @@ export class ReferenceResolver {
   }
 
   /**
-   * What indexed F# file `file` shows other code by name now, with its
-   * signature file as it is on disk (see `fsharpVisibleNameEntries`); empty
-   * for a file the index does not hold.
+   * What an F# or C# file declares that an F# name elsewhere, or a C# or Razor
+   * name of F#, is resolved by, as one string a sync compares before and after:
+   * each declaration in source order (a later `let` shadows an earlier one)
+   * with its type, attributes and parameters, each `open`, and the types its
+   * types are written to inherit. No line is in it, so an edit inside a body
+   * leaves it as it was. `names` are the F# and .NET names of an F# file's
+   * declarations.
    */
-  fsharpVisibleNameEntriesOf(file: string): string[] {
-    const nodes = this.queries.getNodesByFile(file);
-    if (nodes.length === 0) return [];
-    let signature: Set<string> | null = null;
-    if (/\.fs$/i.test(file)) {
-      const abs = path.join(this.projectRoot, `${file}i`);
-      if (fs.existsSync(abs)) signature = new Set(signatureNames(readTextOrEmpty(abs)));
-    }
-    return fsharpVisibleNameEntries(file, nodes, signature);
+  dotnetDeclarationsOf(file: string): { text: string; names: string[] } {
+    const nodes = this.queries.getNodesByFile(file)
+      .filter((n) => n.kind !== 'file')
+      .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
+    if (nodes.length === 0) return { text: '', names: [] };
+    const fsharp = nodes[0]!.language === 'fsharp';
+    const facts = fsharp ? readFileFacts(this.projectRoot, file) : null;
+    const declared = nodes.map((n) => JSON.stringify([
+      n.kind, n.name, n.qualifiedName, n.visibility, n.isStatic, n.signature, n.returnType, n.decorators, n.typeParameters,
+      facts?.parameters.get(n.id), facts?.typeParameters.get(n.id),
+    ]));
+    return {
+      text: [...declared, ...this.queries.getSupertypeNamesWrittenIn(file)].join('\n'),
+      names: fsharp ? fsharpNamesIn(file, nodes) : [],
+    };
   }
 
   /**

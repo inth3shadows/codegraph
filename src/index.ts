@@ -152,8 +152,6 @@ const WORKSPACE_METADATA_KEY = 'js_workspace_fingerprint';
 const WORKSPACE_MANIFESTS_METADATA_KEY = 'js_workspace_manifests';
 /** The tsconfig / jsconfig and go.mod files the index was resolved by, with a digest of each (#2977). */
 const MODULE_CONFIG_METADATA_KEY = 'module_config_snapshot';
-/** Per F# file, what it shows other code by name (`fsharpVisibleNameEntries`, each entry its name, a NUL, then the rest), as a sync last saw it. */
-const FSHARP_NAMES_METADATA_PREFIX = 'fsharp_names:';
 /** Metadata key: the frameworks (sorted JSON names) the last full index extracted every file with. */
 const FRAMEWORKS_AT_INDEX_KEY = 'frameworks_at_index';
 /**
@@ -943,7 +941,6 @@ export class CodeGraph {
         if (result.success) this.stampWorkspaceFingerprint();
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
-        if (result.success) this.stampFsharpNames();
         if (result.success) this.stampIndexedFrameworks();
 
         if (result.success && result.filesIndexed > 0) {
@@ -1110,15 +1107,6 @@ export class CodeGraph {
     try {
       const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
       this.queries.setMetadata(MODULE_CONFIG_METADATA_KEY, JSON.stringify(this.resolver.getModuleConfigSnapshot(stored, true)));
-    } catch { /* metadata is advisory */ }
-  }
-
-  /** Record what each F# file shows other code by name, for a later sync to compare against (see sync). */
-  private stampFsharpNames(): void {
-    try {
-      for (const file of this.queries.getFilePathsOfLanguage('fsharp')) {
-        this.queries.setMetadata(`${FSHARP_NAMES_METADATA_PREFIX}${file}`, JSON.stringify(this.resolver.fsharpVisibleNameEntriesOf(file)));
-      }
     } catch { /* metadata is advisory */ }
   }
 
@@ -1351,11 +1339,16 @@ export class CodeGraph {
         // What each changed Crystal file declared before this sync replaced it
         // (see crystalDeclarations, and the re-open below).
         const crystalBefore = new Map<string, string>();
+        // What each changed F# file, and in a project with F# each changed C#
+        // file, declared before this sync replaced it (see the F# re-open below).
+        const dotnetBefore = new Map<string, { text: string; names: string[] }>();
+        const hasFsharp = this.queries.getFilePathsOfLanguage('fsharp').length > 0;
         const result = await this.orchestrator.sync(options.onProgress, options.paths, backpressure,
           (filePath, content) => {
             flowChange.before(filePath);
             if (filePath.endsWith('.cr') && !crystalBefore.has(filePath)) crystalBefore.set(filePath, this.crystalDeclarations(filePath));
             if (this.queries.getFileByPath(filePath)?.language === 'tcl') tclProcsBefore.set(filePath, this.tclProcKeys(filePath));
+            if (hasFsharp && /\.(fsx?|cs)$/i.test(filePath) && !dotnetBefore.has(filePath)) dotnetBefore.set(filePath, this.resolver.dotnetDeclarationsOf(filePath));
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
             if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
               this.queries.wasSynthesisInput(filePath) ||
@@ -1910,46 +1903,55 @@ export class CodeGraph {
           }
         }
 
-        // F#: what a file shows other code by name — its declarations under their F# names and the
-        // names .NET gives them (`[<CompiledName>]`, `New<Case>`, `<M>Module`), with what its
-        // signature file hides — is compared before and after for every F# file this sync
-        // re-read, removed or whose `.fsi` changed. A name whose entries differ may mean
-        // something else now, in F#, C# or Razor: their edges and parked failures naming it
-        // are re-opened for the sweep below. A reference naming none of them is left alone.
+        // F#: a name is looked up through the modules, attributes, types,
+        // parameters and base types other files declare, and C# and Razor look
+        // F# up the same way, through aliases and `using static` whose text
+        // names none of it. When what a changed, added or removed F# or C#
+        // file declares moved, or a signature file did, re-open every F#
+        // resolution for the sweep below, as Tcl and Crystal do, and of C# and
+        // Razor the edges into F#. If it is F# that moved, also what links a
+        // C# namesake, in or on a type that F# may now stand for, and every
+        // parked failure. An edit inside a body re-opens nothing.
         {
           const tFsharp = Date.now();
-          const fsharpNow = new Set(this.queries.getFilePathsOfLanguage('fsharp'));
-          const touched = new Set<string>(fsharpSignatureEdits);
-          for (const f of result.changedFilePaths ?? []) if (fsharpNow.has(f)) touched.add(f);
-          for (const f of result.removedFilePaths ?? []) if (this.queries.getMetadata(`${FSHARP_NAMES_METADATA_PREFIX}${f}`) !== null) touched.add(f);
-          const moved = new Set<string>();
-          for (const file of touched) {
-            const key = `${FSHARP_NAMES_METADATA_PREFIX}${file}`;
-            const stored = this.queries.getMetadata(key);
-            const now = fsharpNow.has(file) ? this.resolver.fsharpVisibleNameEntriesOf(file) : [];
-            const before: string[] | null = stored === null ? null : (JSON.parse(stored) as string[]);
-            // A file the index recorded nothing for: each name it shows now may have moved.
-            if (before === null) for (const entry of now) moved.add(entry.slice(0, entry.indexOf('\0')));
-            else {
-              const was = new Set(before);
-              const is = new Set(now);
-              for (const entry of was) if (!is.has(entry)) moved.add(entry.slice(0, entry.indexOf('\0')));
-              for (const entry of is) if (!was.has(entry)) moved.add(entry.slice(0, entry.indexOf('\0')));
-            }
-            if (fsharpNow.has(file)) this.queries.setMetadata(key, JSON.stringify(now));
-            else if (stored !== null) this.queries.deleteMetadata(key);
+          const fsharpNow = this.queries.getFilePathsOfLanguage('fsharp');
+          const isFsharp = (f: string): boolean => /\.fsx?$/i.test(f);
+          for (const f of result.changedFilePaths ?? []) {
+            if (!dotnetBefore.has(f) && fsharpNow.length > 0 && /\.(fsx?|cs)$/i.test(f)) dotnetBefore.set(f, { text: '', names: [] });
           }
-          if (moved.size > 0) {
-            let reopened = 0;
-            for (const language of ['fsharp', 'csharp', 'razor'] as const) {
-              reopened += this.orchestrator.resurrectResolutionEdgesNaming(language, [...moved]);
+          const names = new Set<string>();
+          let fsharpMoved = false;
+          let csharpMoved = false;
+          const compare = (f: string, before: { text: string; names: string[] } | undefined): void => {
+            const now = this.resolver.dotnetDeclarationsOf(f);
+            if (before?.text === now.text) return;
+            if (!isFsharp(f)) {
+              csharpMoved = true;
+              return;
+            }
+            fsharpMoved = true;
+            for (const name of [...(before?.names ?? []), ...now.names]) names.add(name);
+          };
+          for (const [f, before] of dotnetBefore) compare(f, before);
+          for (const f of fsharpSignatureEdits) compare(f, undefined);
+          if (fsharpMoved || csharpMoved) {
+            this.resolver.clearCaches();
+            let reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('fsharp');
+            const namesakes = [...names].flatMap((name) => this.queries.getNodesByName(name))
+              .filter((n) => n.language === 'csharp' || n.language === 'razor');
+            const typeFiles = namesakes.filter((n) => n.kind === 'class' || n.kind === 'struct' || n.kind === 'interface' || n.kind === 'enum').map((n) => n.filePath);
+            for (const language of ['csharp', 'razor'] as const) {
+              reopened += this.orchestrator.resurrectResolutionEdgesTouching(language, {
+                targetFiles: [...new Set([...fsharpNow, ...typeFiles])], sourceDirs: [], moduleLeaves: [], targetNodeIds: namesakes.map((n) => n.id),
+              }).length;
+              if (fsharpMoved) reopened += this.queries.requeueFailedReferencesByLanguage(language);
             }
             if (!refreshSynthesis) {
               refreshSynthesis = true;
               this.queries.setMetadata('synthesis_pending', '1');
             }
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
-              console.error(`[phase-timing] sync-fsharp-names: ${Date.now() - tFsharp}ms (${moved.size} names moved, ${reopened} refs re-opened)`);
+              console.error(`[phase-timing] sync-fsharp-declarations: ${Date.now() - tFsharp}ms (${reopened} refs re-opened)`);
             }
           }
         }

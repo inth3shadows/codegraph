@@ -480,11 +480,6 @@ const DOMINANT_FILE_BATCH = 20;
 /**
  * Query builder for the knowledge graph database
  */
-/** The parts a reference name names: its dotted parts and the names between brackets (`Lib`, `Apply` of `Lib.Apply(x)`). */
-function referenceNameParts(referenceName: string): string[] {
-  return [...referenceName.split('.'), ...referenceName.split(/[^\p{L}\p{N}_']+/u)].filter((p) => p !== '');
-}
-
 export class QueryBuilder {
   private db: SqliteDatabase;
 
@@ -5898,50 +5893,20 @@ export class QueryBuilder {
     return this.loadResolutionEdges(language, [...candidates]);
   }
 
-  /**
-   * Resolution edges leaving a `language` node whose reference names one of
-   * `names` as a part — dotted, or between brackets (`Apply` of `Lib.Apply`,
-   * `Widget` of `Widget.make(1)`): what may mean something else once a
-   * declaration of the name appears, goes or is renamed. One light read of the
-   * language's edges (id and reference name), matched here.
-   */
-  getResolutionEdgesNaming(
-    language: Language,
-    names: readonly string[]
-  ): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
-    if (names.length === 0) return [];
-    const wanted = new Set(names);
+  /** The types the declarations of `file` are written to extend or implement, resolved or not, as `declaration name` lines in order. */
+  getSupertypeNamesWrittenIn(file: string): string[] {
     const rows = this.db
       .prepare(
-        `SELECT e.id AS id, json_extract(e.metadata, '$.refName') AS ref_name
-           FROM nodes src CROSS JOIN edges e ON e.source = src.id
-          WHERE src.language = ?
-            AND e.kind != 'contains'
-            AND (e.provenance IS NULL OR e.provenance != 'heuristic')
-            AND e.metadata IS NOT NULL`
+        `SELECT n.qualified_name AS type, json_extract(e.metadata, '$.refName') AS base
+           FROM nodes n CROSS JOIN edges e ON e.source = n.id
+          WHERE n.file_path = ? AND e.kind IN ('extends', 'implements')
+          UNION
+         SELECT n.qualified_name, u.reference_name
+           FROM unresolved_refs u CROSS JOIN nodes n ON n.id = u.from_node_id
+          WHERE u.file_path = ? AND u.reference_kind IN ('extends', 'implements')`
       )
-      .all(language) as Array<{ id: number; ref_name: unknown }>;
-    const ids = rows
-      .filter((r) => typeof r.ref_name === 'string' && referenceNameParts(r.ref_name).some((part) => wanted.has(part)))
-      .map((r) => r.id);
-    return this.loadResolutionEdges(language, ids);
-  }
-
-  /**
-   * Return a language's parked (status='failed') refs whose name names one of
-   * `names` as a part (see {@link getResolutionEdgesNaming}) to the pending set.
-   */
-  requeueFailedReferencesNaming(language: Language, names: readonly string[]): number {
-    if (names.length === 0) return 0;
-    const wanted = new Set(names);
-    const ids = (
-      this.db
-        .prepare("SELECT id, reference_name FROM unresolved_refs WHERE status = 'failed' AND language = ?")
-        .all(language) as Array<{ id: number; reference_name: string }>
-    )
-      .filter((r) => referenceNameParts(r.reference_name).some((part) => wanted.has(part)))
-      .map((r) => r.id);
-    return this.reopenFailedReferences(ids);
+      .all(file, file) as Array<{ type: string; base: string | null }>;
+    return rows.filter((r) => r.base !== null).map((r) => `${r.type} ${r.base}`).sort();
   }
 
   /**
@@ -6410,11 +6375,6 @@ export class QueryBuilder {
     this.db.prepare(
       'INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
     ).run(key, value, Date.now());
-  }
-
-  /** Delete a metadata key. */
-  deleteMetadata(key: string): void {
-    this.db.prepare('DELETE FROM project_metadata WHERE key = ?').run(key);
   }
 
   /**
