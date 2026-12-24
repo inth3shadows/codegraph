@@ -43,13 +43,13 @@ export interface CrystalSelf {
 }
 
 /** A method, macro or top-level def, with what it takes. */
-interface Def {
+export interface Def {
   node: Node;
   takes: CrystalTakes;
 }
 
 /** One place a call looks: `owner`'s `def self.` methods, or its instance methods. */
-interface Side {
+export interface Side {
   owner: string;
   isStatic: boolean;
 }
@@ -66,14 +66,20 @@ interface Answer {
 type Outcome = Answer | null | 'unknown';
 
 /** The defs of one name. */
-interface Named {
+export interface CrystalNamed {
   byOwner: Map<string, Def[]>;
   /** Whether a macro is among them. */
   macros: boolean;
+  /**
+   * Those written on another type than the one around them, `def A::Foo.m`,
+   * which `byOwner` files under the one around or not at all: by the last name
+   * of each of the two, with the path written.
+   */
+  onNamed: Map<string, { node: Node; path: string; topLevel: boolean }[]>;
 }
 
 interface Memo {
-  named: Map<string, Named>;
+  named: Map<string, CrystalNamed>;
   orders: Map<string, Side[][]>;
   ancestry: Map<string, Set<string>>;
   answers: Map<string, Outcome>;
@@ -116,20 +122,33 @@ export const CRYSTAL_BARE_NAME: CrystalCallShape = {
 };
 
 /** The owner of a top-level def, and of one private to `file`. */
-const PROGRAM = '';
-const privateTo = (file: string): string => `private ${file}`;
+export const PROGRAM = '';
+export const privateTo = (file: string): string => `private ${file}`;
+
+/** A def written on a type by its name; its first group is the type's path, its second the last name of that. */
+const WRITTEN_ON = /^(?:\w+\s+)*def\s+(?:::)?((?:[A-Z]\w*::)*([A-Z]\w*))\./;
 
 /** The Crystal defs of the name, by the owner's qualified name, in the order of their files and lines. */
-function defsNamed(name: string, context: ResolutionContext): Named {
+export function defsNamed(name: string, context: ResolutionContext): CrystalNamed {
   return once(memoOf(context).named, name, () => {
     const byOwner = new Map<string, Def[]>();
     let macros = false;
+    const onNamed: CrystalNamed['onNamed'] = new Map();
     const nodes = context.getNodesByName(name)
       .filter((n) => n.language === 'crystal' && (n.kind === 'method' || n.kind === 'property' || n.kind === 'function'))
       .sort((a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : a.startLine - b.startLine || a.startColumn - b.startColumn));
     for (const node of nodes) {
       const cut = node.qualifiedName.lastIndexOf('::');
       let owner = cut < 0 ? PROGRAM : node.qualifiedName.slice(0, cut);
+      const on = WRITTEN_ON.exec(node.signature ?? '');
+      if (on && !`::${owner}`.endsWith(`::${on[1]!}`)) {
+        for (const last of new Set([on[2]!, owner.slice(owner.lastIndexOf(':') + 1)])) {
+          const written = { node, path: on[1]!, topLevel: owner === PROGRAM };
+          const same = onNamed.get(last);
+          if (same) same.push(written);
+          else onNamed.set(last, [written]);
+        }
+      }
       if (node.kind === 'function') {
         // `def Foo.m` at the top of a file is Foo's, and not the program's.
         if (node.isStatic === true) continue;
@@ -141,7 +160,7 @@ function defsNamed(name: string, context: ResolutionContext): Named {
       if (defs) defs.push(def);
       else byOwner.set(owner, [def]);
     }
-    return { byOwner, macros };
+    return { byOwner, macros, onNamed };
   });
 }
 
@@ -167,7 +186,7 @@ const MAX_ORDERS = 16;
  * in the order they load, which nothing here knows: there is one order for
  * each file that could be the last, and an answer must be theirs all.
  */
-function ordersOf(qn: string, onType: boolean, context: ResolutionContext, from: string): Side[][] {
+export function ordersOf(qn: string, onType: boolean, context: ResolutionContext, from: string): Side[][] {
   return once(memoOf(context).orders, `${rubyRunOf(from)}\0${onType ? 'type' : ''}\0${qn}`, () => {
     let files = 1;
     const order = (last: number): Side[] => {
@@ -290,12 +309,12 @@ function agreed(outcomes: Outcome[]): Outcome {
 }
 
 /** Whether a def is one that `side` answers with: on the type a `def self.` or a lib's `fun`, which is called as one. */
-function onSide(def: Def, isStatic: boolean): boolean {
+export function onSide(def: Def, isStatic: boolean): boolean {
   return def.takes.form !== 'macro' && (def.node.isStatic === true || def.takes.form === 'fun') === isStatic;
 }
 
 /** The defs of one owner that code in `from` runs with. */
-function visible(defs: Def[] | undefined, from: string): Def[] {
+export function visible(defs: Def[] | undefined, from: string): Def[] {
   return defs?.filter((d) => isRubyDeclarationVisible(d.node, from)) ?? [];
 }
 
@@ -340,7 +359,7 @@ function onOwnType(name: string, call: CrystalCallShape, type: string, onType: b
  * `from`, a suite's own only in its runs, each with its ancestry: a list for
  * each file that writes one, in the order Crystal asks them, equal lists once.
  */
-function topLevelOwners(context: ResolutionContext, from: string): string[][] {
+export function topLevelOwners(context: ResolutionContext, from: string): string[][] {
   const memo = memoOf(context);
   const run = rubyRunOf(from);
   return once(memo.topLevel, run, () => {

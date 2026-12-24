@@ -1,6 +1,6 @@
 /**
  * Where a Crystal call lands. One on a receiver — `x.m`, `@x.m`, `getter_name.m`,
- * `A::Store.new.m`, `Foo.m` — reaches a method of the type a declaration
+ * `A::Store.new.m`, `Foo.m`, `Foo.m1.m` — reaches a method of the type a declaration
  * gives that receiver, or nothing. Crystal, like Ruby, writes no type at most
  * call sites, and a method found by its name alone is any class's: so a
  * receiver is typed only by a declaration the syntax tree states with an
@@ -23,7 +23,9 @@
  * - what `T.new` made (`new T().m`, as the extractor records it);
  * - a constant path itself, `Foo.m` / `A::B.m`: a class-side method,
  *   up the superclasses' `def self.` methods and the modules extended,
- *   never an instance method or a getter.
+ *   never an instance method or a getter;
+ * - what a class method called with nothing returns, `App.conf.m`, when its
+ *   whole body is a constant its type sets to `T.new` (./crystal-results).
  *
  * A bare call, `m` or `self.m`, is on what the code around it runs on
  * (selfOf). Which method of that type a call reaches, whatever it is written
@@ -41,6 +43,7 @@ import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { CRYSTAL_LOCAL_RECEIVER_MARK, recordedCrystalParamType } from '../extraction/import-type-record';
 import { readCrystalTypeRecord, type CrystalTypeRecord } from '../extraction/crystal-type-record';
+import { clearCrystalResultMemos, crystalResultType } from './crystal-results';
 import { constantsNamed, innermostNamespace } from './ruby-constant-paths';
 import { isRubyDeclarationVisible, isRubySuiteFile } from './name-matcher';
 import { clearCrystalLookupMemos, CRYSTAL_BARE_NAME, crystalAncestry, crystalMethodOf, crystalShapeOf, crystalTypeNames, type CrystalSelf } from './crystal-lookup';
@@ -57,6 +60,8 @@ const NAME_CALL = new RegExp(`^(self\\.)?([a-z_]\\w*)\\.(${METHOD})$`);
 const BARE_CALL = new RegExp(`^${METHOD}$`);
 /** `Foo.m`, `::A::B.m`. */
 const CONSTANT_CALL = new RegExp(`^(::)?([A-Z]\\w*(?:::[A-Z]\\w*)*)\\.(${METHOD})$`);
+/** `Foo.m1.m2`: a call on what a class method, called with nothing, returns. */
+const RESULT_CALL = new RegExp(`^(::)?([A-Z]\\w*(?:::[A-Z]\\w*)*)\\.(${METHOD})\\.(${METHOD})$`);
 /** A type written as a plain constant path, and where it is written: its lookup starts there. */
 interface WrittenType {
   path: string;
@@ -78,6 +83,7 @@ const TYPE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<s
 /** Drops what was read of the declarations of a context whose caches are cleared. */
 export function clearCrystalReceiverMemos(context: ResolutionContext): void {
   clearCrystalLookupMemos(context);
+  clearCrystalResultMemos(context);
   IVAR_TYPES.delete(context);
   TYPE_RECORDS.delete(context);
   TYPE_PARAMETERS.delete(context);
@@ -120,7 +126,13 @@ export function matchCrystalCall(ref: UnresolvedRef, context: ResolutionContext)
     const owner = typeNamed(at, context);
     return onType(owner, true, constant[3]!, ref, context);
   }
-  // A receiver of any other shape (a chain, a literal, a call's result) has no type here.
+  const result = RESULT_CALL.exec(name);
+  if (result) {
+    const scope = innermostNamespace(ref, context)?.qualifiedName ?? '';
+    const type = crystalResultType(result[2]!, result[1] !== undefined, scope, result[3]!, ref.filePath, context);
+    return onInstance(type, result[4]!, ref, context);
+  }
+  // A receiver of any other shape (a longer chain, a literal, another call's result) has no type here.
   return null;
 }
 
@@ -225,10 +237,10 @@ function typeParametersAround(qn: string, context: ResolutionContext): ReadonlyS
   if (!memo) TYPE_PARAMETERS.set(context, (memo = new Map()));
   const hit = memo.get(qn);
   if (hit) return hit;
-  const names = new Set<string>();
-  for (let q = qn; q; q = q.includes('::') ? q.slice(0, q.lastIndexOf('::')) : '') {
-    for (const decl of typesNamed(q, context)) for (const p of typeRecord(decl, context).parameters) names.add(p);
-  }
+  // Each namespace is read once, however many are written in it.
+  const around = qn.includes('::') ? typeParametersAround(qn.slice(0, qn.lastIndexOf('::')), context) : [];
+  const names = new Set<string>(around);
+  for (const decl of typesNamed(qn, context)) for (const p of typeRecord(decl, context).parameters) names.add(p);
   memo.set(qn, names);
   return names;
 }

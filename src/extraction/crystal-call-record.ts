@@ -97,8 +97,16 @@ export function readCrystalShape(record: readonly string[]): CrystalCallShape {
   };
 }
 
-/** A def's record, for its node's `typeParameters`. */
-export function crystalTakesRecord(takes: CrystalTakes): string[] {
+/** What the last entry of a def's record starts with when it is no parameter but its result: no parameter can. */
+const RESULT_MARK = '>';
+/** What the record of a type's constant set to `T.new(…)` starts with. */
+const MADE_MARK = 'crystal:made';
+
+/**
+ * A def's record, for its node's `typeParameters`. `result` is the constant
+ * path its whole body is, if it is one (readCrystalResult).
+ */
+export function crystalTakesRecord(takes: CrystalTakes, result: string | null = null): string[] {
   const form = Object.keys(FORMS).find((k) => FORMS[k] === takes.form) ?? '';
   const flags = `${form}${takes.known ? '' : '?'}${takes.block === null ? 'y' : takes.block ? 'b' : ''}`;
   const written = (star: string, p: CrystalParameter): string => `${star}${p.optional ? '=' : ''}${p.name}${p.type ? `:${p.type}` : ''}`;
@@ -108,7 +116,24 @@ export function crystalTakesRecord(takes: CrystalTakes): string[] {
     ...(takes.splat ? [written('*', takes.splat)] : []),
     ...takes.named.map((p) => written('', p)),
     ...(takes.doubleSplat ? [written('**', takes.doubleSplat)] : []),
+    ...(result ? [RESULT_MARK + result] : []),
   ];
+}
+
+/** The constant path that is a def's whole body, `Conf::INSTANCE`; null for any other body. */
+export function readCrystalResult(record: readonly string[] | undefined): string | null {
+  const last = record?.[0] === TAKES_MARK ? record[record.length - 1]! : '';
+  return last.startsWith(RESULT_MARK) ? last.slice(RESULT_MARK.length) : null;
+}
+
+/** The record of a type's constant set to `T.new(…)`, for its node's `typeParameters`; `path` is '' for a bare `new`. */
+export function crystalMadeRecord(path: string): string[] {
+  return [MADE_MARK, path];
+}
+
+/** The path crystalMadeRecord wrote; null for a constant set to anything else. */
+export function readCrystalMade(record: readonly string[] | undefined): string | null {
+  return record?.[0] === MADE_MARK ? record[1] ?? null : null;
 }
 
 /** What crystalTakesRecord wrote; unknown for a def without a record. */
@@ -122,6 +147,7 @@ export function readCrystalTakes(record: readonly string[] | undefined): Crystal
     block: flags.includes('y') ? null : flags.includes('b'),
   };
   for (const written of record.slice(2)) {
+    if (written.startsWith(RESULT_MARK)) continue;
     const m = /^(\*{0,2})(=?)([^:]*)(?::([\s\S]*))?$/.exec(written);
     if (!m) return { ...takes, known: false };
     const p: CrystalParameter = { name: m[3]!, optional: m[2] !== '', type: m[4] ?? '' };
