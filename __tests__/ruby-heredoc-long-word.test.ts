@@ -123,7 +123,7 @@ function canon(result: ExtractionResult): { nodes: string[]; edges: string[]; re
 function wasmDump(text: string): string {
   const parser = getParser('ruby');
   if (!parser) throw new Error('no wasm parser for ruby');
-  const tree = parseWithinBudget(parser, text, BUDGET_MS);
+  const tree = parseWithinBudget(parser, text, 'ruby', BUDGET_MS);
   if (!tree) throw new Error('the wasm parse of a ruby text timed out');
   const out = [tree.rootNode.hasError ? 'E' : 'C'];
   const c = tree.walk();

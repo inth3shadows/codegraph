@@ -224,10 +224,23 @@ describe('Language Detection', () => {
     expect(detectLanguage('entry/src/main/ets/common/utils.ts')).toBe('typescript');
   });
 
+  it('should detect Crystal files', () => {
+    expect(detectLanguage('src/server.cr')).toBe('crystal');
+    expect(isSourceFile('src/server.cr')).toBe(true);
+  });
+
   it('should detect Nix files', () => {
     expect(detectLanguage('default.nix')).toBe('nix');
     expect(detectLanguage('pkgs/development/tools/misc/codegraph/default.nix')).toBe('nix');
     expect(isSourceFile('default.nix')).toBe(true);
+  });
+
+  it('should detect F# implementation and script files, not signature files', () => {
+    // A `.fs` GLSL shader or Forth file is skipped when read: see fsharp-detection.test.ts.
+    expect(detectLanguage('src/Program.fs')).toBe('fsharp');
+    expect(detectLanguage('src/Library.fsi')).not.toBe('fsharp');
+    expect(detectLanguage('build.fsx')).toBe('fsharp');
+    expect(isSourceFile('src/Program.fs')).toBe(true);
   });
 
   it('should detect a .h whose only C++ signal is an export-macro class as cpp', () => {
@@ -334,6 +347,7 @@ describe('Language Support', () => {
     expect(languages).toContain('dart');
     expect(languages).toContain('solidity');
     expect(languages).toContain('nix');
+    expect(languages).toContain('fsharp');
   });
 });
 
@@ -542,6 +556,609 @@ in
     expect(node('package')?.isExported).toBe(true);
     expect(node('privateNested')?.isExported).toBe(false);
     expect(node('licenses')?.isExported).toBe(true);
+  });
+});
+
+describe('F# Extraction', () => {
+  const kindsAndNames = (result: ReturnType<typeof extractFromSource>) =>
+    result.nodes.filter((n) => n.kind !== 'file').map((n) => `${n.kind} ${n.qualifiedName}`);
+  const refs = (result: ReturnType<typeof extractFromSource>, kind: string) =>
+    result.unresolvedReferences.filter((r) => r.referenceKind === kind).map((r) => r.referenceName);
+
+  it('should extract namespaces, modules, functions, values and opens', () => {
+    const code = `
+namespace Shop.Core
+
+open System
+open Shop.Util
+
+module Calc =
+    let helper (x: int) = x * 2
+    let rec area s = helper s
+    let limit = 10
+`;
+    const result = extractFromSource('Calc.fs', code);
+
+    expect(kindsAndNames(result)).toEqual(
+      expect.arrayContaining([
+        'namespace Shop.Core',
+        'module Shop.Core::Calc',
+        'function Shop.Core::Calc::helper',
+        'function Shop.Core::Calc::area',
+        'variable Shop.Core::Calc::limit',
+      ])
+    );
+    expect(refs(result, 'imports')).toEqual(['System', 'Shop.Util']);
+    expect(refs(result, 'calls')).toContain('helper');
+  });
+
+  it('should name an open by what it opens, not by the scope it is written in', () => {
+    const result = extractFromSource('A.fs', 'namespace Shop.Core\n\nopen System\n');
+    expect(result.nodes.find((n) => n.kind === 'import')?.qualifiedName).toBe('System');
+  });
+
+  it('should keep a type that carries attributes', () => {
+    const code = `
+module M
+
+[<AbstractClass>]
+type Base(name: string) =
+    abstract Describe : unit -> string
+
+[<Struct>]
+type V = V of int
+
+[<RequireQualifiedAccess>]
+type Kind = A | B
+`;
+    const result = extractFromSource('M.fs', code);
+    const base = result.nodes.find((n) => n.name === 'Base');
+    expect(base?.kind).toBe('class');
+    expect(base?.decorators).toContain('AbstractClass');
+    expect(result.nodes.find((n) => n.name === 'V')?.kind).toBe('union');
+    expect(result.nodes.find((n) => n.name === 'Kind')?.kind).toBe('union');
+    expect(result.nodes.find((n) => n.qualifiedName === 'M::Base::Describe')?.kind).toBe('method');
+  });
+
+  it('should extract unions, records, enums, abbreviations and exceptions', () => {
+    const code = `
+module Types
+
+type Shape = Circle of float | Rect of float * float
+type Order = { Id: int; Name: string }
+type Color = Red = 1 | Green = 2
+type Ids = int list
+exception Boom of string
+`;
+    const result = extractFromSource('Types.fs', code);
+
+    expect(kindsAndNames(result)).toEqual(
+      expect.arrayContaining([
+        'union Types::Shape',
+        'enum_member Types::Shape::Circle',
+        'enum_member Types::Shape::Rect',
+        // A record is a class; `[<Struct>]` makes one a struct.
+        'class Types::Order',
+        'field Types::Order::Id',
+        'field Types::Order::Name',
+        'enum Types::Color',
+        'enum_member Types::Color::Red',
+        'type_alias Types::Ids',
+        'class Types::Boom',
+      ])
+    );
+  });
+
+  it('should emit extends for `inherit` and implements for `interface ... with`', () => {
+    const code = `
+module M
+
+type Derived(x: int) =
+    inherit Base("d")
+    interface System.IDisposable with
+        member _.Dispose() = cleanup ()
+    interface IComparable<Derived> with
+        member _.CompareTo(o) = 0
+`;
+    const result = extractFromSource('M.fs', code);
+    const derived = result.nodes.find((n) => n.name === 'Derived')!;
+
+    const from = (kind: string) =>
+      result.unresolvedReferences.filter((r) => r.referenceKind === kind && r.fromNodeId === derived.id).map((r) => r.referenceName);
+    expect(from('extends')).toEqual(['Base']);
+    // A type is named as written: the resolver reads the path by F#'s scope rules.
+    expect(from('implements')).toEqual(['System.IDisposable', 'IComparable']);
+    // The members of an interface implementation are the type's own.
+    expect(kindsAndNames(result)).toEqual(
+      expect.arrayContaining(['method M::Derived::Dispose', 'method M::Derived::CompareTo'])
+    );
+    expect(refs(result, 'calls')).toContain('cleanup');
+  });
+
+  it('should extract class `let` bindings, `val` fields, constructors and property accessors', () => {
+    const code = `
+module M
+
+type Counter(start: int) =
+    let mutable count = start
+    let bump y = count <- count + y
+    val mutable Extra : int
+    new() = Counter(0)
+    member this.Count with get () = count and set v = bump v
+    member val Auto = 0 with get, set
+    static member Create() = Counter(1)
+`;
+    const result = extractFromSource('M.fs', code);
+
+    expect(kindsAndNames(result)).toEqual(
+      expect.arrayContaining([
+        'field M::Counter::count',
+        'method M::Counter::bump',
+        'field M::Counter::Extra',
+        'method M::Counter::new',
+        'property M::Counter::Count',
+        'property M::Counter::Auto',
+        'method M::Counter::Create',
+      ])
+    );
+    // The setter body calls `bump`; the secondary constructor calls the primary one.
+    expect(refs(result, 'calls')).toEqual(expect.arrayContaining(['bump', 'Counter']));
+    expect(result.nodes.find((n) => n.name === 'Create')?.isStatic).toBe(true);
+  });
+
+  it('should read the whole parameter list and return type of a member', () => {
+    const code = [
+      'module M',
+      '',
+      'type C() =',
+      '    member this.Add x y = x + y',
+      '    member this.Typed(a: int) : string = helper a',
+      '    member this.Area = 1',
+      '',
+    ].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    const sig = (name: string) => result.nodes.find((n) => n.name === name)?.signature;
+
+    expect(sig('Add')).toBe('x y');
+    expect(sig('Typed')).toBe('(a: int) : string');
+    expect(result.nodes.find((n) => n.name === 'Add')?.kind).toBe('method');
+    expect(result.nodes.find((n) => n.name === 'Area')?.kind).toBe('property');
+    // Neither the parameters nor the name are walked as the body.
+    expect(refs(result, 'calls')).toEqual(['helper']);
+  });
+
+  it('should keep a class `let` private to its class', () => {
+    const code = ['module M', '', 'type C() =', '    let helper y = y', '    let state = 0', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    for (const name of ['helper', 'state']) {
+      const node = result.nodes.find((n) => n.name === name)!;
+      expect(node.isExported).toBe(false);
+      expect(node.visibility).toBe('private');
+    }
+  });
+
+  it('should treat `struct ... end` as a struct and keep its `val` fields', () => {
+    const result = extractFromSource('M.fs', 'module M\n\ntype Pt = struct\n    val X: int\nend\n');
+    expect(kindsAndNames(result)).toEqual(expect.arrayContaining(['struct M::Pt', 'field M::Pt::X']));
+  });
+
+  it('should name an active pattern by its banana clips', () => {
+    const result = extractFromSource('M.fs', 'module M\n\nlet (|Even|Odd|) n = if n % 2 = 0 then Even else Odd\n');
+    expect(kindsAndNames(result)).toContain('function M::(|Even|Odd|)');
+  });
+
+  it('should read access modifiers off the declaration', () => {
+    const code = `
+module M
+
+let private hidden x = x
+let internal shared x = x
+let open' x = x
+type private Secret = A | B
+type Holder() =
+    member private this.Inner() = 1
+    member internal this.Mid() = 2
+    static member private Make() = 3
+    member this.Open() = 4
+`;
+    const result = extractFromSource('M.fs', code);
+    const node = (name: string) => result.nodes.find((n) => n.name === name)!;
+
+    expect(node('hidden').isExported).toBe(false);
+    expect(node('hidden').visibility).toBe('private');
+    expect(node('shared').isExported).toBe(true);
+    expect(node('shared').visibility).toBe('internal');
+    expect(node('open\'').isExported).toBe(true);
+    expect(node('Secret').isExported).toBe(false);
+    expect(node('Inner').isExported).toBe(false);
+    expect(node('Mid').isExported).toBe(true);
+    expect(node('Make').isExported).toBe(false);
+    expect(node('Make').isStatic).toBe(true);
+    expect(node('Open').isExported).toBe(true);
+  });
+
+  it('should extract calls through application, pipes and qualified names', () => {
+    const code = `
+module M
+
+let run xs =
+    xs |> List.map Helpers.double |> Seq.sum |> ignore
+    Logger.info "done"
+    compute 1 2
+`;
+    const result = extractFromSource('M.fs', code);
+
+    // A callee is recorded as written, its qualifier with it.
+    expect(refs(result, 'calls')).toEqual(expect.arrayContaining(['List.map', 'Seq.sum', 'ignore', 'Logger.info', 'compute']));
+    // `Helpers.double` is handed to `List.map`, not called here.
+    expect(refs(result, 'calls')).not.toContain('Helpers.double');
+    expect(refs(result, 'references')).toContain('Helpers.double');
+  });
+
+  it('should reference the types a signature names, and skip primitives', () => {
+    const code = `
+module M
+
+type Order = { Id: int; Customer: Customer; Lines: OrderLine list }
+
+let total (o: Order) (rate: Rate) : Money = Money 0
+`;
+    const result = extractFromSource('M.fs', code);
+    const from = (name: string) =>
+      result.unresolvedReferences
+        .filter((r) => r.referenceKind === 'references' && r.fromNodeId === result.nodes.find((n) => n.name === name)!.id)
+        .map((r) => r.referenceName)
+        .sort();
+
+    expect(from('Customer')).toEqual(['Customer']);
+    expect(from('Lines')).toEqual(['OrderLine']);
+    expect(from('Id')).toEqual([]);
+    expect(from('total')).toEqual(['Money', 'Order', 'Rate']);
+    // Typed parameters followed by a return type still make a function.
+    const total = result.nodes.find((n) => n.name === 'total')!;
+    expect(total.kind).toBe('function');
+    expect(total.signature).toBe('(o: Order) (rate: Rate) : Money');
+  });
+
+  it('should read an object expression as an anonymous class that implements the interface', () => {
+    const code = ['module M', '', 'let make () =', '    { new IDisposable with', '        member _.Dispose() = cleanup () }', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    const make = result.nodes.find((n) => n.name === 'make')!;
+    const anon = result.nodes.find((n) => n.name === '<IDisposable$anon@4>')!;
+    const dispose = result.nodes.find((n) => n.name === 'Dispose')!;
+    const from = (id: string, kind: string) =>
+      result.unresolvedReferences.filter((r) => r.referenceKind === kind && r.fromNodeId === id).map((r) => r.referenceName);
+
+    expect(anon.kind).toBe('class');
+    // The class is declared inside the function that builds it.
+    expect(dispose.qualifiedName).toBe('M::make::<IDisposable$anon@4>::Dispose');
+    // The object implements the interface; the function builds it; the member does what the member does.
+    expect(from(anon.id, 'implements')).toEqual(['IDisposable']);
+    expect(from(make.id, 'implements')).toEqual([]);
+    expect(from(make.id, 'instantiates')).toEqual(['IDisposable']);
+    expect(from(dispose.id, 'calls')).toEqual(['cleanup']);
+    expect(from(make.id, 'calls')).toEqual([]);
+  });
+
+  it('should read an object expression over a class as extending it, its arguments evaluated where it is built', () => {
+    const code = ['module M', '', 'let make () = { new Base(seed ()) with override _.Speak() = "x" }', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    const make = result.nodes.find((n) => n.name === 'make')!;
+    const anon = result.nodes.find((n) => n.name.startsWith('<Base$anon'))!;
+    const from = (id: string, kind: string) =>
+      result.unresolvedReferences.filter((r) => r.referenceKind === kind && r.fromNodeId === id).map((r) => r.referenceName);
+
+    expect(from(anon.id, 'extends')).toEqual(['Base']);
+    expect(from(make.id, 'calls')).toEqual(['seed']);
+  });
+
+  it('should read the kinds F# gives its types and members', () => {
+    const code = [
+      'module M',
+      '',
+      '[<Struct>]',
+      'type P = { X: int }',
+      'type H = delegate of int -> unit',
+      'type I =',
+      '    abstract Run : unit -> unit',
+      '    abstract Two : int * int -> int',
+      '    abstract OnChange : (int -> unit)',
+      'type B() =',
+      '    abstract Speak : unit -> string',
+      '    default _.Speak() = "base"',
+      '',
+    ].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    const kind = (qn: string) => result.nodes.filter((n) => n.qualifiedName === qn).map((n) => n.kind);
+
+    expect(kind('M::P')).toEqual(['struct']);
+    expect(kind('M::H')).toEqual(['class']);
+    expect(result.nodes.find((n) => n.qualifiedName === 'M::H')?.decorators).toContain('delegate');
+    expect(kind('M::I::Run')).toEqual(['method']);
+    expect(kind('M::I::Two')).toEqual(['method']);
+    // A function-typed property: the arrow is inside the parentheses.
+    expect(kind('M::I::OnChange')).toEqual(['property']);
+    // `abstract` with its `default` is one virtual member.
+    expect(kind('M::B::Speak')).toEqual(['method']);
+  });
+
+  it('should extract the bindings and types joined by `and`', () => {
+    const code = [
+      'module rec Rec',
+      '',
+      'let even n = if n = 0 then true else odd (n - 1)',
+      'and odd n = if n = 0 then false else even (n - 1)',
+      '',
+      'type A = { X: B }',
+      'and B = { Y: int }',
+      'and C() =',
+      '    member this.Area = 1',
+      '',
+    ].join(String.fromCharCode(10));
+    const result = extractFromSource('Rec.fs', code);
+
+    expect(kindsAndNames(result)).toEqual(
+      expect.arrayContaining(['function Rec::even', 'function Rec::odd', 'class Rec::A', 'class Rec::B', 'class Rec::C'])
+    );
+    // The body of `odd` is odd's own: it calls `even`, not the other way round.
+    const odd = result.nodes.find((n) => n.name === 'odd')!;
+    expect(result.unresolvedReferences.filter((r) => r.referenceKind === 'calls' && r.fromNodeId === odd.id).map((r) => r.referenceName)).toEqual(['even']);
+  });
+
+  it('should treat a member without an argument list as a property', () => {
+    const code = ['module M', '', 'type C() =', '    member this.Area = 1', '    member this.Total() = 2', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    expect(result.nodes.find((n) => n.name === 'Area')?.kind).toBe('property');
+    expect(result.nodes.find((n) => n.name === 'Total')?.kind).toBe('method');
+  });
+
+  it('should not call an operator that only appears as syntax or as a standard value', () => {
+    const code = ['module M', '', 'let f x = match x with | true -> 1 | false -> 0', 'let g = id >> (=) 1', ''].join(String.fromCharCode(10));
+    const calls = refs(extractFromSource('M.fs', code), 'calls');
+    expect(calls).not.toContain('(|)');
+    expect(calls).not.toContain('(=)');
+  });
+
+  it('should call a project operator but not a standard one', () => {
+    const code = ['module M', '', 'let (+++) a b = a + b', 'let use1 () = 1 +++ 2', 'let use2 () = 1 + 2', ''].join(String.fromCharCode(10));
+    const calls = refs(extractFromSource('M.fs', code), 'calls');
+    expect(calls).toContain('(+++)');
+    expect(calls).not.toContain('(+)');
+  });
+
+  it('should extract every name a destructuring binding introduces', () => {
+    const code = ['module M', '', 'let x, y = 1, 2', 'let (a1, b1) = foo ()', 'let { Name = n; Age = age } = person', 'let _, kept = 1, 2', ''].join(String.fromCharCode(10));
+    const names = extractFromSource('M.fs', code).nodes.filter((n) => n.kind === 'variable').map((n) => n.name);
+
+    expect(names).toEqual(['x', 'y', 'a1', 'b1', 'n', 'age', 'kept']);
+  });
+
+  it('should credit the initializer of a destructuring binding to every name it binds', () => {
+    const code = ['module M', '', 'let x, y = make ()', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    for (const name of ['x', 'y']) {
+      const id = result.nodes.find((n) => n.name === name)!.id;
+      expect(result.unresolvedReferences.filter((r) => r.referenceKind === 'calls' && r.fromNodeId === id).map((r) => r.referenceName)).toEqual(['make']);
+    }
+  });
+
+  it('should scope declarations of `namespace global` under a namespace named global', () => {
+    const code = ['namespace global', '', 'type Gt() =', '    member _.X = 1', ''].join(String.fromCharCode(10));
+    expect(kindsAndNames(extractFromSource('G.fs', code))).toEqual(
+      expect.arrayContaining(['namespace global', 'class global::Gt', 'property global::Gt::X'])
+    );
+  });
+
+  it('should read a function whose attributes are written after `let`', () => {
+    const code = ['module M', '', 'let [<Fact>] ``a test`` () = helper ()', 'let [<Literal>] K = 3', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    const test = result.nodes.find((n) => n.name === '``a test``')!;
+
+    expect(test.kind).toBe('function');
+    expect(test.decorators).toContain('Fact');
+    // `[<Literal>]` makes a compile-time constant.
+    expect(result.nodes.find((n) => n.name === 'K')?.kind).toBe('constant');
+    // An attribute is not a type the signature uses.
+    expect(refs(result, 'references')).toEqual([]);
+    expect(refs(result, 'calls')).toEqual(['helper']);
+  });
+
+  it('should call a type through explicit type arguments', () => {
+    const code = ['module M', '', 'let a = new Foo(1)', 'let b = new Bar<int>(2)', 'let c = Baz<int>(3)', ''].join(String.fromCharCode(10));
+    expect(refs(extractFromSource('M.fs', code), 'calls')).toEqual(['Foo', 'Bar', 'Baz']);
+  });
+
+  it('should keep the attributes and access of a module', () => {
+    const code = ['module M', '', '[<AutoOpen>]', 'module Inner =', '    let f x = x', '', 'module private Hidden =', '    let g x = x', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    expect(result.nodes.find((n) => n.name === 'Inner')?.decorators).toEqual(['AutoOpen']);
+    expect(result.nodes.find((n) => n.name === 'Hidden')?.isExported).toBe(false);
+  });
+
+  it('should not call a property read that is passed as an argument', () => {
+    const code = ['module M', '', 'let f bb lo xs = bb.EmitZ32 lo.Length', 'let g xs = List.map LogEvent.information xs', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    const calls = refs(result, 'calls');
+
+    expect(calls).toContain('bb.EmitZ32');
+    expect(calls.filter((c) => c.endsWith('Length'))).toEqual([]);
+    // A function handed on through its module is a reference to it, not a call.
+    expect(calls).not.toContain('LogEvent.information');
+    expect(refs(result, 'references')).toContain('LogEvent.information');
+  });
+
+  it('should find the callee that follows an infix operator, and a pipe once', () => {
+    const code = ['module M', '', 'let r = foo 1 + bar 2', 'let s = foo 1 * bar 2 - baz 3', 'let t x = x |> f 1', ''].join(String.fromCharCode(10));
+    const calls = refs(extractFromSource('M.fs', code), 'calls');
+
+    expect(calls).toEqual(expect.arrayContaining(['foo', 'bar', 'baz']));
+    expect(calls.filter((c) => c === 'f')).toHaveLength(1);
+  });
+
+  it('should extract bindings named in any script', () => {
+    const code = ['module M', '', 'let Δ, Ω = 1, 2', ''].join(String.fromCharCode(10));
+    expect(extractFromSource('M.fs', code).nodes.filter((n) => n.kind === 'variable').map((n) => n.name)).toEqual(['Δ', 'Ω']);
+  });
+
+  it('should extract every binding of `let rec ... and ...`', () => {
+    const code = ['module M', '', 'let rec even n = odd (n - 1)', '', 'and odd n = even (n - 1)', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    const callsOf = (name: string) => {
+      const id = result.nodes.find((n) => n.name === name)!.id;
+      return result.unresolvedReferences.filter((r) => r.referenceKind === 'calls' && r.fromNodeId === id).map((r) => r.referenceName);
+    };
+
+    expect(result.nodes.filter((n) => n.kind === 'function').map((n) => n.name)).toEqual(['even', 'odd']);
+    expect(result.nodes.find((n) => n.name === 'even')?.decorators).toContain('rec');
+    expect(callsOf('even')).toEqual(['odd']);
+    expect(callsOf('odd')).toEqual(['even']);
+  });
+
+  it('should name `namespace rec` by its path, not by the keyword', () => {
+    const result = extractFromSource('M.fs', ['namespace rec Shop.Core', '', 'type A = { X: int }', ''].join(String.fromCharCode(10)));
+    expect(kindsAndNames(result)).toEqual(expect.arrayContaining(['namespace Shop.Core', 'class Shop.Core::A']));
+  });
+
+  it('should read a lambda binding as a function and keep signatures on one line', () => {
+    const code = ['module M', '', 'let f = fun x y -> x', 'let g (a: int,', '         b: int) = a', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+
+    expect(result.nodes.find((n) => n.name === 'f')?.kind).toBe('function');
+    expect(result.nodes.find((n) => n.name === 'f')?.signature).toBe('x y');
+    expect(result.nodes.find((n) => n.name === 'g')?.signature).not.toContain(String.fromCharCode(10));
+  });
+
+  it('should reference a union case where a pattern matches it, once', () => {
+    const code = ['module M', '', 'let area s =', '    match s with', '    | Circle r -> r', '    | Rect (w, h) -> w', '    | None -> 0.0', ''].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    const used = refs(result, 'references');
+
+    // Matching a case depends on it; nothing is called.
+    for (const name of ['Circle', 'Rect', 'None']) expect(used.filter((c) => c === name)).toHaveLength(1);
+    expect(refs(result, 'calls')).toEqual([]);
+    // The binding's own pattern is not a use, and what a rule binds is a local.
+    expect(used).not.toContain('area');
+    expect(used).not.toContain('r');
+  });
+
+  it('should not call the text of an SRTP constraint, and should call a parenthesised function', () => {
+    const code = ['module M', '', 'let inline add (x: ^a) (y: ^a) = (^a : (static member (+) : ^a * ^a -> ^a) (x, y))', 'let use1 x = (helper) x', ''].join(String.fromCharCode(10));
+    const calls = refs(extractFromSource('M.fs', code), 'calls');
+
+    expect(calls.filter((c) => c.includes('^'))).toEqual([]);
+    expect(calls).toContain('helper');
+  });
+
+  it('should reference a name written as a value, unless a parameter or a local binds it', () => {
+    const code = [
+      'module M',
+      '',
+      'let a x = if x then Red else Green',
+      'let b = [Red; Green]',
+      'let c = f Red',
+      'let d = { Color = Red }',
+      'let e xs = List.map helper xs',
+      'let g helper xs = List.map helper xs',
+      '',
+    ].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    const used = refs(result, 'references');
+
+    expect(used.filter((c) => c === 'Red')).toHaveLength(4);
+    expect(used.filter((c) => c === 'Green')).toHaveLength(2);
+    // `helper` handed to `List.map` is the module's function, except where a parameter is named so.
+    expect(used.filter((c) => c === 'helper')).toHaveLength(1);
+    expect(refs(result, 'calls')).not.toContain('Red');
+  });
+
+  it('should read `function` bindings as functions and abstract slots without an arrow as properties', () => {
+    const code = [
+      'module M',
+      '',
+      'let g = function | A -> 1 | B -> 2',
+      'type T =',
+      '    abstract Foo : int with get, set',
+      '    abstract Bar : int',
+      '    abstract Baz : int -> int',
+      '',
+    ].join(String.fromCharCode(10));
+    const result = extractFromSource('M.fs', code);
+    const kind = (name: string) => result.nodes.find((n) => n.name === name)?.kind;
+
+    expect(kind('g')).toBe('function');
+    expect([kind('Foo'), kind('Bar'), kind('Baz')]).toEqual(['property', 'property', 'method']);
+  });
+
+  it('should emit one call per call site, qualified or not', () => {
+    const code = ['module M', '', 'let q = Deep.deep ()', 'let r xs = List.map (fun z -> z) xs', 'let s = plain 1', ''].join(String.fromCharCode(10));
+    const calls = refs(extractFromSource('M.fs', code), 'calls');
+
+    expect(calls.filter((c) => c === 'Deep.deep')).toHaveLength(1);
+    expect(calls.filter((c) => c === 'List.map')).toHaveLength(1);
+    expect(calls.filter((c) => c === 'plain')).toHaveLength(1);
+  });
+
+  it('should not take a record label, or a name a parameter shadows, for a call', () => {
+    const nl = String.fromCharCode(10);
+    const labels = ['module M', '', 'let mk c = { Customer = c; Status = Active }', ''].join(nl);
+    // `Active` is a value the record holds; the label `Customer` and the parameter `c` are no symbol's.
+    expect(refs(extractFromSource('M.fs', labels), 'references')).toEqual(['Active']);
+    expect(refs(extractFromSource('M.fs', labels), 'calls')).toEqual([]);
+
+    const shadowed = [
+      'module M',
+      '',
+      'type T() =',
+      '    member _.Run (f: int -> int, x) = f x',
+      'let apply (f: int -> int) x = f x',
+      'let lam = fun h -> h 1',
+      'let piped f xs = xs |> f',
+      'let rec go n = go n',
+      'let qualified (f: int) = Util.f f',
+      '',
+    ].join(nl);
+    expect(refs(extractFromSource('M.fs', shadowed), 'calls').sort()).toEqual(['Util.f', 'go']);
+  });
+
+  it('should keep a dot inside an operator or a backticked name', () => {
+    const code = ['module M', '', 'let (+.) a b = a', 'let r = (+.) 1 2', 'let s = ``my.fn`` 3', 'let v x = x |> Circle', ''].join(
+      String.fromCharCode(10),
+    );
+    const calls = refs(extractFromSource('M.fs', code), 'calls');
+
+    expect(calls).toContain('(+.)');
+    expect(calls).toContain('``my.fn``');
+    expect(calls.filter((c) => c === 'Circle')).toHaveLength(1);
+  });
+
+  it('should end the first type of an `and` chain where its own definition ends', () => {
+    const code = ['module M', '', 'type A = { X: int }', 'and B = { Y: int }', ''].join(String.fromCharCode(10));
+    const types = extractFromSource('M.fs', code).nodes;
+
+    expect(types.find((n) => n.name === 'A')?.endLine).toBe(3);
+    expect(types.find((n) => n.name === 'B')?.startLine).toBe(4);
+  });
+
+  it('should link `#load` in a script like an open file', () => {
+    const result = extractFromSource('build.fsx', '#r "nuget: Foo"\n#load "Helpers.fsx"\nopen Helpers\n');
+    expect(refs(result, 'imports')).toEqual(['Helpers.fsx', 'Helpers']);
+  });
+
+  it('should extract the calls a script or a module makes at its top level', () => {
+    const script = extractFromSource('build.fsx', 'let build () = 1\nlet test () = 2\nbuild ()\ntest () |> ignore\nTarget.runOrDefault "All"\n');
+    expect(refs(script, 'calls')).toEqual(expect.arrayContaining(['build', 'test', 'Target.runOrDefault']));
+    const fileNode = script.nodes.find((n) => n.kind === 'file')!;
+    expect(script.unresolvedReferences.filter((r) => r.referenceName === 'build').map((r) => r.fromNodeId)).toEqual([fileNode.id]);
+
+    const module = extractFromSource('M.fs', 'module M\nlet f () = 1\nf ()\nmodule Inner =\n    let g () = 2\n    g ()\n');
+    const owner = (name: string) => module.nodes.find((n) => n.id === module.unresolvedReferences.find((r) => r.referenceName === name)?.fromNodeId)?.qualifiedName;
+    expect(owner('f')).toBe('M');
+    expect(owner('g')).toBe('M::Inner');
+  });
+
+  it('should reference a type whose name starts with a non-ASCII capital', () => {
+    const result = extractFromSource('M.fs', 'module M\ntype Ä = { V: int }\nlet f (x: Ä) = x\n');
+    expect(refs(result, 'references')).toContain('Ä');
   });
 });
 
@@ -2970,6 +3587,707 @@ void publicFunction() {}
   });
 });
 
+describe('Crystal Extraction', () => {
+  const SOURCE = `require "http/server"
+require "./models/user"
+
+module Storage
+  VERSION = "1.0.0"
+
+  alias UserId = Int32 | String
+
+  enum Status
+    Active
+    Pending = 7
+  end
+
+  abstract class BaseRepo
+    abstract def fetch(id : UserId) : User?
+  end
+
+  class UserRepo < BaseRepo
+    include Enumerable(User)
+
+    getter name : String
+    property email : String?
+    class_getter total : Int32
+
+    @cache : Hash(UserId, User)
+    @@count = 0
+
+    def initialize(@name : String)
+      @cache = {} of UserId => User
+    end
+
+    def fetch(id : UserId) : User?
+      warm_cache
+      Loader.load(id)
+    end
+
+    def self.build : UserRepo
+      UserRepo.new("default")
+    end
+
+    private def warm_cache
+      1
+    end
+  end
+
+  struct Point
+    def initialize(@x : Float64)
+    end
+  end
+end
+`;
+
+  it('should extract module, class and struct declarations', () => {
+    const result = extractFromSource('src/storage.cr', SOURCE);
+
+    expect(result.nodes.find((n) => n.kind === 'module' && n.name === 'Storage')).toBeDefined();
+    expect(result.nodes.find((n) => n.kind === 'class' && n.name === 'UserRepo')).toBeDefined();
+    expect(result.nodes.find((n) => n.kind === 'class' && n.name === 'BaseRepo')).toBeDefined();
+    expect(result.nodes.find((n) => n.kind === 'struct' && n.name === 'Point')).toBeDefined();
+  });
+
+  it('should extract methods with visibility and self-receiver statics', () => {
+    const result = extractFromSource('src/storage.cr', SOURCE);
+
+    const fetch = result.nodes.find((n) => n.kind === 'method' && n.name === 'fetch' && n.qualifiedName.includes('UserRepo'));
+    expect(fetch).toBeDefined();
+    expect(fetch?.visibility).toBe('public');
+
+    // `private def warm_cache` — the def is wrapped in a visibility_modifier.
+    const warm = result.nodes.find((n) => n.kind === 'method' && n.name === 'warm_cache');
+    expect(warm?.visibility).toBe('private');
+
+    // `def self.build` is a class method.
+    const build = result.nodes.find((n) => n.kind === 'method' && n.name === 'build');
+    expect(build?.isStatic).toBe(true);
+
+    // An abstract def has no body but is still part of the type's contract.
+    expect(result.nodes.find((n) => n.kind === 'method' && n.qualifiedName.includes('BaseRepo'))).toBeDefined();
+  });
+
+  it('should extract accessor macros as properties', () => {
+    const result = extractFromSource('src/storage.cr', SOURCE);
+    const props = result.nodes.filter((n) => n.kind === 'property');
+
+    // getter/property/class_getter are how a Crystal type declares its public
+    // attributes — without them a class looks like it has no members.
+    expect(props.map((n) => n.name).sort()).toEqual(['email', 'name', 'total']);
+    expect(props.find((n) => n.name === 'total')?.isStatic).toBe(true);
+  });
+
+  it('should extract instance/class variables as fields and type-scope constants', () => {
+    const result = extractFromSource('src/storage.cr', SOURCE);
+
+    const cache = result.nodes.find((n) => n.kind === 'field' && n.name === '@cache');
+    expect(cache).toBeDefined();
+
+    const count = result.nodes.find((n) => n.kind === 'field' && n.name === '@@count');
+    expect(count?.isStatic).toBe(true);
+
+    expect(result.nodes.find((n) => n.kind === 'constant' && n.name === 'VERSION')).toBeDefined();
+  });
+
+  it('should extract enums with both valued and valueless members', () => {
+    const result = extractFromSource('src/storage.cr', SOURCE);
+
+    expect(result.nodes.find((n) => n.kind === 'enum' && n.name === 'Status')).toBeDefined();
+    const members = result.nodes.filter((n) => n.kind === 'enum_member').map((n) => n.name).sort();
+    // `Active` is a bare constant, `Pending = 7` a const_assign — both count.
+    expect(members).toEqual(['Active', 'Pending']);
+  });
+
+  it('should extract type aliases and requires', () => {
+    const result = extractFromSource('src/storage.cr', SOURCE);
+
+    expect(result.nodes.find((n) => n.kind === 'type_alias' && n.name === 'UserId')).toBeDefined();
+    const imports = result.nodes.filter((n) => n.kind === 'import').map((n) => n.name);
+    expect(imports).toContain('http/server');
+    expect(imports).toContain('./models/user');
+  });
+
+  it('should record inheritance, mixins and receiver-qualified calls', () => {
+    const result = extractFromSource('src/storage.cr', SOURCE);
+    const refs = result.unresolvedReferences ?? [];
+
+    // `class UserRepo < BaseRepo` carries the supertype on a `superclass` field.
+    expect(refs.find((r) => r.referenceKind === 'extends' && r.referenceName === 'BaseRepo')).toBeDefined();
+    // `include Enumerable(User)` references the bare module name.
+    expect(refs.find((r) => r.referenceKind === 'implements' && r.referenceName === 'Enumerable')).toBeDefined();
+    // `Loader.load(id)` must name the METHOD, not just the receiver.
+    expect(refs.find((r) => r.referenceKind === 'calls' && r.referenceName === 'Loader.load')).toBeDefined();
+    // Parenthesis-less, receiver-less `warm_cache` is a call, not an identifier.
+    expect(refs.find((r) => r.referenceKind === 'calls' && r.referenceName === 'warm_cache')).toBeDefined();
+    // `UserRepo.new(...)` is construction.
+    expect(refs.find((r) => r.referenceKind === 'instantiates' && r.referenceName === 'UserRepo')).toBeDefined();
+    // Infix operators parse as calls in this grammar but must never be emitted
+    // (a relative `require` path legitimately starts with `.`, so scope to calls).
+    expect(
+      refs.find((r) => r.referenceKind === 'calls' && /^[^A-Za-z_]/.test(r.referenceName))
+    ).toBeUndefined();
+  });
+
+  it('should record the declared return type, not the colon before it', () => {
+    const result = extractFromSource('src/storage.cr', SOURCE);
+    const method = (owner: string, name: string) =>
+      result.nodes.find((n) => n.kind === 'method' && n.name === name && n.qualifiedName.includes(owner));
+
+    // `def fetch(id : UserId) : User?` — the nilable form resolves to its base type.
+    expect(method('UserRepo', 'fetch')?.returnType).toBe('User');
+    expect(method('BaseRepo', 'fetch')?.returnType).toBe('User');
+    expect(method('UserRepo', 'build')?.returnType).toBe('UserRepo');
+
+    const lib = extractFromSource('src/libc.cr', 'lib LibC\n  fun strlen(s : UInt8*) : SizeT\nend\n');
+    expect(lib.nodes.find((n) => n.name === 'strlen')?.returnType).toBe('SizeT');
+  });
+
+  it('should extract file-scope constants and variables without phantom names', () => {
+    const result = extractFromSource('src/app.cr', 'VERSION = "1.0"\nfoo = bar\nlow, high = 1, 9\n');
+
+    expect(result.nodes.find((n) => n.kind === 'constant' && n.name === 'VERSION')).toBeDefined();
+    // `bar` is the value being assigned, not a second declaration; a multiple
+    // assignment declares every target.
+    const variables = result.nodes.filter((n) => n.kind === 'variable').map((n) => n.name);
+    expect(variables).toEqual(['foo', 'low', 'high']);
+  });
+
+  it('should walk the value of a file-scope assignment', () => {
+    // The typical entry point of a Crystal HTTP app: the server and its handler
+    // live on the right-hand side of a top-level assignment.
+    const result = extractFromSource(
+      'src/app.cr',
+      'server = HTTP::Server.new do |ctx|\n  handle(ctx)\nend\nready = warm_up\n'
+    );
+    const refs = result.unresolvedReferences ?? [];
+    // A parenthesis-less call as the whole value is a call too.
+    expect(refs.find((r) => r.referenceKind === 'calls' && r.referenceName === 'warm_up')).toBeDefined();
+
+    expect(result.nodes.find((n) => n.kind === 'variable' && n.name === 'server')).toBeDefined();
+    // The path as written: its last segment alone is any namespace's `Server`.
+    expect(refs.find((r) => r.referenceKind === 'instantiates' && r.referenceName === 'HTTP::Server')).toBeDefined();
+    expect(refs.find((r) => r.referenceKind === 'calls' && r.referenceName === 'handle')).toBeDefined();
+  });
+
+  it('should not treat a bare local variable or parameter as a call', () => {
+    const result = extractFromSource(
+      'src/runner.cr',
+      'def run(input)\n  total = 1\n  total\n  input\n  [1].each { |item| item }\n  helper\nend\n'
+    );
+    const calls = (result.unresolvedReferences ?? [])
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => r.referenceName);
+
+    // A local, a method parameter and a block parameter are values, not calls.
+    expect(calls).not.toContain('total');
+    expect(calls).not.toContain('input');
+    expect(calls).not.toContain('item');
+    // `helper` is never assigned or declared here, so it is a parenthesis-less call.
+    expect(calls).toContain('helper');
+  });
+
+  it('should not declare a variable for an attribute or index assignment', () => {
+    const result = extractFromSource('src/app.cr', 'Kemal.config.port = 3000\nENV["X"] = "y"\n');
+    const refs = result.unresolvedReferences ?? [];
+
+    // Setting an attribute or an element declares nothing...
+    expect(result.nodes.filter((n) => n.kind === 'variable' || n.kind === 'constant')).toEqual([]);
+    // ...but the receiver chain is still a call.
+    expect(refs.find((r) => r.referenceKind === 'calls' && r.referenceName === 'Kemal.config')).toBeDefined();
+  });
+
+  it('should keep a block-local variable inside its block', () => {
+    const result = extractFromSource(
+      'src/runner.cr',
+      'def run\n  [1].each do |i|\n    setup = i\n  end\n  [2].each do |j|\n    setup\n  end\n  teardown\nend\n' +
+        'def stop\n  [1].each { |i| teardown = i }\n  teardown\nend\n'
+    );
+    const calls = (result.unresolvedReferences ?? [])
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => r.referenceName);
+
+    // A local assigned in a block is not visible in a sibling block...
+    expect(calls).toContain('setup');
+    // ...nor after the block, so `teardown` in `stop` is a call.
+    expect(calls.filter((c) => c === 'teardown')).toHaveLength(2);
+  });
+
+  it('should name generic types without their type parameters', () => {
+    const result = extractFromSource(
+      'src/box.cr',
+      'class Box(T)\n  def initialize\n  end\nend\nmodule Enumer(T)\nend\nstruct Pair(K, V)\n  def first\n  end\nend\nb = Box(Int32).new\nBox(Int32).build\n'
+    );
+    const refs = result.unresolvedReferences ?? [];
+
+    expect(result.nodes.find((n) => n.kind === 'class' && n.name === 'Box')).toBeDefined();
+    expect(result.nodes.find((n) => n.kind === 'module' && n.name === 'Enumer')).toBeDefined();
+    expect(result.nodes.find((n) => n.kind === 'struct' && n.name === 'Pair')).toBeDefined();
+    const init = result.nodes.find((n) => n.kind === 'method' && n.name === 'initialize');
+    expect(init?.qualifiedName).not.toContain('(');
+    // A generic instantiation targets the bare type, as its declaration is named.
+    expect(refs.find((r) => r.referenceKind === 'instantiates' && r.referenceName === 'Box')).toBeDefined();
+    expect(refs.find((r) => r.referenceKind === 'calls' && r.referenceName === 'Box.build')).toBeDefined();
+  });
+
+  it('should name an accessor after the methods its macro defines', () => {
+    // `getter? x` defines only `x?`; `getter! x` defines `x?` (nilable) and `x`.
+    const result = extractFromSource(
+      'src/conf.cr',
+      'class Conf\n' +
+        '  getter? ready : Bool = true\n' +
+        '  property? flag = false\n' +
+        '  class_getter? loaded = false\n' +
+        '  getter! owner : String\n' +
+        '  property plain = 1\n' +
+        '  getter? one, two\n' +
+        'end\n'
+    );
+    const names = result.nodes.filter((n) => n.kind === 'property').map((n) => n.name).sort();
+
+    expect(names).toEqual(['flag?', 'loaded?', 'one?', 'owner', 'owner?', 'plain', 'ready?', 'two?']);
+
+    // The query form of a bang accessor returns nil when the value is unset.
+    const signature = (name: string) => result.nodes.find((n) => n.name === name)?.signature;
+    expect(signature('owner')).toBe('owner : String');
+    expect(signature('owner?')).toBe('owner? : String?');
+    expect(signature('ready?')).toBe('ready? : Bool = true');
+  });
+
+  it('should attribute the block of a lazy accessor to the accessor', () => {
+    // `getter x : T { build }` computes the value on first read: the block is
+    // the accessor's body.
+    const result = extractFromSource(
+      'src/lazy.cr',
+      'class Conf\n' +
+        '  getter cache : Cache { Cache.build(2) }\n' +
+        '  getter? ready : Bool { check_ready }\n' +
+        '  getter plain = 1\n' +
+        'end\n'
+    );
+    const from = (name: string) => {
+      const prop = result.nodes.find((n) => n.kind === 'property' && n.name === name);
+      expect(prop, name).toBeDefined();
+      return (result.unresolvedReferences ?? [])
+        .filter((r) => r.fromNodeId === prop!.id && r.referenceKind === 'calls')
+        .map((r) => r.referenceName);
+    };
+
+    expect(from('cache')).toEqual(['Cache.build']);
+    expect(from('ready?')).toEqual(['check_ready']);
+    expect(from('plain')).toEqual([]);
+  });
+
+  it('should mark accessor macros under private as private', () => {
+    const result = extractFromSource(
+      'src/account.cr',
+      'class Account\n  private getter secret : String\n  getter shown : Int32\nend\n'
+    );
+    const prop = (name: string) => result.nodes.find((n) => n.kind === 'property' && n.name === name);
+
+    expect(prop('secret')?.visibility).toBe('private');
+    expect(prop('shown')?.visibility).toBe('public');
+  });
+
+  it('should record a parenthesis-less call used as a value', () => {
+    const result = extractFromSource(
+      'src/go.cr',
+      'def go(x)\n  r = compute\n  y = x\n  return compute2\nend\ndef give(z)\n  return z\nend\n'
+    );
+    const calls = (result.unresolvedReferences ?? [])
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => r.referenceName);
+
+    expect(calls).toContain('compute');
+    expect(calls).toContain('compute2');
+    // A parameter in value position is still a value.
+    expect(calls).not.toContain('x');
+    expect(calls).not.toContain('z');
+  });
+
+  it('should treat a rescue variable and proc parameters as locals', () => {
+    const result = extractFromSource(
+      'src/guard.cr',
+      'def guard\n  work\nrescue ex : Exception\n  ex\nend\n' +
+        'def retry_it\n  begin\n    work\n  rescue err : Exception\n    err\n  end\nend\n' +
+        'def mapper\n  ->(v : Int32) { v }\nend\n'
+    );
+    const calls = (result.unresolvedReferences ?? [])
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => r.referenceName);
+
+    expect(calls).toContain('work');
+    expect(calls).not.toContain('ex');
+    expect(calls).not.toContain('err');
+    expect(calls).not.toContain('v');
+  });
+
+  it('should extract a struct with no body', () => {
+    const result = extractFromSource('src/marker.cr', 'struct Marker < Base(Int32)\nend\n');
+    const refs = result.unresolvedReferences ?? [];
+
+    // Crystal has no forward declarations: an empty struct is a definition.
+    expect(result.nodes.find((n) => n.kind === 'struct' && n.name === 'Marker')).toBeDefined();
+    expect(refs.find((r) => r.referenceKind === 'extends' && r.referenceName === 'Base')).toBeDefined();
+  });
+
+  it('should walk accessor defaults and type-body initializers', () => {
+    const result = extractFromSource(
+      'src/service.cr',
+      'class Service\n' +
+        '  getter client = HTTP::Client.new(1)\n' +
+        '  property cache : Int32 = build_cache\n' +
+        '  REGISTRY = Registry.new\n' +
+        '  @@pool = build_pool(3)\n' +
+        '  @conn : DB::Connection = DB.open(1)\n' +
+        'end\n'
+    );
+    const refs = result.unresolvedReferences ?? [];
+    const has = (kind: string, name: string) =>
+      refs.some((r) => r.referenceKind === kind && r.referenceName === name);
+
+    expect(has('instantiates', 'HTTP::Client')).toBe(true);
+    expect(has('calls', 'build_cache')).toBe(true);
+    expect(has('instantiates', 'Registry')).toBe(true);
+    expect(has('calls', 'build_pool')).toBe(true);
+    expect(has('calls', 'DB.open')).toBe(true);
+  });
+
+  it('should walk a constant assigned inside a file-scope block', () => {
+    const result = extractFromSource(
+      'src/limits_spec.cr',
+      'describe "limits" do\n  LIMIT = compute_limit(2)\nend\n'
+    );
+    const refs = result.unresolvedReferences ?? [];
+
+    expect(refs.find((r) => r.referenceKind === 'calls' && r.referenceName === 'compute_limit')).toBeDefined();
+  });
+
+  it('should record bare calls in constant values, accessor chains and ||= at file scope', () => {
+    const result = extractFromSource(
+      'src/settings.cr',
+      'LIMIT = compute_limit\n' +
+        'cache ||= load_cache\n' +
+        'class Settings\n  MAX = build_max\n  getter base = 1\n  property derived = base\nend\n'
+    );
+    const refs = result.unresolvedReferences ?? [];
+    const calls = refs.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+
+    expect(calls).toContain('compute_limit');
+    expect(calls).toContain('build_max');
+    expect(calls).toContain('load_cache');
+    // `base` is the getter declared just above, not a local of the class body.
+    expect(calls).toContain('base');
+    expect(result.nodes.find((n) => n.kind === 'variable' && n.name === 'cache')).toBeDefined();
+  });
+
+  it('should treat a typed local as a local, not a parenthesis-less call', () => {
+    const result = extractFromSource(
+      'src/reader.cr',
+      'class Reader\n  def buffer\n    1\n  end\n\n  def run\n    buffer : Int32 = 5\n    buffer\n  end\nend\n'
+    );
+    const calls = (result.unresolvedReferences ?? []).filter((r) => r.referenceKind === 'calls');
+
+    expect(calls.map((r) => r.referenceName)).not.toContain('buffer');
+  });
+
+  it('should not see a local assigned inside a proc from the enclosing def', () => {
+    const result = extractFromSource(
+      'src/runner.cr',
+      'class Runner\n  def helper\n    1\n  end\n\n  def run\n    cb = ->{ helper = 1 }\n    helper\n  end\nend\n'
+    );
+    const calls = (result.unresolvedReferences ?? []).filter((r) => r.referenceKind === 'calls');
+
+    expect(calls.map((r) => r.referenceName)).toContain('helper');
+  });
+
+  it('should name a call on a constructed generic after the bare type', () => {
+    const result = extractFromSource('src/app.cr', 'def go\n  Box(Int32).new.run\nend\n');
+    const calls = (result.unresolvedReferences ?? []).filter((r) => r.referenceKind === 'calls');
+
+    expect(calls.map((r) => r.referenceName)).toContain('new Box().run');
+  });
+
+  it('should extract a record macro as a struct with its fields and block methods', () => {
+    const result = extractFromSource(
+      'src/geometry.cr',
+      'record Point, x : Int32, y : Int32\n\nrecord Segment, from : Point do\n  def length\n    1\n  end\nend\n'
+    );
+    const point = result.nodes.find((n) => n.kind === 'struct' && n.name === 'Point');
+    const segment = result.nodes.find((n) => n.kind === 'struct' && n.name === 'Segment');
+
+    expect(point).toBeDefined();
+    expect(segment).toBeDefined();
+    const fieldsOf = (owner: string) => result.nodes
+      .filter((n) => n.kind === 'property' && n.qualifiedName.includes(owner))
+      .map((n) => n.name)
+      .sort();
+    expect(fieldsOf('Point')).toEqual(['x', 'y']);
+    expect(fieldsOf('Segment')).toEqual(['from']);
+    const length = result.nodes.find((n) => n.kind === 'method' && n.name === 'length');
+    expect(length?.qualifiedName).toContain('Segment');
+    expect(
+      (result.unresolvedReferences ?? []).find((r) => r.referenceKind === 'calls' && r.referenceName === 'record')
+    ).toBeUndefined();
+  });
+
+  it('should not record a file-scope include as the file implementing the module', () => {
+    const result = extractFromSource('src/app.cr', 'include Helpers\n\nclass App\n  include Logging\nend\n');
+    const refs = result.unresolvedReferences ?? [];
+    const implemented = refs.filter((r) => r.referenceKind === 'implements').map((r) => r.referenceName);
+
+    expect(implemented).toEqual(['Logging']);
+    expect(refs.find((r) => r.referenceKind === 'references' && r.referenceName === 'Helpers')).toBeDefined();
+  });
+});
+
+describe('Crystal cross-file resolution', () => {
+  let tempDir: string;
+  let cg: CodeGraph;
+
+  beforeEach(() => {
+    tempDir = createTempDir();
+  });
+
+  afterEach(() => {
+    if (cg) cg.close();
+    if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('links a subclass to its parent, its mixin and the methods it calls', async () => {
+    const src = path.join(tempDir, 'src');
+    fs.mkdirSync(src, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(src, 'mixin.cr'),
+      `module Greetable
+  def greet : String
+    "hi"
+  end
+end
+`
+    );
+    fs.writeFileSync(
+      path.join(src, 'base.cr'),
+      `abstract class Base
+  abstract def run : Nil
+
+  def setup
+    1
+  end
+end
+`
+    );
+    fs.writeFileSync(
+      path.join(src, 'worker.cr'),
+      `require "./mixin"
+require "./base"
+
+class Worker < Base
+  include Greetable
+
+  def run : Nil
+    setup
+    greet
+    Helper.assist(1)
+  end
+end
+
+module Helper
+  def self.assist(n : Int32) : Int32
+    n * 2
+  end
+end
+`
+    );
+
+    cg = CodeGraph.initSync(tempDir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const worker = cg.getNodesByKind('class').find((n) => n.name === 'Worker');
+    expect(worker).toBeDefined();
+
+    // Inheritance and mixin both reach Worker from the other files.
+    for (const parentKind of ['class', 'module'] as const) {
+      const parent = cg.getNodesByKind(parentKind).find((n) => n.name === (parentKind === 'class' ? 'Base' : 'Greetable'));
+      expect(parent, parentKind).toBeDefined();
+      const impacted = [...cg.getImpactRadius(parent!.id, 3).nodes.values()].map((n) => n.name);
+      expect(impacted).toContain('Worker');
+    }
+
+    // `run` calls an inherited method, a mixed-in method, and a module method
+    // declared in the same file — all three must resolve to the method itself.
+    const run = cg.getNodesByKind('method').find((n) => n.name === 'run' && n.qualifiedName.includes('Worker'));
+    expect(run).toBeDefined();
+    // getCallees also reports `references` (here: the Helper module itself), so
+    // narrow to real call edges.
+    const callees = cg.getCallees(run!.id)
+      .filter((c) => c.edge.kind === 'calls')
+      .map((c) => c.node.name)
+      .sort();
+    expect(callees).toEqual(['assist', 'greet', 'setup']);
+  });
+
+  it('resolves a relative require to foo.cr and to foo/foo.cr', async () => {
+    const src = path.join(tempDir, 'src');
+    fs.mkdirSync(path.join(src, 'models'), { recursive: true });
+    fs.mkdirSync(path.join(src, 'store'), { recursive: true });
+    fs.writeFileSync(path.join(src, 'models', 'user.cr'), 'class User\nend\n');
+    fs.writeFileSync(path.join(src, 'store', 'store.cr'), 'class Store\nend\n');
+    fs.writeFileSync(path.join(src, 'app.cr'), 'require "./models/user"\nrequire "./store"\n');
+
+    cg = CodeGraph.initSync(tempDir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const files = cg.getNodesByKind('file');
+    for (const required of ['src/models/user.cr', 'src/store/store.cr']) {
+      const file = files.find((n) => n.filePath === required);
+      expect(file, required).toBeDefined();
+      const dependents = [...cg.getImpactRadius(file!.id, 2).nodes.values()].map((n) => n.filePath);
+      expect(dependents, required).toContain('src/app.cr');
+    }
+  });
+
+  it('tells a predicate accessor from a method of the same base name', async () => {
+    // The shape of Crystal's own compiler: `property? cross_compile` next to a
+    // method `cross_compile`. The property defines `cross_compile?` only.
+    fs.writeFileSync(
+      path.join(tempDir, 'compiler.cr'),
+      `class Compiler
+  property? cross_compile = false
+
+  def compile
+    cross_compile 1
+  end
+
+  def extension
+    cross_compile? ? ".o" : ""
+  end
+
+  private def cross_compile(unit)
+    unit
+  end
+end
+`
+    );
+
+    cg = CodeGraph.initSync(tempDir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const callees = (name: string) => {
+      const method = cg.getNodesByKind('method').find((n) => n.name === name);
+      expect(method, name).toBeDefined();
+      return cg
+        .getCallees(method!.id)
+        .filter((c) => c.edge.kind === 'calls')
+        .map((c) => `${c.node.kind} ${c.node.name}`);
+    };
+    expect(callees('compile')).toEqual(['method cross_compile']);
+    expect(callees('extension')).toEqual(['property cross_compile?']);
+  });
+
+  it('resolves a predicate or bang method called on a receiver', async () => {
+    fs.writeFileSync(
+      path.join(tempDir, 'conf.cr'),
+      `class Conf
+  def self.make?
+    nil
+  end
+
+  def valid?
+    true
+  end
+
+  def save!
+    true
+  end
+end
+
+def check(conf : Conf)
+  conf.valid?
+  conf.save!
+  Conf.make?
+end
+`
+    );
+
+    cg = CodeGraph.initSync(tempDir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const check = cg.getNodesByKind('function').concat(cg.getNodesByKind('method')).find((n) => n.name === 'check');
+    expect(check).toBeDefined();
+    const callees = cg.getCallees(check!.id).filter((c) => c.edge.kind === 'calls').map((c) => c.node.name).sort();
+    expect(callees).toEqual(['make?', 'save!', 'valid?']);
+  });
+
+  it('resolves an accessor read through a receiver to the accessor', async () => {
+    // An accessor macro defines methods: `conf.plain` calls one like any `def`.
+    fs.writeFileSync(
+      path.join(tempDir, 'conf.cr'),
+      `class Conf
+  property plain = 1
+  property? flag = false
+  getter! owner : String
+  class_getter? loaded = false
+end
+
+class Base
+  getter label = "base"
+end
+
+class Child < Base
+end
+
+def check(conf : Conf, child : Child)
+  conf.plain
+  conf.flag?
+  conf.owner
+  conf.owner?
+  Conf.loaded?
+  child.label
+end
+`
+    );
+
+    cg = CodeGraph.initSync(tempDir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const check = cg.getNodesByKind('function').concat(cg.getNodesByKind('method')).find((n) => n.name === 'check');
+    expect(check).toBeDefined();
+    const callees = cg
+      .getCallees(check!.id)
+      .filter((c) => c.edge.kind === 'calls')
+      .map((c) => `${c.node.kind} ${c.node.name}`)
+      .sort();
+    expect(callees).toEqual([
+      'property flag?',
+      'property label',
+      'property loaded?',
+      'property owner',
+      'property owner?',
+      'property plain',
+    ]);
+  });
+
+  it('does not resolve a Crystal bare call to a same-named method in another language', async () => {
+    fs.writeFileSync(path.join(tempDir, 'job.cr'), 'class Job\n  def run\n    prepare\n  end\nend\n');
+    fs.writeFileSync(path.join(tempDir, 'tool.rb'), 'class Tool\n  def prepare\n    1\n  end\nend\n');
+
+    cg = CodeGraph.initSync(tempDir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const run = cg.getNodesByKind('method').find((n) => n.name === 'run' && n.filePath === 'job.cr');
+    expect(run).toBeDefined();
+    expect(cg.getCallees(run!.id).filter((c) => c.edge.kind === 'calls').map((c) => c.node.name)).toEqual([]);
+  });
+});
+
 describe('Import Extraction', () => {
   describe('TypeScript/JavaScript imports', () => {
     it('should extract default imports', () => {
@@ -3711,6 +5029,25 @@ end
       const authMethod = result.nodes.find((n) => n.name === 'authenticate');
       expect(authMethod).toBeDefined();
       expect(authMethod?.qualifiedName).toBe('Discourse::Auth::AuthProvider::authenticate');
+    });
+  });
+
+  describe('Ruby operator method calls', () => {
+    it('should keep an explicit operator method call as a calls reference', () => {
+      // Crystal drops infix operators parsed as calls; Ruby shares that branch
+      // and must keep its own behavior for `receiver.+(arg)`.
+      const code = `
+class Invoice
+  def total(price, tax)
+    price.+(tax)
+  end
+end
+`;
+      const result = extractFromSource('app/models/invoice.rb', code);
+
+      expect(
+        result.unresolvedReferences.find((r) => r.referenceKind === 'calls' && r.referenceName === 'price.+')
+      ).toBeDefined();
     });
   });
 
@@ -14688,3 +16025,262 @@ describe('C++ COM interface declarations (#1519)', () => {
     expect(Buffer.byteLength(expected)).toBe(Buffer.byteLength(source));
   });
 });
+
+describe('Tcl Extraction', () => {
+  describe('Language detection', () => {
+    it('should detect Tcl files', () => {
+      expect(detectLanguage('main.tcl')).toBe('tcl');
+      expect(detectLanguage('pkgIndex.tcl')).toBe('tcl');
+      expect(detectLanguage('module.tm')).toBe('tcl');
+    });
+
+    it('should report Tcl as supported', () => {
+      expect(isLanguageSupported('tcl')).toBe(true);
+      expect(getSupportedLanguages()).toContain('tcl');
+    });
+  });
+
+  describe('Function extraction', () => {
+    it('should extract top-level procs as functions', () => {
+      const code = `
+proc main {argv} {
+    helper_process $argv
+    return 0
+}
+
+proc helper_process {data} {
+    puts "processing $data"
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const funcs = result.nodes.filter((n) => n.kind === 'function').map((n) => n.name);
+      expect(funcs).toContain('main');
+      expect(funcs).toContain('helper_process');
+      const main = result.nodes.find((n) => n.name === 'main');
+      expect(main?.language).toBe('tcl');
+      expect(main?.signature).toBe('{argv}');
+    });
+
+    it('should qualify procs inside a namespace eval as methods', () => {
+      const code = `
+namespace eval ::utils {
+    proc log {msg} {
+        puts $msg
+    }
+    proc incr_counter {} {
+        return 1
+    }
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const methods = result.nodes.filter((n) => n.kind === 'method');
+      const log = methods.find((m) => m.name === 'log');
+      expect(log?.qualifiedName).toBe('::utils::log');
+      const incr = methods.find((m) => m.name === 'incr_counter');
+      expect(incr?.qualifiedName).toBe('::utils::incr_counter');
+    });
+  });
+
+  describe('Import extraction', () => {
+    it('should emit import nodes for source and package require', () => {
+      const code = `
+source compat.tcl
+package require Tk
+`;
+      const result = extractFromSource('main.tcl', code);
+      const imports = result.nodes.filter((n) => n.kind === 'import').map((n) => n.name);
+      expect(imports).toContain('compat.tcl');
+      expect(imports).toContain('Tk');
+    });
+  });
+
+  describe('Call and builtin filtering', () => {
+    it('should mint call refs for user procs but claim builtins', () => {
+      const code = `
+proc helper_process {data} {
+    puts "processing $data"
+    return 1
+}
+
+proc main {argv} {
+    helper_process $argv
+    ::utils::log "go"
+    return 0
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const callRefs = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+      expect(callRefs).toContain('helper_process');
+      expect(callRefs).toContain('::utils::log');
+      expect(callRefs).not.toContain('puts');
+      expect(callRefs).not.toContain('return');
+    });
+
+    it('should claim absolute builtin invocations (::puts, ::set)', () => {
+      const code = `
+::set x 1
+::puts "hi"
+::utils::log "go"
+`;
+      const result = extractFromSource('main.tcl', code);
+      const callRefs = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+      expect(callRefs).not.toContain('::set');
+      expect(callRefs).not.toContain('::puts');
+      expect(callRefs).toContain('::utils::log');
+    });
+
+    it('should not mint call refs for dynamic command names', () => {
+      const code = `
+set handler ::utils::log
+$handler "go"
+0 1
+[$obj method] arg
+`;
+      const result = extractFromSource('main.tcl', code);
+      const callRefs = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+      expect(callRefs).not.toContain('$handler');
+      expect(callRefs).not.toContain('0');
+      expect(callRefs).not.toContain('$obj');
+    });
+
+    it('should claim TclOO class commands instead of minting call refs', () => {
+      // A class body is one braced word, so its `method`/`constructor` commands
+      // never become nodes — but each is a `command` node on the way in, and an
+      // unclaimed one made every project with a TclOO class look like it called
+      // something named `method`.
+      const code = `
+oo::class create Foo {
+    method bar {} { return 1 }
+    constructor {} { }
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const callRefs = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+      expect(callRefs).not.toContain('oo::class');
+      expect(callRefs).not.toContain('method');
+      expect(callRefs).not.toContain('constructor');
+    });
+  });
+
+  describe('Namespace qualification', () => {
+    it('should qualify a proc by its own absolute path', () => {
+      // `proc ::a::b::f` and `namespace eval ::a { namespace eval ::b { proc f
+      // … } }` are the same proc, so both are `f` at `::a::b::f`; before this,
+      // the first was a function named `::a::b::f` that no call could reach.
+      const code = `
+proc ::abs::f {} { return 1 }
+`;
+      const result = extractFromSource('main.tcl', code);
+      const f = result.nodes.find((n) => n.kind === 'method' || n.kind === 'function');
+      expect(f?.name).toBe('f');
+      expect(f?.qualifiedName).toBe('::abs::f');
+    });
+
+    it('should compose every enclosing namespace, however each level is spelled', () => {
+      // `namespace eval utils` is the root namespace `::utils` — a call writes
+      // the absolute path — and a nested relative level is cumulative. An
+      // absolute level starts again at the root, as Tcl's own `namespace eval`
+      // does: `namespace eval ::a { namespace eval ::b { proc x } }` defines
+      // `::b::x` (#3568 review, T5).
+      const code = `
+namespace eval utils {
+    proc ping {} { return 1 }
+}
+
+namespace eval ::a {
+    namespace eval ::b {
+        proc x {} { return 2 }
+    }
+    namespace eval c {
+        proc y {} { return 3 }
+    }
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const byName = (name: string) => result.nodes.find((n) => n.name === name);
+      expect(byName('ping')?.qualifiedName).toBe('::utils::ping');
+      expect(byName('x')?.qualifiedName).toBe('::b::x');
+      expect(byName('y')?.qualifiedName).toBe('::a::c::y');
+    });
+
+    it('should not qualify a proc by a `namespace` command that evaluates nothing', () => {
+      // `namespace export …` is the same node type; it must not become a receiver.
+      const code = `
+namespace export log
+proc log {msg} { puts $msg }
+`;
+      const result = extractFromSource('main.tcl', code);
+      const log = result.nodes.find((n) => n.name === 'log');
+      expect(log?.kind).toBe('function');
+      expect(log?.qualifiedName).toBe('log');
+    });
+  });
+
+  describe('Assignments and separators', () => {
+    it('should extract `set` assignments and skip a bare read', () => {
+      const code = `
+set x 1
+set y [expr {$x + 1}]
+set z 3
+proc read_one {} { set z }
+`;
+      const result = extractFromSource('main.tcl', code);
+      const variables = result.nodes.filter((n) => n.kind === 'variable').map((n) => n.name);
+      // File-scope assignments only — the `set z` read inside the proc is a
+      // read, and a proc-local assignment is not a file symbol.
+      expect(variables).toEqual(['x', 'y', 'z']);
+    });
+
+    it('should read a `;`-separated command and a CRLF line', () => {
+      // The vendored grammar carries a one-line scanner patch for exactly this
+      // (`;` glued to a word is a terminator, not word continuation) — see
+      // docs/grammars/tree-sitter-tcl.md. Both separators are everyday Tcl.
+      const semicolons = extractFromSource('a.tcl', 'set a 1;set b 2\nproc f {} { return 1 }\n');
+      expect(semicolons.errors).toEqual([]);
+      expect(semicolons.nodes.filter((n) => n.kind === 'variable').map((n) => n.name)).toEqual(['a', 'b']);
+
+      const crlf = extractFromSource('b.tcl', 'set a 1\r\nproc f {} { return 1 }\r\n');
+      expect(crlf.errors).toEqual([]);
+      expect(crlf.nodes.filter((n) => n.kind === 'function').map((n) => n.name)).toEqual(['f']);
+    });
+
+    it('should keep the definitions around a command the grammar cannot read', () => {
+      // `$arr(key)` (array-element substitution) is still an ERROR in the
+      // upstream grammar, so that command yields nothing — but it must not take
+      // the file's procs with it. Fixed upstream, then the wasm is rebuilt; the
+      // gap and its measured size are in docs/grammars/tree-sitter-tcl.md.
+      const code = `
+proc before {} {
+    puts $colors(-frame)
+    return 1
+}
+proc after {} { return 2 }
+`;
+      const result = extractFromSource('main.tcl', code);
+      const funcs = result.nodes.filter((n) => n.kind === 'function').map((n) => n.name);
+      expect(funcs).toEqual(['before', 'after']);
+    });
+  });
+
+  describe('Commands inside a function body', () => {
+    it('should import a `source` written inside a proc body, and not call it', () => {
+      // `bodyWalkerUsesVisitNode`: the body walker used to dispatch `callTypes`
+      // straight to a call, so a `source`/builtin inside a body still minted a
+      // call edge the top level claimed.
+      const code = `
+proc load_compat {} {
+    source compat.tcl
+    puts hi
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+      const imports = result.unresolvedReferences.filter((r) => r.referenceKind === 'imports').map((r) => r.referenceName);
+      expect(imports).toContain('compat.tcl');
+      expect(calls).not.toContain('source');
+      expect(calls).not.toContain('compat.tcl');
+      expect(calls).not.toContain('puts');
+    });
+  });
+});
+

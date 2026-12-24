@@ -39,6 +39,7 @@ import { RazorExtractor } from './razor-extractor';
 import { SvelteExtractor } from './svelte-extractor';
 import { AstroExtractor } from './astro-extractor';
 import { DfmExtractor } from './dfm-extractor';
+import { TclExtractor } from './languages/tcl';
 import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
@@ -52,6 +53,7 @@ import { frameworks } from './lazy-frameworks';
 import { pushAll } from '../utils';
 import { indexedMemberName } from '../search/object-member-names';
 import { importTypeModule, importTypeRecord } from './import-type-record';
+import { crystalCallRecord, crystalDefRecord, recordCrystalTypeHead } from './languages/crystal';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -405,12 +407,14 @@ function chainText(node: SyntaxNode, source: string): string {
  * The class a Ruby call receiver constructs, as written: `Foo` for
  * `Foo.new(key)`, `Billing::Card` for `Billing::Card.new`, `::Foo` for
  * `::Foo.new`. Null for any other receiver, a `new` on a value (`klass.new`)
- * among them.
+ * among them. Crystal shares this path: its generic instance `Box(Int32).new`
+ * (a node type Ruby's grammar never produces) constructs the bare `Box`.
  */
 function rubyConstructedClass(receiver: SyntaxNode, source: string): string | null {
   if (receiver.type !== 'call') return null;
   const method = getChildByField(receiver, 'method');
-  const made = getChildByField(receiver, 'receiver');
+  let made = getChildByField(receiver, 'receiver');
+  if (made?.type === 'generic_instance_type') made = made.namedChild(0);
   if (!method || getNodeText(method, source) !== 'new' || !made || !isRubyConstantPath(made)) return null;
   return getNodeText(made, source);
 }
@@ -1022,6 +1026,7 @@ export class TreeSitterExtractor {
   }
 
   private filePath: string;
+  private projectRoot: string | undefined;
   private language: Language;
   private source: string;
   private tree: Tree | null = null;
@@ -1157,9 +1162,10 @@ export class TreeSitterExtractor {
     filePath: string,
     source: string,
     language?: Language,
-    options?: { sourceIsPreParsed?: boolean; sourceAsWritten?: string }
+    options?: { sourceIsPreParsed?: boolean; sourceAsWritten?: string; projectRoot?: string }
   ) {
     this.filePath = filePath;
+    this.projectRoot = options?.projectRoot;
     this.source = source;
     this.language = language || detectLanguage(filePath, source);
     this.extractor = EXTRACTORS[this.language] || null;
@@ -1255,7 +1261,7 @@ export class TreeSitterExtractor {
       }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = indexParseBudgetMs(parsed.length);
-      this.tree = parseWithinBudget(parser, parsed, budgetMs);
+      this.tree = parseWithinBudget(parser, parsed, this.language, budgetMs);
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
       }
@@ -2370,6 +2376,11 @@ export class TreeSitterExtractor {
       newNode.decorators = [...(newNode.decorators ?? []), ...mods];
     }
 
+    if (this.language === 'crystal') {
+      const takes = crystalDefRecord(node);
+      if (takes) newNode.typeParameters = takes;
+    }
+
     this.nodes.push(newNode);
     if (!this.nodesById.has(newNode.id)) this.nodesById.set(newNode.id, newNode);
     if (this.language === 'pascal' && node.type === 'declProc' && (kind === 'method' || kind === 'function')) {
@@ -2517,6 +2528,7 @@ export class TreeSitterExtractor {
       pushScope: (nodeId) => self.nodeStack.push(nodeId),
       popScope: () => self.nodeStack.pop(),
       get filePath() { return self.filePath; },
+      get projectRoot() { return self.projectRoot; },
       get source() { return self.source; },
       get nodeStack() { return self.nodeStack; },
       get nodes() { return self.nodes; },
@@ -6446,31 +6458,55 @@ export class TreeSitterExtractor {
     // so a Ruby method's callers/impact were invisible (#1108 follow-up). Build
     // `receiver.method` so the resolver — and local-variable type inference —
     // can link it; `Foo.new` stays an instantiation.
-    if (this.language === 'ruby' && (node.type === 'call' || node.type === 'method_call')) {
+    // Crystal's grammar shapes `call` identically (receiver + method fields), so
+    // it rides the same path — with one extra guard: tree-sitter-crystal also
+    // parses INFIX OPERATORS as calls (`a + b` → method: operator "+"), which
+    // would emit a stream of unresolvable refs named "+"/"*"/"<=>". The guard is
+    // Crystal-only: Ruby parses infix operators as `binary`, so its `call` with an
+    // operator method is an explicit `price.+(tax)` and keeps its reference.
+    if (
+      (this.language === 'ruby' || this.language === 'crystal') &&
+      (node.type === 'call' || node.type === 'method_call')
+    ) {
       const methodNode = getChildByField(node, 'method');
+      if (this.language === 'crystal' && methodNode?.type === 'operator') return;
       const methodName = methodNode ? getNodeText(methodNode, this.source) : '';
       if (!methodName) return; // operator/element-reference call with no method name
       const receiverNode = getChildByField(node, 'receiver');
       const line = node.startPosition.row + 1;
       const column = node.startPosition.column;
+      // What the tree says of a Crystal call's receiver and arguments.
+      const recorded = this.language === 'crystal' ? { candidates: crystalCallRecord(node) } : {};
       if (!receiverNode) {
         // Bare `foo(...)` — just the method name (unchanged behavior).
-        this.unresolvedReferences.push({ fromNodeId: callerId, referenceName: methodName, referenceKind: 'calls', line, column });
+        this.unresolvedReferences.push({ fromNodeId: callerId, referenceName: methodName, referenceKind: 'calls', line, column, ...recorded });
         return;
       }
-      const receiverName = chainText(receiverNode, this.source);
+      // A Crystal generic instance (`Box(Int32).new`) names the bare type, which
+      // is how the generic declaration itself is named (`class Box(T)` → `Box`).
+      const receiverName = chainText(
+        this.language === 'crystal' && receiverNode.type === 'generic_instance_type'
+          ? receiverNode.namedChild(0) ?? receiverNode
+          : receiverNode,
+        this.source
+      );
       // `Foo.new` / `Foo::Bar.new` is construction — emit an `instantiates` ref to
       // the class (last `::` segment), preserving the "what creates X" edge.
       if (methodName === 'new') {
-        const className = receiverName.includes('::')
+        // Crystal keeps the path as written (`A::Store`, `::A::Store`): the
+        // resolver finds the class Crystal's constant lookup finds there, where
+        // the last segment alone is any namespace's `Store`.
+        const className = receiverName.includes('::') && this.language !== 'crystal'
           ? receiverName.slice(receiverName.lastIndexOf('::') + 2)
           : receiverName;
-        if (/^[A-Z]/.test(className)) {
+        if (/^(?:::)?[A-Z]/.test(className)) {
           this.unresolvedReferences.push({ fromNodeId: callerId, referenceName: className, referenceKind: 'instantiates', line, column });
           return;
         }
       }
-      const SKIP_RECEIVERS = new Set(['self', 'super']);
+      // Crystal's `super.m` is a call on what the superclass's method returned,
+      // which nothing types: it keeps its receiver and links nothing.
+      const SKIP_RECEIVERS = new Set(this.language === 'crystal' ? ['self'] : ['self', 'super']);
       const skip = SKIP_RECEIVERS.has(receiverName);
       // A call on what `Foo.new(…)` / `Billing::Card.new` made is a call on an
       // instance of that class: recorded as `new Foo().bar`, the shape a
@@ -6483,6 +6519,7 @@ export class TreeSitterExtractor {
         referenceKind: 'calls',
         line,
         column,
+        ...recorded,
       });
       // A capitalized (constant) receiver — `Foo.bar`, a class/module method call
       // — is itself a dependency on that constant; emit a `references` ref so a
@@ -8515,16 +8552,18 @@ export class TreeSitterExtractor {
       } else if (this.language === 'kotlin' && nodeType === 'infix_expression') {
         this.extractKotlinInfixCall(node);
       } else if (this.extractor!.extractBareCall) {
-        const calleeName = this.extractor!.extractBareCall(node, this.source);
-        if (calleeName && this.nodeStack.length > 0) {
+        const bare = this.extractor!.extractBareCall(node, this.source);
+        const call = typeof bare === 'string' ? { name: bare, at: node } : bare;
+        if (call && call.name && this.nodeStack.length > 0) {
           const callerId = this.nodeStack[this.nodeStack.length - 1];
           if (callerId) {
             this.unresolvedReferences.push({
               fromNodeId: callerId,
-              referenceName: calleeName,
+              referenceName: call.name,
               referenceKind: 'calls',
-              line: node.startPosition.row + 1,
-              column: node.startPosition.column,
+              line: call.at.startPosition.row + 1,
+              column: call.at.startPosition.column,
+              ...(this.language === 'crystal' ? { candidates: crystalCallRecord(node) } : {}),
             });
           }
         }
@@ -8840,6 +8879,34 @@ export class TreeSitterExtractor {
       for (const onType of node.childrenForFieldName('class')) {
         if (onType) pushDartTypeRefs(onType, classId, (ref) => this.unresolvedReferences.push(ref));
       }
+    }
+
+    // Crystal `class Foo < Bar` / `struct P < Base`: the supertype is a bare
+    // `constant` (or `generic_instance_type` for `< Base(T)`) carried on the
+    // `superclass` FIELD, not a distinct extends_clause-shaped node — so the
+    // type-matched loop below never sees it and every subclass would record no
+    // parent. Mixins (`include`/`extend`) are emitted separately by the
+    // Crystal extractor's visitNode hook.
+    if (this.language === 'crystal') {
+      const decl = this.nodesById.get(classId);
+      if (decl) recordCrystalTypeHead(decl, node);
+      const superclass = getChildByField(node, 'superclass');
+      if (superclass) {
+        // Reference the bare constant so it matches the parent's own
+        // declaration (`Base(T)` → `Base`).
+        const target =
+          superclass.type === 'generic_instance_type'
+            ? superclass.namedChild(0) ?? superclass
+            : superclass;
+        this.unresolvedReferences.push({
+          fromNodeId: classId,
+          referenceName: getNodeText(target, this.source),
+          referenceKind: 'extends',
+          line: target.startPosition.row + 1,
+          column: target.startPosition.column,
+        });
+      }
+      return;
     }
 
     // Look for extends/implements clauses
@@ -11261,7 +11328,8 @@ function extractWithGrammar(
   language: Language,
   // A whole C++ file (extractFromSource): the kernel is asked for the methods
   // its own macros define, never for an Objective-C++ file's C++ part.
-  mintCppMacroMethods = false
+  mintCppMacroMethods = false,
+  projectRoot?: string
 ): ExtractionResult {
   const kernelResult = tryKernelExtract(filePath, source, language, undefined, mintCppMacroMethods);
   if (kernelResult) return kernelResult;
@@ -11272,7 +11340,7 @@ function extractWithGrammar(
     filePath,
     deferredPre ?? source,
     language,
-    deferredPre != null ? { sourceIsPreParsed: true, sourceAsWritten: source } : undefined
+    deferredPre != null ? { sourceIsPreParsed: true, sourceAsWritten: source, projectRoot } : { projectRoot }
   );
   return extractor.extract();
 }
@@ -11288,7 +11356,8 @@ export function extractFromSource(
   filePath: string,
   source: string,
   language?: Language,
-  frameworkNames?: string[]
+  frameworkNames?: string[],
+  projectRoot?: string
 ): ExtractionResult {
   const detectedLanguage = language || detectLanguage(filePath, source);
   const fileExtension = path.extname(filePath).toLowerCase();
@@ -11345,6 +11414,11 @@ export function extractFromSource(
       tryKernelExtract(filePath, source, detectedLanguage, 'cfml') ??
       new CfmlExtractor(filePath, source, detectedLanguage,
         (text, language) => extractWithGrammar(filePath, text, language)).extract();
+  } else if (detectedLanguage === 'tcl') {
+    // A Tcl file: read whole by Tcl's own rules for commands and words
+    // (tcl-lexer.ts), never by the grammar, which is loaded for the viewer's
+    // highlighting only. There is no kernel Tcl.
+    result = new TclExtractor(filePath, source).extract();
   } else if (isFileLevelOnlyLanguage(detectedLanguage)) {
     // No symbol extraction at this stage — files are tracked at the file-record
     // level only. Framework extractors (Drupal routing yml, Spring `@Value`
@@ -11372,9 +11446,9 @@ export function extractFromSource(
     const objcpp =
       detectedLanguage === 'objc' && fileExtension === '.mm' && isGrammarLoaded('cpp')
         ? tryKernelExtract(filePath, source, 'objc', 'objcpp') ??
-          extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language))
+          extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language, false, projectRoot))
         : null;
-    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage, detectedLanguage === 'cpp');
+    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage, detectedLanguage === 'cpp', projectRoot);
     // C++ methods the file's own macros define, read from the original source
     // after either extractor so both mint them (cpp-macro-methods.ts): by the
     // kernel itself where it says so (kernelMintedCppMacroMethods).

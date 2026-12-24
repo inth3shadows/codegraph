@@ -653,5 +653,74 @@
       "files": "~27500",
       "question": "How does GHC take a single parsed module through renaming and type checking? Trace the flow from the driver's per-module compilation pipeline into the renamer and the typechecker entry points, and show where the typechecked result is handed back to the driver."
     }
+  ],
+  "F#": [
+    {
+      "name": "Giraffe",
+      "repo": "https://github.com/giraffe-fsharp/Giraffe",
+      "size": "Small",
+      "files": "~46",
+      "question": "How does a `routef` route read typed values out of the request path and hand them to its handler? Trace from `routef` through the format-string matching to where the handler built from those values runs."
+    },
+    {
+      "name": "Paket",
+      "repo": "https://github.com/fsprojects/Paket",
+      "size": "Medium",
+      "files": "~267",
+      "question": "When a user runs `paket install`, how does the command reach package resolution and then write the references into the project files? Trace from the `install` command handler through `SmartInstall` and the package resolver to `InstallIntoProjects`."
+    },
+    {
+      "name": "fsharp",
+      "repo": "https://github.com/dotnet/fsharp",
+      "size": "Large",
+      "files": "~5600",
+      "question": "How does the F# compiler driver take a command line through parsing, type checking, optimization and IL generation to the written assembly? Trace from `CompileFromCommandLineArguments` through the `main1`..`main6` phases to where the binary is written."
+    }
+  ],
+  "Crystal": [
+    {
+      "name": "kemal",
+      "repo": "https://github.com/kemalcr/kemal",
+      "size": "Small",
+      "files": "~79",
+      "question": "How does an incoming HTTP request get matched to the block registered by get \"/\" and end up writing a response? Trace the flow from the handler chain entry point to the route handler that invokes the user block."
+    },
+    {
+      "name": "lavinmq",
+      "repo": "https://github.com/cloudamqp/lavinmq",
+      "size": "Medium",
+      "files": "~508",
+      "question": "How does a message published by an AMQP client end up stored in a queue? Trace the flow from the client frame loop through the channel and exchange to the queue that persists the message."
+    },
+    {
+      "name": "crystal",
+      "repo": "https://github.com/crystal-lang/crystal",
+      "size": "Large",
+      "files": "~2450",
+      "question": "How does the compiler turn a parsed method call into typed IR? Trace the flow from the parser producing a Call node to the semantic pass that resolves and types it."
+    }
+  ],
+  "Tcl": [
+    {
+      "name": "piaware",
+      "repo": "https://github.com/flightaware/piaware",
+      "size": "Small",
+      "files": "~85",
+      "question": "How does piaware's main program start up and reach the ADS-B feed handlers? Trace from programs/piaware/main.tcl through the package procs it sources in package/ to the code that reads and decodes an incoming feed message."
+    },
+    {
+      "name": "hammerdb",
+      "repo": "https://github.com/TPC-Council/HammerDB",
+      "size": "Medium",
+      "files": "~180",
+      "question": "How does HammerDB drive a benchmark run for a specific database? Trace from the generic driver in src/generic/ to the per-database code in src/<db>/ and the generated script that is handed to the database's client."
+    },
+    {
+      "name": "tcllib",
+      "repo": "https://github.com/tcltk/tcllib",
+      "size": "Large",
+      "files": "~880",
+      "question": "How does a tcllib module reach the helpers another module defines? Trace one command from the package that registers it in pkgIndex.tcl down to the private procs it calls in other modules and namespaces."
+    }
   ]
 }

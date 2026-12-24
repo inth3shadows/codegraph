@@ -13,10 +13,26 @@
 >   run there: one the script defines or sources, the last definition read winning, never a
 >   same-named script, variable or unsourced file (upstream
 >   [#3098](https://github.com/colbymchenry/codegraph/pull/3098) by Omar-Elwazeery, with the
->   resolution fixed on the fork; `$(dirname "$0")` in a sourced file and one-line Bats tests
->   from its later commit). Fork-only on top: a library function reaches a sibling library
+>   resolution fixed on the fork; `$(dirname "$0")` in a sourced file, one-line Bats tests and a Windows test-teardown fix
+>   from its later commits). Fork-only on top: a library function reaches a sibling library
 >   when every script that sources it sees the same function, and a Bats `load` inside a `.bash`
 >   helper is read against the directory of the test that loads it.
+> - **Crystal (`.cr`) is indexed.** A call links to the method Crystal's own lookup picks: the
+>   nearest one through superclasses and mixins that the arguments fit, checked against the real
+>   compiler. A receiver whose type the code doesn't show gets no edge (upstream
+>   [#3376](https://github.com/colbymchenry/codegraph/pull/3376) by n-rodriguez, with the
+>   resolution fixed on the fork).
+> - **Tcl (`.tcl`) is indexed.** A call links to the proc Tcl's own lookup finds from the namespace
+>   it runs in, checked against the real `tclsh`; a command that comes through `namespace import`,
+>   or that can't be told apart, gets no edge (upstream
+>   [#3568](https://github.com/colbymchenry/codegraph/pull/3568) by zhiping-biubiu, with the
+>   reading and the resolution redone on the fork).
+> - **F# (`.fs`, `.fsx`) is indexed.** A name links to the declaration F#'s scope rules pick, checked
+>   against the real compiler, and a call to an overloaded method only when what it passes leaves one
+>   possible. An overload can still be wrong where a type is read wrong; the
+>   [known limits](docs/grammars/tree-sitter-fsharp.md) say where. F# code links to C#, but not yet
+>   C# to F# (upstream [#3346](https://github.com/colbymchenry/codegraph/pull/3346) by
+>   somewhat-useful, with the resolution redone on the fork).
 > - **A member a CommonJS module doesn't export links nowhere.** `utils.missing()` on a
 >   `require('./utils')` that has no `missing` no longer links to an unrelated class's method of
 >   that name, while a module whose `module.exports` is an instance or class keeps its members
@@ -284,6 +300,7 @@ Every language below gets the same treatment — full structural extraction and 
   <img src="https://raw.githubusercontent.com/colbymchenry/codegraph/main/assets/languages/csharp.svg?v=1" width="104" height="104" alt="C#" />
   <img src="https://raw.githubusercontent.com/colbymchenry/codegraph/main/assets/languages/php.svg?v=1" width="104" height="104" alt="PHP" />
   <img src="https://raw.githubusercontent.com/colbymchenry/codegraph/main/assets/languages/ruby.svg?v=1" width="104" height="104" alt="Ruby" />
+  <img src="https://raw.githubusercontent.com/colbymchenry/codegraph/main/assets/languages/crystal.svg?v=1" width="104" height="104" alt="Crystal" />
   <img src="https://raw.githubusercontent.com/colbymchenry/codegraph/main/assets/languages/c.svg?v=1" width="104" height="104" alt="C" />
   <img src="https://raw.githubusercontent.com/colbymchenry/codegraph/main/assets/languages/cpp.svg?v=1" width="104" height="104" alt="C++" />
   <img src="https://raw.githubusercontent.com/colbymchenry/codegraph/main/assets/languages/objective-c.svg?v=1" width="104" height="104" alt="Objective-C" />
@@ -407,7 +424,7 @@ CodeGraph's parsing engine is a **native Rust kernel**: 20 languages — TypeScr
 | **Full-Text Search** | Find code by name instantly across your entire codebase, powered by FTS5 |
 | **Impact Analysis** | Trace callers, callees, and the full impact radius of any symbol before making changes |
 | **Always Fresh** | File watcher uses native OS events (FSEvents/inotify/ReadDirectoryChangesW) with debounced auto-sync — the graph stays current as you code, zero config |
-| **20+ Languages** | TypeScript, JavaScript, ArkTS, Python, Go, Rust, Java, C#, VB.NET, PHP, Ruby, C, C++, CUDA, Objective-C, Metal, Swift, Kotlin, Scala, Dart, Lua, Luau, R, Nix, Erlang, Haskell, CFML, COBOL, Solidity, Terraform/OpenTofu, Bash, Svelte, Vue, Astro, Razor/Blazor, Liquid, Pascal/Delphi |
+| **20+ Languages** | TypeScript, JavaScript, ArkTS, Python, Go, Rust, Java, C#, VB.NET, PHP, Ruby, Crystal, C, C++, CUDA, Objective-C, Metal, Swift, Kotlin, Scala, Dart, Lua, Luau, R, Nix, F#, Tcl, Erlang, Haskell, CFML, COBOL, Solidity, Terraform/OpenTofu, Bash, Svelte, Vue, Astro, Razor/Blazor, Liquid, Pascal/Delphi |
 | **Framework-aware Routes** | Recognizes web-framework routing files and links URL patterns to their handlers across more than 20 web frameworks and routers |
 | **Mixed iOS / React Native / Expo** | Closes cross-language flows that static parsing misses: Swift ↔ ObjC bridging, React Native legacy bridge + TurboModules + Fabric view components, native → JS event emitters, Expo Modules |
 | **Tauri** | Follows a desktop app across its web frontend and Rust core: `invoke('save_file')`, tauri-specta's typed `commands.saveFile()`, your own wrappers around `invoke`, and events in both directions |
@@ -1025,6 +1042,7 @@ Say yes to the installer's front-load question with Codex CLI chosen, and it add
 | ASP.NET Razor / Blazor | `.cshtml`, `.razor` | Markup links: `@model`, `@inherits`, `@inject`, `@typeof` and Blazor component tags link to the C# types they name, and what an inline `<script>` block calls links to the JavaScript that defines it |
 | PHP | `.php` | Full support |
 | Ruby | `.rb` | Full support |
+| Crystal | `.cr` | Full support (modules, classes, structs and `record` types, enums, `lib`/`fun` C bindings, macros, `getter`/`setter`/`property` accessor macros, instance/class variables, type aliases, `require` imports, `<` inheritance and `include`/`extend` mixin edges, call edges through parenthesis-less and receiver-qualified calls) |
 | C | `.c`, `.h` | Full support |
 | C++ | `.cpp`, `.hpp`, `.cc` | Full support |
 | Objective-C | `.m`, `.mm`, `.h` | Partial support (classes, protocols, methods, `@property`, `#import`, message sends). In a `.mm` file, the C++ written outside `@interface` / `@implementation` blocks (functions, classes, namespaces, out-of-line methods) is read as C++; C++ inside an Objective-C method may still parse incompletely |
@@ -1050,6 +1068,8 @@ Say yes to the installer's front-load question with Codex CLI chosen, and it add
 | Terraform / OpenTofu | `.tf`, `.tfvars`, `.tofu` | Full support (resources, data sources, modules, variables, outputs, providers incl. aliases, `locals`; `var.`/`local.`/`module.`/resource references with Terraform's per-directory scoping enforced; module calls bridged across the boundary — inputs to the child module's variables, `module.M.out` to the child's output, `source` to the module's files; cloudposse/atmos `remote-state` cross-component wiring when the component is statically named; `provider = aws.east` selections resolved up the module tree; `moved`/`import`/`removed`/`check` block references; `.tfvars` assignments linked to the variables they set) |
 | Nix | `.nix` | Full support (functions with simple/destructured/curried params, `let`/attrset bindings, `inherit`, `import ./path` file edges — `./dir` resolving through `default.nix` — plus NixOS module `imports = [ ./x.nix ]` lists and `callPackage ./pkg.nix` file edges; call edges; module-system option wiring — a config write like `launchd.user.agents.x = { ... }` links to the module declaring `options.launchd.user.agents`, so option flows trace across modules) |
 | Bash / shell | `.sh`, `.bash`, `.bats`, extensionless scripts with a `bash`/`sh` shebang | Full support (functions, variables and `readonly` constants, `export`ed variables, command call edges across scripts, `source`/`.`/`bash ./x`/`./x` file edges — including script-directory paths like `"$(dirname "$0")/lib.sh"` and `"$SCRIPT_DIR/lib.sh"` — and Bats `@test` blocks as functions with `load` edges; paths built from environment variables are not followed) |
+| F# | `.fs`, `.fsx` | Full support (namespaces and nested modules; `let` functions, values and `[<Literal>]` constants incl. `and`-joined bindings, active patterns and their cases, and custom operators; unions, records, enums, abbreviations, delegates, exceptions and `and`-joined types; classes with `inherit`, `interface ... with`, constructors, `val` fields, class `let` bindings, properties and accessors; object expressions as anonymous classes; type extensions; `private`/`internal`; `open`, `open type`, module aliases and `#load` imports; calls through application, pipes and qualified names, functions passed as values, record expressions; names bind as the F# compiler binds them — the latest `open` wins, a file sees what is declared above it, members on a value resolve by the value's type, an overloaded one only where the arguments leave one possible, files see only what files compiled before them declare (from the `.fsproj`) and only what a `.fsi` signature shows. Links from C# and Razor into F# are not drawn. `.fsi` files themselves are not indexed. A `.fs` file is read as F# unless its content is a GLSL fragment shader or Forth, which use `.fs` too) |
+| Tcl | `.tcl`, `.tm` | Partial support (procs as functions; procs inside `namespace eval` qualified by their absolute namespace path as methods; a call links the proc Tcl itself would run from the namespace the call is in, and nothing when it can't tell, so `::utils::log` reaches the proc it names across files; `set` assignments as variables; `source` and `package require` imports; callbacks given to `after`, `bind` and `-command`; core commands (`puts`, `return`, `lsort`, …) are not reported as calls. Not read yet: TclOO, snit and itcl class bodies, a call from a namespace to a global proc, and a proc whose name is computed or ends in `::`) |
 | Haskell | `.hs` | Full support (functions and argument-less definitions, one symbol however many equations define it, with the type signature written apart from them and their Haddock comments; `data`/`newtype` with their constructors and record fields and the fields' types; `type` synonyms; type classes as traits, their signatures as methods, and instances, named for their class-and-type pair so their methods hang off them, implementing their class, so a call to a class method reaches each instance's definition; a `module` header as the file's namespace, and `import` edges; call and construction edges through curried application and operators such as `$` and `.`, a bare name resolved only into a module the file imports (or one an import re-exports), and `M.f` through the import that names `M`. Literate Haskell (`.lhs`) is not indexed — the grammar cannot parse bird-track or LaTeX styles) |
 
 ## Measured cross-file coverage

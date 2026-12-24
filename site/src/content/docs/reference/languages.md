@@ -18,6 +18,7 @@ Language support is automatic from the file extension — there's nothing to con
 | ASP.NET Razor / Blazor | `.cshtml`, `.razor` | Markup links: `@model`, `@inherits`, `@inject`, `@typeof` and Blazor component tags link to the C# types they name, and what an inline `<script>` block calls links to the JavaScript that defines it |
 | PHP | `.php` | Full support |
 | Ruby | `.rb` | Full support |
+| Crystal | `.cr` | Full support (modules, classes, structs and `record` types, enums, `lib`/`fun` C bindings, macros, `getter`/`setter`/`property` accessor macros, instance/class variables, type aliases, `require` imports, `<` inheritance and `include`/`extend` mixin edges, call edges through parenthesis-less and receiver-qualified calls) |
 | C | `.c`, `.h` | Full support |
 | C++ | `.cpp`, `.hpp`, `.cc` | Full support |
 | Objective-C | `.m`, `.mm`, `.h` | Partial support (classes, protocols, methods, `@property`, `#import`, message sends; `.mm` ObjC++ may parse incompletely) |
@@ -42,3 +43,4 @@ Language support is automatic from the file extension — there's nothing to con
 | Solidity | `.sol` | Full support (contracts, libraries, interfaces, structs, enums, modifiers, events, errors, state variables, `import` / `using` directives, `emit` / `revert` calls) |
 | Terraform / OpenTofu | `.tf`, `.tfvars`, `.tofu` | Full support (resources, data sources, modules, variables, outputs, providers, `locals`; `var.` / `local.` / `module.` and resource references with Terraform's per-directory scoping; module calls linked to the child module's variables, outputs and files; `.tfvars` assignments linked to the variables they set) |
 | Nix | `.nix` | Full support (functions, `let` / attrset bindings, `inherit`, `import ./path` file edges, NixOS module `imports` lists and `callPackage` file edges, call edges, and module-system options linked from where they're set to the module that declares them) |
+| Tcl | `.tcl`, `.tm` | Partial support (procs as functions; procs in `namespace eval` qualified by their absolute namespace path as methods; a call links the proc Tcl itself would run from the namespace the call is in, and nothing when it can't tell, so `::utils::log` reaches the proc it names across files; `set` assignments as variables; `source` / `package require` imports; callbacks given to `after`, `bind` and `-command`; core commands are not reported as calls. Not read yet: TclOO, snit and itcl class bodies, a call from a namespace to a global proc, `$arr(key)` array-element syntax and a final line with no terminator) |

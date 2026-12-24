@@ -183,7 +183,7 @@ const DOCSTRING_WRAPPER_TYPES = new Set([
  * never truncated. The per-line markers are anchored at line start, so
  * they're safe to apply to any comment.
  */
-function cleanCommentMarkers(comment: string): string {
+export function cleanCommentMarkers(comment: string): string {
   let c = comment.trim();
   if (c.startsWith('/*')) c = c.replace(/^\/\*+!?/, '').replace(/\*+\/$/, '');
   else if (c.startsWith('--[')) c = c.replace(/^--\[=*\[/, '').replace(/\]=*\]$/, '');

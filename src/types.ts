@@ -115,6 +115,7 @@ export const LANGUAGES = [
   'r',
   'solidity',
   'nix',
+  'fsharp',
   'yaml',
   'twig',
   'xml',
@@ -126,6 +127,8 @@ export const LANGUAGES = [
   'vbnet',
   'erlang',
   'terraform',
+  'crystal',
+  'tcl',
   'haskell',
   'unknown',
 ] as const;

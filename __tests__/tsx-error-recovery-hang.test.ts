@@ -87,7 +87,7 @@ describe.skipIf(!kernelBuilt)('kernel: error recovery finishes on the same input
 describe('error recovery finishes on input that once looped forever', () => {
   it.each(['tsx', 'typescript'] as const)('%s', (language) => {
     for (const src of HANG_INPUTS) {
-      const tree = parseWithinBudget(getParser(language)!, src, 2000);
+      const tree = parseWithinBudget(getParser(language)!, src, language, 2000);
       expect(tree, `${language}: ${JSON.stringify(src)} did not finish within 2000ms`).not.toBeNull();
       expect(tree!.rootNode.hasError).toBe(true);
       tree!.delete();

@@ -94,7 +94,7 @@ function canon(result: ExtractionResult): { nodes: string[]; edges: string[]; re
 function wasmDump(text: string): string {
   const parser = getParser('terraform');
   if (!parser) throw new Error('no wasm parser for terraform');
-  const tree = parseWithinBudget(parser, text, BUDGET_MS);
+  const tree = parseWithinBudget(parser, text, 'terraform', BUDGET_MS);
   if (!tree) throw new Error('the wasm parse of a terraform text timed out');
   const out = [tree.rootNode.hasError ? 'E' : 'C'];
   const c = tree.walk();
