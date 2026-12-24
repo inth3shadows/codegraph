@@ -117,6 +117,16 @@ const CASES = {
       'src/Use.hs': `module Use where\n\nimport Big\n  ( ${names}\n  )\n\n${Array.from({ length: n }, (_, i) => `use${i} n = thing${i} n\n`).join('')}`,
     }, main: 'src/Big.hs' };
   },
+  // A module that passes on by their qualifier as many types as another declares.
+  'haskell/passed-on': () => {
+    const n = count(150);
+    const each = (f) => Array.from({ length: n }, (_, i) => f(i)).join('');
+    return { files: {
+      'src/Big.hs': `module Big where\n\n${each((i) => `data T${i} = C${i} { field${i} :: Int }\n\nthing${i} :: T${i} -> Int\nthing${i} t = field${i} t\n\n`)}`,
+      'src/All.hs': `module All\n  ( ${Array.from({ length: n }, (_, i) => `B.T${i}(..)`).join('\n  , ')}\n  ) where\n\nimport qualified Big as B\n`,
+      'src/Use.hs': `module Use where\n\nimport All\n\n${each((i) => `use${i} t = field${i} t\n`)}`,
+    }, main: 'src/Big.hs' };
+  },
   'mybatis/mapper': () => ({ files: {
     'src/main/java/x/BigMapper.java': `package x;\n\npublic interface BigMapper {\n${Array.from({ length: Math.min(2000, count(90)) }, (_, i) => `  Object find${i}(int id);\n`).join('')}}\n`,
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),

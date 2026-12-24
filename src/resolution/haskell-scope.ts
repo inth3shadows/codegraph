@@ -4,7 +4,8 @@
  *
  * - a definition a `where`, `let` or `do` around the call holds, which the
  *   extractor read from the syntax tree and recorded on the reference
- *   (haskellLocalOf). A parameter or another bound value never gets here;
+ *   (haskellLocalOf). A parameter or another bound value never gets here, but
+ *   a field a `C{..}` pattern binds does, and is told by C's fields;
  * - the module's own top-level definition;
  * - what an import brings: a name the imported module exports, its own or one
  *   it passes on, that the import's list names or its `hiding` does not.
@@ -18,7 +19,7 @@
  */
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
-import { HASKELL_FAMILY, haskellLocalOf, haskellOwner, haskellTopLevel } from '../extraction/languages/haskell-family';
+import { HASKELL_FAMILY, haskellHolds, haskellLocalOf, haskellOwner, haskellTopLevel, haskellWildcardsOf } from '../extraction/languages/haskell-family';
 
 /** Whether `ref` is a Haskell name that this module alone answers: any but an import's module. */
 export function isHaskellNameRef(ref: UnresolvedRef): boolean {
@@ -38,10 +39,11 @@ const SPACE_OF_KIND: Partial<Record<Node['kind'], Space>> = {
 interface Entries {
   /** Functions, fields, methods and `pattern P`, each with the qualifier it is written with, or ''. */
   values: Map<string, string>;
-  /** Types and classes, each with the members listed with it: `T(A, b)`, all of them for `T(..)`. */
-  types: Map<string, { qualifier: string; all: boolean; members: Set<string> }>;
-  /** The members any type of the list names. */
+  /** Types and classes, each with the members listed with it: `T(A, b)`, all of them for `T(..)`; `alone` when it has no parentheses. */
+  types: Map<string, { qualifier: string; alone: boolean; all: boolean; members: Set<string> }>;
+  /** The members any type of the list names, and whether one is listed with all of its own. */
   members: Set<string>;
+  open: boolean;
   /** `module M`. */
   modules: Set<string>;
 }
@@ -69,10 +71,26 @@ interface HaskellFile {
   byPlace: Map<string, Node>;
 }
 
+/**
+ * One reading of what a module exports, over modules that may pass on each
+ * other's (through an `hs-boot` file): repeated until no answer grows, so that
+ * none depends on which module was asked first.
+ */
+interface Reading {
+  found: Map<string, Node[]>;
+  /** What this round has asked. */
+  asked: Set<string>;
+  /** Those still being answered: one asked for again is a cycle. */
+  asking: Set<string>;
+  cyclic: boolean;
+  grew: boolean;
+}
+
 interface Memo {
   files: Map<string, HaskellFile>;
   modules: Map<string, HaskellFile[]>;
   exported: Map<string, Node[]>;
+  reading: Reading | null;
   inScope: Map<string, Node[]>;
   /** By name: whether any Haskell file defines it. */
   known: Map<string, boolean>;
@@ -87,11 +105,12 @@ export function clearHaskellScopeMemos(context: ResolutionContext): void {
 
 function memoOf(context: ResolutionContext): Memo {
   let memo = memos.get(context);
-  if (!memo) memos.set(context, (memo = { files: new Map(), modules: new Map(), exported: new Map(), inScope: new Map(), known: new Map() }));
+  if (!memo) memos.set(context, (memo = { files: new Map(), modules: new Map(), exported: new Map(), reading: null, inScope: new Map(), known: new Map() }));
   return memo;
 }
 
-const TOKEN = /\.\.|(?:\p{Lu}[\p{ID_Continue}']*\.)*(?:[\p{L}_][\p{ID_Continue}'#]*|[^\s\p{L}\p{Nd}_"'(),;[\]`{}]+)|[(),]/gu;
+// `..`, all of a type's members, is read as an operator is, so that `...` and `..:` stay whole.
+const TOKEN = /(?:\p{Lu}[\p{ID_Continue}']*\.)*(?:[\p{L}_][\p{ID_Continue}'#]*|[^\s\p{L}\p{Nd}_"'(),;[\]`{}]+)|[(),]/gu;
 const QUALIFIED = /^((?:\p{Lu}[\p{ID_Continue}']*\.)+)(.+)$/su;
 
 /** `M.f` as its qualifier, `M`, and its name; a bare name's qualifier is ''. */
@@ -102,7 +121,7 @@ function split(name: string): { qualifier: string; base: string } {
 
 /** Reads `(a, T(..), (<+>), module M, type (+), pattern P)`, from its first parenthesis. */
 function readEntries(text: string): Entries {
-  const found: Entries = { values: new Map(), types: new Map(), members: new Set(), modules: new Set() };
+  const found: Entries = { values: new Map(), types: new Map(), members: new Set(), open: false, modules: new Set() };
   const tokens = text.match(TOKEN) ?? [];
   let at = 1;
   /** `f`, or the `<+>` of `(<+>)`. */
@@ -135,14 +154,18 @@ function readEntries(text: string): Entries {
       found.values.set(base, qualifier);
       continue;
     }
-    const type = found.types.get(base) ?? { qualifier, all: false, members: new Set<string>() };
+    const type = found.types.get(base) ?? { qualifier, alone: false, all: false, members: new Set<string>() };
     found.types.set(base, type);
-    if (tokens[at] !== '(') continue;
+    if (tokens[at] !== '(') {
+      type.alone = true;
+      continue;
+    }
     at++;
     while (at < tokens.length && tokens[at] !== ')') {
       if (tokens[at] === ',') at++;
       else if (tokens[at] === '..') {
         type.all = true;
+        found.open = true;
         at++;
       } else {
         const member = name();
@@ -183,8 +206,8 @@ function fileOf(path: string, context: ResolutionContext): HaskellFile {
     if (n.kind === 'function') file.byPlace.set(`${n.startLine}:${n.startColumn}`, n);
     if (n.kind !== 'namespace' || file.module !== null) continue;
     file.module = n.name;
-    const open = n.signature?.indexOf('(') ?? -1;
-    if (open >= 0) file.exports = readEntries(n.signature!.slice(open));
+    const exports = n.typeParameters?.[0];
+    if (exports !== undefined) file.exports = readEntries(exports);
   }
   // Prelude is open unless the file imports it itself.
   if (!file.imports.some((i) => i.module === 'Prelude')) {
@@ -204,17 +227,21 @@ function fileOf(path: string, context: ResolutionContext): HaskellFile {
 
 const defined = (file: HaskellFile, space: Space, name: string): Node[] => file.defines.get(`${space}\0${name}`) ?? [];
 
-/** The type or class a constructor, field or method belongs to. */
-function typeOf(n: Node): string | undefined {
+/** The type or class a constructor, field, method or associated type belongs to. */
+function typeOf(n: Node, context: ResolutionContext): string | undefined {
+  if (n.kind === 'function') return undefined;
   const owner = haskellOwner(n);
-  return n.kind === 'function' || !owner ? undefined : owner.slice(owner.lastIndexOf('::') + 2);
+  // By the module's name and not by `::`, which a type's own name may start with a colon beside: `M:::+:`.
+  const { module } = fileOf(n.filePath, context);
+  if (module === null) return owner || undefined;
+  return owner.startsWith(`${module}::`) ? owner.slice(module.length + 2) : undefined;
 }
 
 /** Whether a list names `n`, itself or with its type. */
-function lists(entries: Entries, n: Node, space: Space): boolean {
-  if (space === 'type') return entries.types.has(n.name);
-  if (entries.values.has(n.name)) return true;
-  const owner = typeOf(n);
+function lists(entries: Entries, n: Node, space: Space, context: ResolutionContext): boolean {
+  if (space === 'type' ? entries.types.has(n.name) : entries.values.has(n.name)) return true;
+  if (!entries.open && !entries.members.has(n.name)) return false;
+  const owner = typeOf(n, context);
   const type = owner === undefined ? undefined : entries.types.get(owner);
   return type !== undefined && (type.all || type.members.has(n.name));
 }
@@ -250,67 +277,108 @@ function fileOfModule(module: string, from: string, context: ResolutionContext):
 
 /** What `name` means to a file that imports all of `file`'s module. */
 function exportedAs(file: HaskellFile, space: Space, name: string, context: ResolutionContext): Node[] {
-  const own = defined(file, space, name);
-  const entries = file.exports;
-  if (!entries) return own;
-  const { exported } = memoOf(context);
+  if (!file.exports) return defined(file, space, name);
+  const memo = memoOf(context);
   const key = `${file.path}\0${space}\0${name}`;
-  const known = exported.get(key);
+  const known = memo.exported.get(key);
   if (known) return known;
-  // Two modules that import each other (through an `hs-boot` file) end here.
-  exported.set(key, []);
+  if (memo.reading) return readExported(file, space, name, key, memo.reading, context);
+  const reading: Reading = { found: new Map(), asked: new Set(), asking: new Set(), cyclic: false, grew: true };
+  memo.reading = reading;
+  try {
+    while (reading.grew) {
+      reading.grew = false;
+      reading.asked.clear();
+      readExported(file, space, name, key, reading, context);
+      if (!reading.cyclic) break;
+    }
+  } finally {
+    memo.reading = null;
+  }
+  for (const [k, nodes] of reading.found) memo.exported.set(k, nodes);
+  return reading.found.get(key)!;
+}
+
+function readExported(file: HaskellFile, space: Space, name: string, key: string, reading: Reading, context: ResolutionContext): Node[] {
+  const before = reading.found.get(key) ?? [];
+  if (reading.asked.has(key)) {
+    if (reading.asking.has(key)) reading.cyclic = true;
+    return before;
+  }
+  reading.asked.add(key);
+  reading.asking.add(key);
+  const found = listed(file, file.exports!, space, name, context);
+  reading.asking.delete(key);
+  if (found.length > before.length) reading.grew = true;
+  reading.found.set(key, found);
+  return found;
+}
+
+/** What a module's export list passes on by `name`: its own, or an import's. */
+function listed(file: HaskellFile, entries: Entries, space: Space, name: string, context: ResolutionContext): Node[] {
+  const own = defined(file, space, name);
   const found = new Set<Node>();
-  if (file.module !== null && entries.modules.has(file.module)) for (const n of own) found.add(n);
-  for (const n of own) if (lists(entries, n, space)) found.add(n);
-  if (own.length === 0) {
-    // Listed and not defined here: passed on, by the name it has in the module.
-    const listed = space === 'type' ? entries.types.get(name)?.qualifier : entries.values.get(name);
-    if (listed !== undefined) for (const n of imported(file, listed, space, name, context)) found.add(n);
-    else if (space !== 'type' && entries.types.size > 0) {
-      for (const n of imported(file, '', space, name, context)) if (lists(entries, n, space)) found.add(n);
-      for (const [, type] of entries.types) {
-        if (type.qualifier === '' || !(type.all || type.members.has(name))) continue;
-        for (const n of imported(file, type.qualifier, space, name, context)) if (lists(entries, n, space)) found.add(n);
+  const add = (nodes: Node[]): void => {
+    for (const n of nodes) found.add(n);
+  };
+  // `A.foo` is what the imports `A` names bring, whatever the module defines itself.
+  const isOwn = (qualifier: string): boolean => qualifier === '' || qualifier === file.module;
+
+  const itself = space === 'type' ? entries.types.get(name)?.qualifier : entries.values.get(name);
+  if (itself !== undefined) add(own.length > 0 && isOwn(itself) ? own : imported(file, itself, space, name, context));
+
+  if (entries.open || entries.members.has(name)) {
+    const withType = (n: Node, from: (type: string, qualifier: string) => boolean): boolean => {
+      const owner = typeOf(n, context);
+      const type = owner === undefined ? undefined : entries.types.get(owner);
+      return type !== undefined && (type.all || type.members.has(name)) && from(owner!, type.qualifier);
+    };
+    add(own.filter((n) => withType(n, (_type, qualifier) => isOwn(qualifier))));
+    // `T(..)` passes on the members of `T` in scope by any qualifier, `T` being what the list's own names.
+    if (isKnown(name, context)) {
+      for (const i of file.imports) {
+        add(through(i, file, space, name, context).filter((n) => withType(n, (type, qualifier) =>
+          !(isOwn(qualifier) && defined(file, 'type', type).length > 0) &&
+          imported(file, qualifier, 'type', type, context).some((t) => t.filePath === n.filePath && t.qualifiedName === haskellOwner(n)))));
       }
     }
   }
-  // `module M` passes on what the imports `M` names bring unqualified.
-  if (entries.modules.size > 0) {
+
+  // `module M` passes on what is in scope both as `M.x` and as `x`, and all of its own for its own name.
+  if (file.module !== null && entries.modules.has(file.module)) add(own);
+  if (entries.modules.size > 0 && isKnown(name, context)) {
     for (const i of file.imports) {
-      if (!i.qualifiedOnly && entries.modules.has(i.qualifier)) for (const n of through(i, file, space, name, context)) found.add(n);
+      if (!entries.modules.has(i.qualifier)) continue;
+      const brought = through(i, file, space, name, context);
+      add(i.qualifiedOnly && brought.length > 0 ? brought.filter((n) => imported(file, '', space, name, context).includes(n)) : brought);
     }
   }
-  const all = [...found];
-  exported.set(key, all);
-  return all;
+  return [...found];
 }
 
 /** What one import brings by `name`. */
 function through(i: Import, file: HaskellFile, space: Space, name: string, context: ResolutionContext): Node[] {
-  if (i.entries && !i.hiding && !mayList(i.entries, space, name)) return [];
+  const { entries } = i;
+  if (entries && !i.hiding && !mayList(entries, space, name)) return [];
   const from = fileOfModule(i.module, file.path, context);
   if (!from) return [];
   const all = exportedAs(from, space, name, context);
-  const { entries } = i;
   if (!entries) return all;
   // `hiding (C)` hides a type and a constructor of the name.
   return i.hiding
-    ? all.filter((n) => !lists(entries, n, space) && !(space === 'constructor' && entries.types.has(name)))
-    : all.filter((n) => lists(entries, n, space));
+    ? all.filter((n) => !lists(entries, n, space, context) && !(space === 'constructor' && entries.types.get(name)?.alone))
+    : all.filter((n) => lists(entries, n, space, context));
 }
 
 /** Whether a list can name `name`, as itself or as a member some type lists; says no without a look at the module. */
 function mayList(entries: Entries, space: Space, name: string): boolean {
-  if (space === 'type') return entries.types.has(name);
-  if (entries.values.has(name) || entries.members.has(name)) return true;
-  for (const type of entries.types.values()) if (type.all) return true;
-  return false;
+  return (space === 'type' ? entries.types.has(name) : entries.values.has(name)) || entries.members.has(name) || entries.open;
 }
 
 /** What the file's imports bring by `name`, written bare (qualifier '') or as `qualifier.name`. */
 function imported(file: HaskellFile, qualifier: string, space: Space, name: string, context: ResolutionContext): Node[] {
   if (!isKnown(name, context)) return [];
-  const { inScope } = memoOf(context);
+  const { inScope, reading } = memoOf(context);
   const key = `${file.path}\0${qualifier}\0${space}\0${name}`;
   let found = inScope.get(key);
   if (!found) {
@@ -319,7 +387,9 @@ function imported(file: HaskellFile, qualifier: string, space: Space, name: stri
       if (qualifier === '' ? i.qualifiedOnly : i.qualifier !== qualifier) continue;
       for (const n of through(i, file, space, name, context)) all.add(n);
     }
-    inScope.set(key, (found = [...all]));
+    found = [...all];
+    // While a module's exports are still being read this may not be all.
+    if (!reading) inScope.set(key, found);
   }
   return found;
 }
@@ -342,27 +412,42 @@ function spaceOf(ref: UnresolvedRef): Space {
 
 /** `Point` of `data Point = Point Int` stands for the type, as a class does for its constructor; any other is itself. */
 function named(n: Node, context: ResolutionContext): Node {
-  if (n.kind !== 'enum_member' || typeOf(n) !== n.name) return n;
+  if (n.kind !== 'enum_member' || typeOf(n, context) !== n.name) return n;
   return defined(fileOf(n.filePath, context), 'type', n.name).find((t) => t.qualifiedName === haskellOwner(n)) ?? n;
+}
+
+/** The one top-level definition a name written in `file` means; undefined when none, or when the index can't tell. */
+function meant(file: HaskellFile, qualifier: string, space: Space, name: string, context: ResolutionContext): Node | undefined {
+  let found = qualifier === '' || qualifier === file.module ? defined(file, space, name) : [];
+  // A function may have a field's name only under NoFieldSelectors, where the field is no function.
+  if (space === 'value' && found.some((n) => n.kind === 'function')) found = found.filter((n) => n.kind === 'function');
+  if (found.length === 0) found = imported(file, qualifier, space, name, context);
+  const first = found[0];
+  // One definition written twice is a field several constructors share, or one under each branch of an `#if`.
+  return first && found.every((n) => n.filePath === first.filePath && haskellOwner(n) === haskellOwner(first)) ? first : undefined;
+}
+
+/** Whether the pattern `C{..}` binds `name`: whether it is a field of `C` the file has in scope, by whatever qualifier. */
+function wildcardBinds(file: HaskellFile, constructor: string, name: string, context: ResolutionContext): boolean {
+  if (!isKnown(name, context)) return false;
+  const { qualifier, base } = split(constructor);
+  const of = meant(file, qualifier, 'constructor', base, context);
+  if (!of) return false;
+  const isField = (n: Node): boolean => n.kind === 'field' && n.filePath === of.filePath && haskellOwner(n) === haskellOwner(of) && haskellHolds(of, n);
+  return defined(file, 'value', name).some(isField) || file.imports.some((i) => through(i, file, 'value', name, context).some(isField));
 }
 
 /** The definition a Haskell name means where `ref` writes it, or null. */
 export function matchHaskellName(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const file = fileOf(ref.filePath, context);
+  if (haskellWildcardsOf(ref).some((constructor) => wildcardBinds(file, constructor, ref.referenceName, context))) return null;
   const local = haskellLocalOf(ref);
   if (local !== null) {
     const target = file.byPlace.get(local);
     return target?.name === ref.referenceName ? { original: ref, targetNodeId: target.id, confidence: 0.95, resolvedBy: 'exact-match' } : null;
   }
   const { qualifier, base } = split(ref.referenceName);
-  const space = spaceOf(ref);
-  if (qualifier === '' || qualifier === file.module) {
-    // One definition written twice is a field several constructors share, or one under each branch of an `#if`.
-    const own = defined(file, space, base)[0];
-    if (own) return { original: ref, targetNodeId: named(own, context).id, confidence: 0.95, resolvedBy: 'exact-match' };
-  }
-  const found = imported(file, qualifier, space, base, context);
-  const first = found[0];
-  if (!first || found.some((n) => n.filePath !== first.filePath || haskellOwner(n) !== haskellOwner(first))) return null;
-  return { original: ref, targetNodeId: named(first, context).id, confidence: 0.95, resolvedBy: 'import' };
+  const found = meant(file, qualifier, spaceOf(ref), base, context);
+  if (!found) return null;
+  return { original: ref, targetNodeId: named(found, context).id, confidence: 0.95, resolvedBy: found.filePath === ref.filePath ? 'exact-match' : 'import' };
 }

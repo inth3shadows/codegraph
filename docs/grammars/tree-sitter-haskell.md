@@ -22,11 +22,14 @@ random programs.
   first branch counts as there, so a call may link to it where the other branch is the one compiled. These were the 12
   wrong links in those five packages.
 - **One module name in several packages:** the file nearest the import is taken, and none when two are as near.
+  A project file named like a library's module (its own `Data/Map.hs`, in another package) is taken for that module.
 
 Not linked, so missing and never wrong:
 
 - a function handed over as a value (`map render xs`), a type named in a signature, and a record built with braces
   (`Pool { size = 1 }`);
 - a function used in a `RULES` pragma, a quasi-quote, or `proc` notation, which the grammar does not read;
+- a field two types of one module share;
+- a call inside one definition nested several thousand patterns deep: the rest of the file is read;
 - a name Template Haskell declares, a pattern synonym, a foreign import, or a module in a literate (`.lhs`) file;
 - a class method's instance: the call links to the class's method, and the interface pass links that to each instance's.

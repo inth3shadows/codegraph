@@ -155,6 +155,9 @@ const WORKSPACE_MANIFESTS_METADATA_KEY = 'js_workspace_manifests';
 const MODULE_CONFIG_METADATA_KEY = 'module_config_snapshot';
 /** With a file's path after it: what the file declared before a sync that has not yet re-opened what that decides (see sync's F# re-open). */
 const DOTNET_BEFORE_METADATA_PREFIX = 'dotnet_declared_before:';
+
+/** Set while a sync has replaced Haskell files and not yet re-opened what they moved (see haskellDeclarations). */
+const HASKELL_REPLACED_METADATA_KEY = 'haskell_replaced';
 /** With a C# file's path after it, in a project with F#: a digest of what F# is resolved by that only the file's text says (see `csharpHeaderDigestOf`). */
 const CSHARP_HEADERS_METADATA_PREFIX = 'csharp_headers:';
 /** Metadata key: the frameworks (sorted JSON names) the last full index extracted every file with. */
@@ -1076,7 +1079,7 @@ export class CodeGraph {
     const nodes = this.queries.getNodesByFile(filePath).sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
     return [
       ...nodes.filter((n) => n.kind === 'file' || n.kind === 'namespace' || n.kind === 'import')
-        .map((n) => (n.kind === 'file' ? 'file' : `${n.kind}\0${n.name}\0${n.signature ?? ''}`)),
+        .map((n) => (n.kind === 'file' ? 'file' : `${n.kind}\0${n.name}\0${n.signature ?? ''}\0${n.typeParameters?.join('\0') ?? ''}`)),
       ...haskellTopLevel(nodes).map((n) => `${n.kind}\0${n.qualifiedName}`),
     ].join('\n');
   }
@@ -1379,8 +1382,12 @@ export class CodeGraph {
         // replaces them (see the Tcl re-open below).
         const tclProcsBefore = new Map<string, string>();
         // What each changed Haskell file declared before the sync replaced it
-        // (see haskellDeclarations, and the re-open below).
+        // (see haskellDeclarations, and the re-open below). That one is to
+        // come is written down before the first is replaced: a sync that ends
+        // in between finds the files unchanged when it runs again.
         const haskellBefore = new Map<string, string>();
+        const haskellInterrupted = this.queries.getMetadata(HASKELL_REPLACED_METADATA_KEY) !== null;
+        let haskellNoted = haskellInterrupted;
         // What each changed Crystal file declared before this sync replaced it
         // (see crystalDeclarations, and the re-open below).
         const crystalBefore = new Map<string, string>();
@@ -1414,7 +1421,12 @@ export class CodeGraph {
             flowChange.before(filePath);
             if (filePath.endsWith('.cr') && !crystalBefore.has(filePath)) crystalBefore.set(filePath, this.crystalDeclarations(filePath));
             if (this.queries.getFileByPath(filePath)?.language === 'tcl') tclProcsBefore.set(filePath, this.tclProcKeys(filePath));
-            if (this.queries.getFileByPath(filePath)?.language === 'haskell') haskellBefore.set(filePath, this.haskellDeclarations(filePath));
+            const indexedAs = this.queries.getFileByPath(filePath)?.language;
+            if (indexedAs === 'haskell') haskellBefore.set(filePath, this.haskellDeclarations(filePath));
+            if (!haskellNoted && (indexedAs ?? detectLanguage(filePath, content, loadExtensionOverrides(this.projectRoot), this.projectRoot)) === 'haskell') {
+              haskellNoted = true;
+              this.queries.setMetadata(HASKELL_REPLACED_METADATA_KEY, '1');
+            }
             rememberDotnet(filePath, content);
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
             if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
@@ -1547,7 +1559,7 @@ export class CodeGraph {
         // differs, or a Haskell file came or went, re-open every Haskell
         // resolution for the sweep below; an edit to a body re-opens nothing.
         {
-          let haskellMoved = false;
+          let haskellMoved = haskellInterrupted;
           for (const p of [...(result.changedFilePaths ?? []), ...(result.removedFilePaths ?? [])]) {
             if (!haskellBefore.has(p) && this.queries.getFileByPath(p)?.language === 'haskell') haskellBefore.set(p, '');
           }
@@ -1564,6 +1576,8 @@ export class CodeGraph {
               console.error(`[phase-timing] sync-haskell-declarations: ${Date.now() - tHaskell}ms (${reopened} refs re-opened)`);
             }
           }
+          // What was re-opened is pending in the database, where any later sync finds it.
+          if (haskellNoted) this.queries.deleteMetadata(HASKELL_REPLACED_METADATA_KEY);
         }
 
         // Crystal: a call on a receiver is typed by declarations in other

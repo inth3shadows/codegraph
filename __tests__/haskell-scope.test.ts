@@ -219,6 +219,181 @@ describe('Haskell names', () => {
     }
   });
 
+  const z = (body: string, imports = 'import P', language = '') => `${language ? `{-# LANGUAGE ${language} #-}\n` : ''}module Z where\n${imports}\n\n${body}\n`;
+
+  it('reads every statement of a recursive block, whose names see each other', async () => {
+    await index({
+      'P.hs': value('P'),
+      'Z.hs': z([
+        'viaRec, viaMdo, after :: IO Int', 'viaRec = do', '  rec let go n = helper n', '      x <- pure (api (go y))', '      y <- pure (api x)', '  pure (helper x)', '',
+        'viaMdo = mdo', '  a <- pure (api (step b))', '  b <- pure (helper a)', '  let step n = helper n', '  pure (api b)', '',
+        'after = do', '  rec { api <- pure (\\_ -> helper 1) }', '  pure (api 2)',
+      ].join('\n'), 'import P', 'RecursiveDo'),
+    });
+    expect(uses('viaRec')).toEqual(['calls P::api', 'calls P::api', 'calls P::helper', 'calls Z::viaRec::go']);
+    expect(uses('viaMdo')).toEqual(['calls P::api', 'calls P::api', 'calls P::helper', 'calls Z::viaMdo::step']);
+    expect(uses('after')).toEqual(['calls P::helper']);
+  });
+
+  it('calls the last definition of a name a block gives twice', async () => {
+    await index({
+      'P.hs': value('P'),
+      'Z.hs': z('z = do\n  let go n = Just (helper n)\n  x <- go 1\n  let go n = Just (api n)\n  go x\n\nparam go = go 1\n  where go n = api n\n'),
+    });
+    const lines = cg!.getNodesByName('z').flatMap((n) => cg!.getOutgoingEdges(n.id)).filter((e) => e.kind === 'calls').map((e) => [e.line, cg!.getNode(e.target)!.startLine]).sort();
+    expect(lines).toEqual([[6, 5], [8, 7]]);
+    expect(uses('param')).toEqual(['calls Z::param::go']);
+  });
+
+  it('binds an operator as it does a name', async () => {
+    await index({
+      'P.hs': 'module P where\n\n(<+>) :: Int -> Int -> Int\na <+> b = a\n',
+      'Z.hs': z([
+        'arg (<+>) x = x <+> x', 'lam = \\(<+>) -> 1 <+> 2', 'pair (f, (<+>)) = 1 <+> 2', 'free x = x <+> x',
+        'nested z = (z `on1` z) z', '  where (f `on1` g) y = f <+> y',
+      ].join('\n')),
+    });
+    for (const bound of ['arg', 'lam', 'pair']) expect(uses(bound)).toEqual([]);
+    expect(uses('free')).toEqual(['calls P::<+>']);
+    expect(uses('nested')).toEqual(['calls Z::nested::on1']);
+    expect(uses('on1')).toEqual(['calls P::<+>']);
+  });
+
+  it('calls nothing by a field a wildcard pattern binds', async () => {
+    await index({
+      'P.hs': 'module P where\n\ndata Conf = Conf { port :: Int -> Int, host :: Int }\n\nsize :: Int -> Int\nsize n = n\n\napi :: Int -> Int\napi n = n\n',
+      'Z.hs': z([
+        'open Conf{..} = api (port 1) + size 1', '',
+        'inner c = let { port n = n; api n = n } in case c of { Conf{..} -> port 1 + api 1 }', '',
+        'nearer Conf{..} = let port n = n in port 1', '',
+        'closed c = f c + port c 1 where f Conf{..} = port 1',
+      ].join('\n'), 'import P', 'RecordWildCards'),
+    });
+    expect(uses('open')).toEqual(['calls P::api', 'calls P::size']);
+    expect(uses('inner')).toEqual(['calls Z::inner::api']);
+    expect(uses('nearer')).toEqual(['calls Z::nearer::port']);
+    expect(uses('closed')).toEqual(['calls P::Conf::port', 'calls Z::closed::f']);
+    expect(uses('f')).toEqual([]);
+  });
+
+  it('keeps the side by side lists of a comprehension, and quoted definitions, apart', async () => {
+    await index({
+      'P.hs': value('P'),
+      'Z.hs': z('par xs = [ helper x | helper <- xs | x <- [api 1, helper 2] ]\n\nquoted = [d| helper :: Int -> Int; helper n = n; other :: Int; other = helper 1 |] :: Q [Dec]\n\nz = helper 1',
+        'import P\nimport Language.Haskell.TH', 'ParallelListComp, TemplateHaskell'),
+    });
+    expect(uses('par')).toEqual(['calls P::api', 'calls P::helper']);
+    expect(uses('z')).toEqual(['calls P::helper']);
+    expect(uses('quoted').filter((u) => u.includes('P::'))).toEqual([]);
+  });
+
+  it('keeps to itself the helper of a definition without a name', async () => {
+    await index({
+      'P.hs': 'module P where\n\n(a, b) = (go 1, go 2)\n  where go n = n\n',
+      'Z.hs': z('z = go 1\n'),
+    });
+    expect(uses('z')).toEqual([]);
+    const go = cg!.getNodesByName('go')[0]!;
+    expect(cg!.getIncomingEdges(go.id).filter((e) => e.kind === 'calls').map((e) => e.line)).toEqual([3, 3]);
+  });
+
+  it('reads an export list as GHC does', async () => {
+    const header = (exports: string, before = '') => `module P ${before}(${exports}) where`;
+    const shapes = 'infixr 5 :+:\ndata a :+: b = a :+: b | None\n\n(...) :: Int -> Int -> Int\na ... b = a\n\n';
+    await index({
+      'P.hs': `${value('P', header('(...), (:+:)(..), api', '{-# DEPRECATED "use Q (or R)" #-} '))}${shapes}`,
+      'Z.hs': z('ops = 1 ... 2\n\ncon = api 1 :+: 2\n\nz = helper 1\n'),
+      'Y.hs': 'module Y where\nimport P ((...), api)\n\ny = api (1 ... 2)\n',
+      'X.hs': 'module X where\nimport P hiding ((:+:)(..))\n\nx = api 1 :+: 2\n',
+    });
+    expect(uses('ops')).toEqual(['calls P::...']);
+    expect(uses('con')).toEqual(['calls P::api', 'instantiates P:::+:']);
+    expect(uses('z')).toEqual([]);
+    expect(uses('y')).toEqual(['calls P::...', 'calls P::api']);
+    expect(uses('x')).toEqual(['calls P::api']);
+    // The list is the resolver's, and no answer prints it.
+    const module = cg!.getNodesByName('P').find((n) => n.kind === 'namespace')!;
+    expect(module.signature).toBeUndefined();
+  });
+
+  it('passes on by a qualifier what that import brings, not what the module defines', async () => {
+    await index({
+      'A.hs': 'module A where\n\ndata T = MkT Int\n\nfoo :: Int -> Int\nfoo n = n\n',
+      'P.hs': 'module P (A.foo, A.T(..)) where\nimport qualified A\n\ndata T = Own Int\n\nfoo :: Int -> Int\nfoo n = n\n',
+      'Z.hs': z('z = foo 1\n\nt = MkT 1\n\nown = Own 1\n'),
+    });
+    expect(uses('z')).toEqual(['calls A::foo']);
+    expect(uses('t')).toEqual(['instantiates A::T::MkT']);
+    expect(uses('own')).toEqual([]);
+  });
+
+  it('passes on by `module X` what is in scope both bare and as X, by whichever imports', async () => {
+    await index({
+      'P.hs': value('P'),
+      'M.hs': 'module M (module X) where\nimport qualified P as X\nimport P (api)\n',
+      'Z.hs': z('z = api 1\n\nw = helper 1\n', 'import M'),
+    });
+    expect(uses('z')).toEqual(['calls P::api']);
+    expect(uses('w')).toEqual([]);
+  });
+
+  it('calls the function of a name that types of its module give a field', async () => {
+    await index({
+      'P.hs': '{-# LANGUAGE DuplicateRecordFields, NoFieldSelectors #-}\nmodule P where\n\ndata A = A { size :: Int }\ndata B = B { size :: Int }\ndata C = C1 { width :: Int } | C2 { width :: Int }\n\nsize :: Int -> Int\nsize n = n\n\np = size 1\n',
+      'Q.hs': 'module Q where\n\ndata C = C1 { width :: Int } | C2 { width :: Int }\n\nq c = width c\n',
+    });
+    expect(uses('p')).toEqual(['calls P::size']);
+    expect(uses('q')).toEqual(['calls Q::C::width']);
+  });
+
+  it('calls the methods of a class without parameters', async () => {
+    await index({
+      'P.hs': '{-# LANGUAGE NullaryTypeClasses #-}\nmodule P where\n\nclass Logger where\n  logIt :: Int -> Int\n\ninstance Logger where\n  logIt n = n\n',
+      'Z.hs': z('z = logIt 1\n'),
+    });
+    const [edge] = cg!.getOutgoingEdges(cg!.getNodesByName('z')[0]!.id).filter((e) => e.kind === 'calls');
+    expect(cg!.getNode(edge!.target)!.startLine).toBe(5);
+  });
+
+  it('answers the same for modules that pass on each other\'s names, whichever is asked first', async () => {
+    const files = {
+      'P.hs': 'module P (module P, module Q) where\nimport {-# SOURCE #-} Q\n\nfromP :: Int -> Int\nfromP n = n\n',
+      'Q.hs': 'module Q (module Q, module P) where\nimport P\n\nfromQ :: Int -> Int\nfromQ n = n\n',
+      'A.hs': 'module A where\nimport P\n\na = fromQ (fromP 1)\n',
+      'B.hs': 'module B where\nimport Q\n\nb = fromP (fromQ 1)\n',
+    };
+    await index(files);
+    for (const touched of [null, 'A.hs', 'B.hs', 'P.hs'] as const) {
+      if (touched) {
+        write({ [touched]: `${files[touched]}-- edited\n` });
+        await cg!.sync();
+      }
+      for (const name of ['a', 'b']) expect(uses(name)).toEqual(['calls P::fromP', 'calls Q::fromQ']);
+    }
+  });
+
+  it('resolves again on the next sync what an interrupted one left', async () => {
+    await index({ 'P.hs': value('P'), 'Z.hs': 'module Z where\nimport P\n\nz :: Int\nz = helper (api 1)\n' });
+    write({ 'P.hs': value('P', 'module P (api) where') });
+    const { orchestrator } = cg as unknown as { orchestrator: { resurrectResolutionEdgesForLanguage: (language: string) => number } };
+    const reopen = orchestrator.resurrectResolutionEdgesForLanguage;
+    orchestrator.resurrectResolutionEdgesForLanguage = () => {
+      throw new Error('interrupted');
+    };
+    await cg!.sync().catch(() => undefined);
+    orchestrator.resurrectResolutionEdgesForLanguage = reopen;
+    await cg!.sync();
+    expect(uses('z')).toEqual(['calls P::api']);
+  });
+
+  it('reads all of a file whose code nests a thousand lambdas deep', () => {
+    const depth = 1500;
+    const source = `module D where\n\ndeep = ${Array.from({ length: depth }, (_, i) => `f${i} x >>= \\x -> `).join('')}g x\n\nlast1 = h 1\n`;
+    const calls = extractFromSource('D.hs', source).unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+    expect(calls.filter((c) => /^f\d+$/.test(c))).toHaveLength(depth);
+    expect(calls).toContain('h');
+  });
+
   it('reads a long chain in time that grows with its length', () => {
     const chain = (n: number) => `module L where\n\nstep :: Int -> Int\nstep n = n\n\nall = ${Array.from({ length: n }, (_, i) => `f${i} x`).join('\n  <> ')}\n`;
     const read = (n: number) => {

@@ -2418,8 +2418,8 @@ export class TreeSitterExtractor {
     const pkgName = this.extractor.extractPackage(pkgNode, this.source);
     if (!pkgName) return null;
 
-    const signature = this.extractor.getPackageSignature?.(pkgNode, this.source);
-    const ns = this.createNode('namespace', pkgName, pkgNode, signature ? { signature } : undefined);
+    const typeParameters = this.extractor.getPackageRecord?.(pkgNode, this.source);
+    const ns = this.createNode('namespace', pkgName, pkgNode, typeParameters ? { typeParameters } : undefined);
     return ns?.id ?? null;
   }
 
@@ -2643,22 +2643,21 @@ export class TreeSitterExtractor {
     // later clause extends the first's symbol rather than minting its own,
     // which would split the definition's callers and callees.
     const haskellLike = HASKELL_FAMILY.has(this.language);
+    const haskellInner = this.haskellInner;
+    this.haskellInner = false;
     if (haskellLike) {
       const owner = this.haskellClauseOwner(node, name);
       if (owner) {
         owner.endLine = node.endPosition.row + 1;
         owner.endColumn = node.endPosition.column;
-        this.haskellClauses.set(node.id, owner);
-        this.nodeStack.push(owner.id);
-        this.haskellBodies.clause(node);
-        this.nodeStack.pop();
+        this.readHaskellClause(node, owner);
         return;
       }
     }
 
     const docstring = this.docstringFor(node);
     const signature = this.extractor.getSignature?.(node, this.signatureSource);
-    const visibility = this.extractor.getVisibility?.(node);
+    const visibility = haskellInner ? 'private' : this.extractor.getVisibility?.(node);
     const isExported = commonJsExport || this.exportedMemberFn === node.id || this.extractor.isExported?.(node, this.source);
     const isAsync = this.extractor.isAsync?.(node);
     const isStatic = this.extractor.isStatic?.(node);
@@ -2685,14 +2684,10 @@ export class TreeSitterExtractor {
     // annotations on free functions).
     this.extractDecoratorsFor(node, funcNode.id);
 
+    if (haskellLike) return this.readHaskellClause(node, funcNode);
+
     // Push to stack and visit body
     this.nodeStack.push(funcNode.id);
-    if (haskellLike) {
-      this.haskellClauses.set(node.id, funcNode);
-      this.haskellBodies.clause(node);
-      this.nodeStack.pop();
-      return;
-    }
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
     this.visitParameterDefaults(node, body);
@@ -2704,6 +2699,18 @@ export class TreeSitterExtractor {
 
   /** Haskell: syntax node id of each clause seen -> its definition's symbol. */
   private haskellClauses = new Map<number, Node>();
+
+  /** Haskell: the definition about to be read is nested in code no symbol stands for, a top-level `(a, b) = …`. */
+  private haskellInner = false;
+
+  private readHaskellClause(node: SyntaxNode, owner: Node): void {
+    this.haskellClauses.set(node.id, owner);
+    const depth = this.nodeStack.length;
+    this.nodeStack.push(owner.id);
+    this.haskellBodies.clause(node);
+    // Not a pop: a body nested too deep to read is left with its helpers still on the stack.
+    this.nodeStack.length = depth;
+  }
 
   /**
    * The symbol an earlier clause of this definition created, if any. Clauses
@@ -2721,7 +2728,7 @@ export class TreeSitterExtractor {
   /** Haskell: reads each definition's code by the names in scope where it is written, those of the definitions around it included. */
   private readonly haskellBodies = new HaskellBodyReader({
     source: () => this.source,
-    call: (name, at, constructs, local) => {
+    call: (name, at, constructs, local, wildcards) => {
       const callerId = this.nodeStack[this.nodeStack.length - 1];
       if (!callerId) return;
       this.unresolvedReferences.push({
@@ -2730,10 +2737,14 @@ export class TreeSitterExtractor {
         referenceKind: constructs ? 'instantiates' : 'calls',
         line: at.startPosition.row + 1,
         column: at.startPosition.column,
-        ...(local ? { candidates: [HASKELL_LOCAL_MARK, local] } : {}),
+        ...(local || wildcards.length > 0 ? { candidates: [HASKELL_LOCAL_MARK, local ?? '', ...wildcards] } : {}),
       });
     },
-    define: (node) => this.extractFunction(node),
+    define: (node) => {
+      const around = this.nodesById.get(this.nodeStack[this.nodeStack.length - 1] ?? '')?.kind;
+      this.haskellInner = around === 'namespace' || around === 'file';
+      this.extractFunction(node);
+    },
   });
 
   /**
@@ -8420,7 +8431,9 @@ export class TreeSitterExtractor {
   private visitFunctionBody(body: SyntaxNode, _functionId: string): void {
     if (!this.extractor) return;
     if (HASKELL_FAMILY.has(this.language)) {
-      this.haskellBodies.walk(body);
+      const depth = this.nodeStack.length;
+      this.haskellBodies.code(body);
+      this.nodeStack.length = depth;
       return;
     }
 

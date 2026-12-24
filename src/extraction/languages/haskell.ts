@@ -49,10 +49,21 @@ function unwrapped(name: SyntaxNode): SyntaxNode | null {
   return name.type === 'prefix_id' || name.type === 'infix_id' ? name.firstNamedChild : name;
 }
 
+/** A definition, and inside it each head in parentheses that takes further arguments: ``(f `on` g) x = …``. */
+function headsOf(node: SyntaxNode): SyntaxNode[] {
+  const heads = [node];
+  if (node.type !== 'function') return heads;
+  for (let head = getChildByField(node, 'parens'); head; head = getChildByField(head, 'parens')) heads.push(head);
+  return heads;
+}
+
+const infixIn = (head: SyntaxNode): SyntaxNode | null => (head.firstNamedChild?.type === 'infix' ? head.firstNamedChild : null);
+
 /** `f`, or `<+>` of `(<+>) a b = …` and of `a <+> b = …`, which has no `name` field. */
 export function definedName(node: SyntaxNode, source: string): string | undefined {
-  const infix = node.type === 'function' && node.firstNamedChild?.type === 'infix' ? node.firstNamedChild : null;
-  const name = getChildByField(node, 'name') ?? (infix && getChildByField(infix, 'operator'));
+  const head = headsOf(node).pop()!;
+  const infix = node.type === 'function' ? infixIn(head) : null;
+  const name = getChildByField(head, 'name') ?? (infix && getChildByField(infix, 'operator'));
   const used = name && unwrapped(name);
   return used ? getNodeText(used, source) : undefined;
 }
@@ -119,10 +130,10 @@ function hasDefinitionAfter(signature: SyntaxNode, name: string, source: string)
 }
 
 /** What a definition or case alternative binds; written infix, a definition's operands. */
-export function patternsOf(owner: SyntaxNode | null): SyntaxNode | null {
-  if (!owner) return null;
-  const infix = owner.firstNamedChild?.type === 'infix' ? owner.firstNamedChild : null;
-  return getChildByField(owner, 'patterns') ?? getChildByField(owner, 'pattern') ?? infix;
+export function patternsOf(owner: SyntaxNode): SyntaxNode[] {
+  return headsOf(owner)
+    .map((head) => getChildByField(head, 'patterns') ?? getChildByField(head, 'pattern') ?? infixIn(head))
+    .filter((p): p is SyntaxNode => !!p);
 }
 
 /** The `T` of a `x :: T` signature or record field, on one line. */
@@ -139,11 +150,13 @@ function declarationText(node: SyntaxNode, source: string): string | undefined {
   return sliceUnits(text.replace(/ ?\bwhere ?$/, ''), DECLARATION_SIGNATURE_UNITS);
 }
 
+const NOT_CODE = ['comment', 'haddock', 'cpp'];
+
 /** A node's text up to `end`, on one line and without comments or the `#if` lines among it. */
-function codeOf(node: SyntaxNode, source: string, end = node.endIndex): string {
+function codeOf(node: SyntaxNode, source: string, end = node.endIndex, without = NOT_CODE): string {
   let text = '';
   let from = node.startIndex;
-  for (const other of node.descendantsOfType(['comment', 'haddock', 'cpp'])) {
+  for (const other of node.descendantsOfType(without)) {
     if (!other || other.startIndex >= end || other.startIndex < from) continue;
     text += `${source.slice(from, other.startIndex)} `;
     from = other.endIndex;
@@ -155,11 +168,11 @@ function codeOf(node: SyntaxNode, source: string, end = node.endIndex): string {
 const CALLEE_TYPES = new Set(['variable', 'operator', 'constructor', 'constructor_operator']);
 
 /** The name `n` applies, without a backticked name's backticks; a constructor (`Seq.:<|` too) constructs. */
-export function haskellCallee(n: SyntaxNode, source: string): { name: string; constructs: boolean } | undefined {
+export function haskellCallee(n: SyntaxNode, source: string): { name: string; constructs: boolean; qualified: boolean } | undefined {
   const named = unwrapped(n);
   const id = named?.type === 'qualified' ? getChildByField(named, 'id') : named;
   if (!named || !id || !CALLEE_TYPES.has(id.type)) return undefined;
-  return { name: getNodeText(named, source), constructs: id.type.startsWith('constructor') };
+  return { name: getNodeText(named, source), constructs: id.type.startsWith('constructor'), qualified: id !== named };
 }
 
 /** `Circle` in `Circle Double`, `Rect { … }` or a GADT's `Lit :: …`; `:+:` written infix. */
@@ -199,7 +212,10 @@ export const haskellExtractor: LanguageExtractor = {
   },
 
   // The export list says which of the module's names an import brings.
-  getPackageSignature: (node, source) => codeOf(node, source),
+  getPackageRecord: (node, source) => {
+    const exports = getChildByField(node, 'exports');
+    return exports ? [codeOf(exports, source, exports.endIndex, [...NOT_CODE, 'pragma'])] : undefined;
+  },
 
   // A newtype's one constructor is its own field, not in a container, so the
   // newtype is its body.
@@ -234,7 +250,7 @@ export const haskellExtractor: LanguageExtractor = {
     if (!moduleNode) return null;
     return {
       moduleName: getNodeText(moduleNode, source),
-      signature: codeOf(node, source),
+      signature: codeOf(node, source, node.endIndex, [...NOT_CODE, 'pragma']),
     };
   },
 

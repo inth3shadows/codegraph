@@ -436,6 +436,6 @@ export interface LanguageExtractor {
   /** Extract the dotted package name from a package declaration node. */
   extractPackage?: (node: SyntaxNode, source: string) => string | null;
 
-  /** What a package node declares beyond its name, kept as the namespace's signature: a Haskell module's export list. */
-  getPackageSignature?: (node: SyntaxNode, source: string) => string | undefined;
+  /** What the resolver reads of a package node beyond its name, kept as the namespace's `typeParameters`, which no answer shows: a Haskell module's export list. */
+  getPackageRecord?: (node: SyntaxNode, source: string) => string[] | undefined;
 }

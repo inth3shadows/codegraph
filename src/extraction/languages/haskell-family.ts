@@ -8,18 +8,29 @@ import type { Language, Node } from '../../types';
 export const HASKELL_FAMILY: ReadonlySet<Language> = new Set<Language>(['haskell']);
 
 /**
- * A call to a name a `where`, a `let` or a `do` block defines: the reference
- * holds, after this mark in its `candidates`, where that definition starts
- * (`line:column`). Which of a file's many `go` a call means is a matter of
- * scope, which the syntax tree says and the name does not. The edge keeps the
- * record, so a sync that re-opens it resolves the same reference.
+ * What the syntax tree says of a call's name, in the reference's `candidates`
+ * after this mark:
+ *
+ * - where the definition it means starts (`line:column`), when a `where`, a
+ *   `let` or a `do` block defines it, else ''. Which of a file's many `go` a
+ *   call means is a matter of scope, and the name does not say;
+ * - each constructor whose `C{..}` pattern is nearer than that definition.
+ *   Should `C` have a field of the name, the call is of the value it binds.
+ *
+ * The edge keeps the record, so a sync that re-opens it resolves the same reference.
  */
 export const HASKELL_LOCAL_MARK = 'haskell-local()';
 
 /** Where the definition a call names starts, for a call to a local definition; null for any other. */
 export function haskellLocalOf(ref: { candidates?: string[] }): string | null {
   const c = ref.candidates;
-  return c?.[0] === HASKELL_LOCAL_MARK ? c[1] ?? null : null;
+  return c?.[0] === HASKELL_LOCAL_MARK ? c[1] || null : null;
+}
+
+/** The constructors of the `C{..}` patterns that may bind a call's name. */
+export function haskellWildcardsOf(ref: { candidates?: string[] }): string[] {
+  const c = ref.candidates;
+  return c?.[0] === HASKELL_LOCAL_MARK ? c.slice(2) : [];
 }
 
 /** The definition or type a symbol is written in, by qualified name: `M::T` of `M::T::field`. */
@@ -27,13 +38,38 @@ export function haskellOwner(n: Node): string {
   return n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.length - n.name.length - 2));
 }
 
+/** Whether `inner` is written inside `outer`, by line and column. */
+export function haskellHolds(outer: Node, inner: Node): boolean {
+  const after = inner.startLine - outer.startLine || inner.startColumn - outer.startColumn;
+  const before = outer.endLine - inner.endLine || outer.endColumn - inner.endColumn;
+  return after >= 0 && before >= 0;
+}
+
 /**
  * A file's symbols that code elsewhere in it, or in a file that imports it,
- * can name: not a definition nested in another (a `where` helper), nor an
- * instance's method, which only its class's name reaches.
+ * can name: not a definition nested in another (a `where` helper, private
+ * when what holds it has no name of its own), nor an instance's method, which
+ * only its class's name reaches.
  */
 export function haskellTopLevel(nodes: readonly Node[]): Node[] {
   const closed = new Set<string>();
-  for (const n of nodes) if (n.kind === 'function' || n.kind === 'method' || n.kind === 'class') closed.add(n.qualifiedName);
-  return nodes.filter((n) => n.kind !== 'file' && n.kind !== 'import' && n.kind !== 'namespace' && n.kind !== 'class' && !closed.has(haskellOwner(n)));
+  // `instance Logger` of a class without parameters has the class's own name.
+  const instances = new Map<string, Node[]>();
+  const classes = new Set<string>();
+  for (const n of nodes) {
+    if (n.kind === 'function' || n.kind === 'method') closed.add(n.qualifiedName);
+    else if (n.kind === 'trait') classes.add(n.qualifiedName);
+    else if (n.kind === 'class') {
+      const same = instances.get(n.qualifiedName);
+      if (same) same.push(n);
+      else instances.set(n.qualifiedName, [n]);
+    }
+  }
+  return nodes.filter((n) => {
+    if (n.kind === 'file' || n.kind === 'import' || n.kind === 'namespace' || n.kind === 'class' || n.visibility === 'private') return false;
+    const owner = haskellOwner(n);
+    if (closed.has(owner)) return false;
+    const held = instances.get(owner);
+    return !held || (classes.has(owner) && !held.some((i) => haskellHolds(i, n)));
+  });
 }
