@@ -16,9 +16,12 @@ A call or a construction is looked up by Haskell's own scope rules, never by a p
 Checked against GHC 9.6.7's own resolution (its `.hie` files) on parsec, pretty, HUnit, containers, Cabal-syntax and
 hledger, and on random programs.
 
-Arrow notation is not in the grammar, and a `proc` could cost it the rest of the file. `haskell.ts` hands it `proc x -> …`
-as the lambda `\    x -> …`, at the same offsets, in a file that writes a `-<`; `haskell-body.ts` then keeps from the arrow
-before a `-<` the names its `proc` binds, as GHC does.
+A file's extensions are read from the `LANGUAGE` and `OPTIONS_GHC -X` pragmas at its head, never from a commented-out one.
+Two matter here: `NoFieldSelectors`, under which a field is not a function, and `Arrows`.
+
+Arrow notation is not in the grammar, and a `proc` could cost it the rest of the file. In a file whose own pragma turns
+`Arrows` on, `haskell.ts` hands it `proc x -> …` as a lambda at the same offsets, and `haskell-body.ts` links nothing
+inside it. In every other file `proc` and `-<` are names like any other.
 
 ## Known limits of Haskell name resolution
 
@@ -27,12 +30,18 @@ before a `-<` the names its `proc` binds, as GHC does.
   wrong links in those five packages, and the 3 of hledger's 12,867.
 - **One module name in several packages:** the file nearest the import is taken, and none when two are as near.
   A project file named like a library's module (its own `Data/Map.hs`, in another package) is taken for that module.
+- **An extension only the package's settings turn on** (`default-extensions`) is not seen. Under such a `NoFieldSelectors`
+  a field may be linked where GHC takes an import, and under such an `Arrows` a `proc` may upset the rest of its file.
 
 Not linked, so missing and never wrong:
 
 - a function handed over as a value (`map render xs`), a type named in a signature, and a record built with braces
   (`Pool { size = 1 }`);
 - a function used in a `RULES` pragma or a quasi-quote, which the grammar does not read;
+- anything inside a `proc`, and anything inside a `[d| … |]` that declares more than functions;
+- a constructor of an associated data family exported as `T(..)`, when the index lacks the family's class, and one of an
+  imported top-level family;
+- the names a view pattern beside `..` leaves in doubt (`C{host = (port -> y), ..}`);
 - a bare name under a `C{..}` whose record is a library's or a pattern synonym's, whose fields the index does not know;
   and one under more than 32 `C{..}` in scope at once;
 - a field two types of one module share;
