@@ -1070,7 +1070,8 @@ export class CodeGraph {
    * What a Crystal file declares that a call elsewhere is resolved by: each
    * type, alias, constant, field, getter and def, by its kind, qualified name,
    * side, visibility, signature and, for a def, what it takes and whether it
-   * yields (extraction/crystal-call-record.ts), in one string a sync compares
+   * yields, with the constant that is its whole body, as for a constant the
+   * class it is made from (extraction/crystal-call-record.ts), in one string a sync compares
    * before and after. The signature is a def's whole header, a field's or
    * getter's type, and for a type its type parameters, superclass, mixins and
    * what its `initialize` types; the file's own is the modules it mixes into the
@@ -1525,11 +1526,12 @@ export class CodeGraph {
         // variable's type, an `initialize` parameter, a subclass's def of the
         // getter's name — and any call looked up through the superclasses and
         // mixins they name, or a top-level `include`, for the first def its
-        // arguments fit: so a declaration added, removed or changed moves what
+        // arguments fit, and one on a class method's result by the constant
+        // that is the method's body: so any of them added, removed or changed moves what
         // calls in files the sync never touched reach. When a changed or
         // removed Crystal file's declarations differ, re-open every Crystal
-        // resolution for the sweep below, as Bash does; a body-only edit
-        // re-opens nothing.
+        // resolution for the sweep below, as Bash does; an edit to any other
+        // body re-opens nothing.
         {
           const removedCrystal = (result.removedFilePaths ?? []).some((p) => p.endsWith('.cr'));
           const changedCrystal = (result.changedFilePaths ?? []).some((p) =>
@@ -3707,7 +3709,7 @@ export default CodeGraph;
 const CRYSTAL_TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'module', 'enum']);
 /** The kinds of a Crystal declaration a call is resolved by (see CodeGraph.crystalDeclarations). */
 const CRYSTAL_DECLARATION_KINDS: ReadonlySet<string> = new Set([
-  ...CRYSTAL_TYPE_KINDS, 'type_alias', 'constant', 'field', 'property', 'method', 'function',
+  ...CRYSTAL_TYPE_KINDS, 'type_alias', 'enum_member', 'constant', 'field', 'property', 'method', 'function',
 ]);
 
 /** A removed path that could have held a Bash script: `.sh`, `.bash`, `.bats`, or a name with no extension (a shebang script). */

@@ -3,7 +3,7 @@ import { getNodeText, getChildByField, namedChildrenOf } from '../tree-sitter-he
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
 import type { Node } from '../../types';
 import { CRYSTAL_CALL_MARK, CRYSTAL_LOCAL_RECEIVER_MARK, CRYSTAL_PARAM_RECEIVER_MARK } from '../import-type-record';
-import { CRYSTAL_TAKES_UNKNOWN, crystalShapeRecord, crystalTakesRecord, type CrystalCallShape, type CrystalParameter, type CrystalTakes } from '../crystal-call-record';
+import { CRYSTAL_TAKES_UNKNOWN, crystalMadeRecord, crystalShapeRecord, crystalTakesRecord, type CrystalCallShape, type CrystalParameter, type CrystalTakes } from '../crystal-call-record';
 import {
   addToCrystalRecord, CRYSTAL_PATH, crystalInitializedPart, crystalMixinPart, crystalTypeHead, crystalUnreadInitializePart,
 } from '../crystal-type-record';
@@ -542,7 +542,35 @@ const TAKES_FORMS: Record<string, CrystalTakes['form']> = {
  */
 export function crystalDefRecord(node: SyntaxNode): string[] | undefined {
   const form = TAKES_FORMS[node.type];
-  return form && crystalTakesRecord(takesOf(node, form));
+  return form && crystalTakesRecord(takesOf(node, form), form === 'def' ? resultOf(node) : null);
+}
+
+/**
+ * The constant path a def returns when its body is that and nothing else. A
+ * `rescue` or `else` returns something else as well; an `ensure` doesn't. The
+ * type a def declares is not its result's, as Crystal only checks it, but for
+ * `Nil`, which discards the body's value: only `self`, or one path of another
+ * name, `Box(Int32)` too, is sure not to be that. With `forall K`, a `K` in the body is no constant.
+ */
+function resultOf(def: SyntaxNode): string | null {
+  const body = getChildByField(def, 'body');
+  if (!body || getChildByField(def, 'rescue') || getChildByField(def, 'else') || getChildByField(def, 'forall')) return null;
+  if (def.childrenForFieldName('type').some((n) => n?.isNamed && !/^(?:self|(?:::)?(?!(?:Nil|Void|NoReturn|Union)\b(?!::))[A-Z]\w*(?:::[A-Z]\w*)*(?:\([^|?]*\))?)$/.test(n.text))) return null;
+  let only: SyntaxNode | null = null;
+  for (const child of namedChildrenOf(body)) {
+    if (child.type === 'comment') continue;
+    if (only || child.type !== 'constant') return null;
+    only = child;
+  }
+  return constantPath(only);
+}
+
+/** The path of the class a constant's value makes, `A::Store` of `A::Store.new(1)`, '' for a bare `new`; null for any other value, the program's `::new` too, and a block's `break`, which is what the call then gives. */
+function madePath(value: SyntaxNode | null): string | null {
+  if (value?.type === 'identifier') return value.text === 'new' ? '' : null;
+  if (value?.type !== 'call' || getChildByField(value, 'method')?.text !== 'new' || /\bbreak\b/.test(getChildByField(value, 'block')?.text ?? '')) return null;
+  const receiver = getChildByField(value, 'receiver');
+  return receiver ? constantPath(receiver) : value.firstChild?.type === '::' ? null : '';
 }
 
 function takesOf(node: SyntaxNode, form: CrystalTakes['form']): CrystalTakes {
@@ -674,7 +702,9 @@ function extractContainer(
   const nameNode = getChildByField(node, 'name');
   if (!nameNode) return false;
 
-  const created = ctx.createNode(kind, typeName(nameNode, ctx.source), node);
+  // Only a private one says so: what a file keeps to itself isn't another file's of the name.
+  const visibility = visibilityOf(node);
+  const created = ctx.createNode(kind, typeName(nameNode, ctx.source), node, visibility === 'private' ? { visibility } : {});
   if (!created) return false;
   if (kind === 'module') recordCrystalTypeHead(created, node);
 
@@ -1038,11 +1068,14 @@ export const crystalExtractor: LanguageExtractor = {
         }
         // `CONST = 42` at type scope — the core only extracts variables at file
         // scope, so a type-level constant would otherwise be dropped.
+        const value = getChildByField(node, 'rhs');
+        const made = madePath(value);
         const constant = ctx.createNode('constant', getNodeText(lhs, ctx.source), node, {
           signature: getNodeText(node, ctx.source),
+          ...(made === null ? {} : { typeParameters: crystalMadeRecord(made) }),
         });
         if (!constant) return false;
-        walkValue(getChildByField(node, 'rhs'), ctx, constant.id);
+        walkValue(value, ctx, constant.id);
         return true;
       }
 
