@@ -141,9 +141,8 @@ export function defsNamed(name: string, context: ResolutionContext): CrystalName
       const cut = node.qualifiedName.lastIndexOf('::');
       let owner = cut < 0 ? PROGRAM : node.qualifiedName.slice(0, cut);
       const on = WRITTEN_ON.exec(node.signature ?? '');
-      const around = owner.slice(owner.lastIndexOf(':') + 1);
-      if (on && on[2] !== around) {
-        for (const last of [on[2]!, around]) {
+      if (on && !`::${owner}`.endsWith(`::${on[1]!}`)) {
+        for (const last of new Set([on[2]!, owner.slice(owner.lastIndexOf(':') + 1)])) {
           const written = { node, path: on[1]!, topLevel: owner === PROGRAM };
           const same = onNamed.get(last);
           if (same) same.push(written);

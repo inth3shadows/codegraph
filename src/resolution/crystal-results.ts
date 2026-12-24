@@ -21,7 +21,7 @@ import type { Node } from '../types';
 import type { ResolutionContext } from './types';
 import { readCrystalMade, readCrystalResult } from '../extraction/crystal-call-record';
 import { readCrystalTypeRecord } from '../extraction/crystal-type-record';
-import { isRubyDeclarationVisible, rubyRunOf } from './name-matcher';
+import { isRubyDeclarationVisible, rubyMixinsOf, rubyRunOf } from './name-matcher';
 import {
   CRYSTAL_BARE_NAME, crystalAncestry, crystalMethodOf, defsNamed, onSide, ordersOf, PROGRAM, privateTo, topLevelOwners, visible,
 } from './crystal-lookup';
@@ -32,8 +32,8 @@ const TYPE_KINDS = ['class', 'struct', 'enum', 'module'] as const;
 interface Sole {
   type: Node | null;
   file: string | null;
-  /** The files of its openings that name a superclass or a mixin. */
-  headFiles: string[];
+  /** By the file, the last names of the superclass and the mixins an opening names. */
+  heads: { file: string; names: string[] }[];
 }
 
 interface Memo {
@@ -76,17 +76,17 @@ export function crystalResultType(path: string, absolute: boolean, scope: string
   return type;
 }
 
-/** The last name of the type a def's header declares it returns, a plain path (resultOf in extraction/languages/crystal.ts). */
+/** The last name of the type a def's header declares it returns, when it is a plain path (resultOf in extraction/languages/crystal.ts). */
 const DECLARED = /:\s*(?:::)?(?:[A-Z]\w*::)*([A-Z]\w*)\s*$/;
 
-/** Every def the call may run must return the same class, and none an alias, as one of Nil makes it nil. */
+/** Every def the call may run must return the same class, and declare no alias or type parameter: one that is Nil makes it nil. */
 function resultOf(owner: Node, name: string, from: string, context: ResolutionContext): Node | null {
   const found = crystalMethodOf(name, CRYSTAL_BARE_NAME, { type: owner.qualifiedName, onType: true }, false, context, from);
   if (!found) return null;
   const type = oneType(found.nodes.map((def) => {
     const path = readCrystalResult(def.typeParameters);
     const declared = DECLARED.exec(def.signature ?? '');
-    return path === null || (declared && isAlias(declared[1]!, from, context)) ? null : constantType(path, found.owner, def.filePath, from, context);
+    return path === null || (declared && (isAlias(declared[1]!, from, context) || isParameter(declared[1]!, from, context))) ? null : constantType(path, found.owner, def.filePath, from, context);
   }));
   if (!type) return null;
   // The owners asked for the method up to the one that has it, a macro of the name by the instance side.
@@ -126,7 +126,7 @@ function findConstantType(path: string, scope: string, file: string, from: strin
     if (made === null) return null;
     const type = made === '' ? soleType(owner, n.filePath, from, context)
       : ownType(made.replace(/^::/, ''), made.startsWith('::'), owner, n.filePath, from, context);
-    return type && (type.kind === 'class' || type.kind === 'struct') && makesItself(type, made === '', from, context) ? type : null;
+    return type && (type.kind === 'class' || type.kind === 'struct') && makesItself(type, made === '' ? n.filePath : null, from, context) ? type : null;
   }));
 }
 
@@ -137,14 +137,14 @@ function oneType(types: (Node | null)[]): Node | null {
 }
 
 /**
- * Whether `type.new`, or a `bare` new in its body, can only make a `type`: none
+ * Whether `type.new`, or a bare `new` in its body in the file `bareIn`, can only make a `type`: none
  * of the types asked has a `new`, a def or a macro, and all are in the index, as
  * one that isn't may have it. A bare one is asked of the program as well.
  */
-function makesItself(type: Node, bare: boolean, from: string, context: ResolutionContext): boolean {
+function makesItself(type: Node, bareIn: string | null, from: string, context: ResolutionContext): boolean {
   const { makesItself: memo } = memoOf(context);
   const qn = type.qualifiedName;
-  const key = `${rubyRunOf(from)}\0${bare ? 'bare' : ''}\0${qn}`;
+  const key = `${rubyRunOf(from)}\0${bareIn ?? ''}\0${qn}`;
   let answer = memo.get(key);
   if (answer === undefined) {
     const { byOwner } = defsNamed('new', context);
@@ -152,14 +152,31 @@ function makesItself(type: Node, bare: boolean, from: string, context: Resolutio
     const sides = ordersOf(qn, true, context, from).flat();
     const ancestry = crystalAncestry(qn, context, from);
     answer = areOwn(new Set([...sides.map((s) => s.owner), ...ancestry]), 'new', from, context) &&
-      // A superclass's or mixin's name is looked up in the types around as well, and what they inherit.
-      (ancestry.size === 1 || outersOf(qn).every((outer) => areOwn(crystalAncestry(outer, context, from), 'new', from, context))) &&
+      [...ancestry].every((owner) => inheritsFromNear(owner, from, context)) &&
       !sides.some((side) => news(side.owner).some((d) => onSide(d, side.isStatic))) &&
       ![...ancestry].some((owner) => news(owner).some((d) => d.takes.form === 'macro')) &&
-      !(bare && [PROGRAM, privateTo(type.filePath), ...topLevelOwners(context, from).flat()].some((owner) => news(owner).length > 0));
+      !(bareIn !== null && [PROGRAM, privateTo(bareIn), ...topLevelOwners(context, from).flat()].some((owner) => news(owner).length > 0));
     memo.set(key, answer);
   }
   return answer;
+}
+
+/**
+ * Whether each superclass and mixin the type `qn` names is found where Crystal
+ * looks first, beside the type (a mixin in it, too), or the type is a
+ * top-level one. Past that come what the types around inherit, and types a
+ * library declares in a namespace the project reopens: `module HTTP; class Kit
+ * < Client` is HTTP's, and the index has the project's Client alone.
+ */
+function inheritsFromNear(qn: string, from: string, context: ResolutionContext): boolean {
+  const around = outerOf(qn);
+  return !around || typesOf(lastName(qn), from, context).every((n) => {
+    const { superclass, included, extended } = rubyMixinsOf(n, context);
+    // `class A::B < C` looks C up where it is written, and not in A.
+    const written = outerOf(n.name) ? qn.slice(0, -n.name.length).replace(/::$/, '') : around;
+    return (superclass === null || !written || outerOf(superclass) === written) &&
+      [...included, ...extended].every((m) => m === qn || outerOf(m) === around || outerOf(m) === qn);
+  });
 }
 
 /**
@@ -178,7 +195,11 @@ function areOwn(owners: ReadonlySet<string>, name: string, from: string, context
     file ??= sole.file;
   }
   // One private to a file is what a superclass or mixin names in that file alone.
-  if (file !== null) for (const owner of owners) if (!soleOf(owner, from, context)!.headFiles.every((f) => f === file)) return false;
+  if (file !== null) {
+    const soles = [...owners].map((owner) => ({ last: lastName(owner), sole: soleOf(owner, from, context)! }));
+    const kept = new Set(soles.filter((s) => s.sole.file !== null).map((s) => s.last));
+    if (soles.some(({ sole }) => sole.heads.some((h) => h.file !== file && h.names.some((n) => kept.has(n))))) return false;
+  }
   return !isWrittenOnAlias(name, from, context) && !isAliasReopened(from, context);
 }
 
@@ -187,19 +208,33 @@ function isWrittenOnAlias(name: string, from: string, context: ResolutionContext
   return onceFor(memoOf(context).aliases, `${rubyRunOf(from)}\0${name}`, () =>
     [...defsNamed(name, context).onNamed.values()].some((defs) => defs.some(({ node, path, topLevel }) => {
       if (!isRubyDeclarationVisible(node, from)) return false;
-      const types = typesOf(lastName(path), from, context);
+      if (!isAlias(lastName(path), from, context)) return false;
       // At the top level a type of the very path is the one meant.
-      if (topLevel && types.some((n) => n.qualifiedName === path)) return types.some((n) => n.qualifiedName === path && n.kind === 'type_alias');
-      return types.some((n) => n.kind === 'type_alias');
+      const meant = topLevel ? context.getNodesByQualifiedName(path).filter((n) => n.language === 'crystal' && isRubyDeclarationVisible(n, from)) : [];
+      return meant.length === 0 || meant.some((n) => n.kind === 'type_alias');
     })));
 }
 
-/** Whether a type is reopened through an alias, `alias C2 = C; class C2`: the index has both, of one path. */
+/**
+ * Whether a type is reopened through an alias, `alias C2 = C; class C2`: the
+ * index has both, of one path, which `class ::C2` in another type has from its
+ * `::` on. A class private to another file is not the alias's.
+ */
 function isAliasReopened(from: string, context: ResolutionContext): boolean {
   return onceFor(memoOf(context).aliases, rubyRunOf(from), () => {
     for (const last of namesOf(context).types.keys()) {
+      if (!isAlias(last, from, context)) continue;
       const types = typesOf(last, from, context);
-      if (types.some((a) => a.kind === 'type_alias' && types.some((n) => n.kind !== 'type_alias' && n.qualifiedName === a.qualifiedName))) return true;
+      const files = new Map<string, Set<string | null>>();
+      for (const n of types) {
+        if (n.kind === 'type_alias') continue;
+        const path = n.qualifiedName.slice(n.qualifiedName.lastIndexOf('::::') + 1).replace(/^:+/, '');
+        const file = n.visibility === 'private' ? n.filePath : null;
+        const seen = files.get(path);
+        if (seen) seen.add(file);
+        else files.set(path, new Set([file]));
+      }
+      if (types.some((a) => a.kind === 'type_alias' && [null, a.filePath].some((file) => files.get(a.qualifiedName)?.has(file)))) return true;
     }
     return false;
   });
@@ -213,11 +248,6 @@ function onceFor<T>(memo: Map<string, T>, key: string, make: () => T): T {
 
 const lastName = (path: string): string => path.slice(path.lastIndexOf(':') + 1);
 const outerOf = (qn: string): string => (qn.includes('::') ? qn.slice(0, qn.lastIndexOf('::')) : '');
-function outersOf(qn: string): string[] {
-  const outers: string[] = [];
-  for (let q = outerOf(qn); q; q = outerOf(q)) outers.push(q);
-  return outers;
-}
 
 /** The types and aliases with the last name `last` that code in `from` runs with. */
 function typesOf(last: string, from: string, context: ResolutionContext): Node[] {
@@ -229,7 +259,10 @@ function typesOf(last: string, from: string, context: ResolutionContext): Node[]
 }
 
 const isAlias = (last: string, from: string, context: ResolutionContext): boolean =>
-  typesOf(last, from, context).some((n) => n.kind === 'type_alias');
+  onceFor(memoOf(context).aliases, `${rubyRunOf(from)}\0alias ${last}`, () => typesOf(last, from, context).some((n) => n.kind === 'type_alias'));
+
+const isParameter = (name: string, from: string, context: ResolutionContext): boolean =>
+  namesOf(context).parameters.get(name)?.some((n) => isRubyDeclarationVisible(n, from)) === true;
 
 function namesOf(context: ResolutionContext): NonNullable<Memo['names']> {
   const memo = memoOf(context);
@@ -272,29 +305,29 @@ function soleOf(qn: string, from: string, context: ResolutionContext): Sole | nu
 function findSole(qn: string, from: string, context: ResolutionContext): Sole | null {
   // The types around may be declared nowhere, as for a lone `class App::Conf`.
   const outer = outerOf(qn);
-  const around = outer ? soleOf(outer, from, context) : { type: null, file: null, headFiles: [] };
+  const around = outer ? soleOf(outer, from, context) : { type: null, file: null, heads: [] };
   const last = lastName(qn);
   const types = typesOf(last, from, context);
-  if (!around || namesOf(context).parameters.get(last)?.some((n) => isRubyDeclarationVisible(n, from)) || types.some((n) => n.qualifiedName !== qn || n.kind === 'type_alias')) return null;
+  if (!around || isParameter(last, from, context) || types.some((n) => n.qualifiedName !== qn || n.kind === 'type_alias')) return null;
   if (context.getNodesByName(last).some((n) => n.language === 'crystal' && n.kind === 'constant' && isRubyDeclarationVisible(n, from))) return null;
-  const headFiles = types.filter((n) => {
+  const heads = types.map((n) => {
     const { superclass, mixins } = readCrystalTypeRecord(n.signature);
-    return superclass !== null || mixins.some((m) => m.name !== 'self');
-  }).map((n) => n.filePath);
-  if (outer || !types.some((n) => n.visibility === 'private')) return { type: types[0] ?? null, file: around.file, headFiles };
+    return { file: n.filePath, names: [...(superclass ? [superclass] : []), ...mixins.map((m) => m.name)].map(lastName) };
+  });
+  if (outer || !types.some((n) => n.visibility === 'private')) return { type: types[0] ?? null, file: around.file, heads };
   const file = types[0]!.filePath;
-  return types.every((n) => n.filePath === file) ? { type: types[0]!, file, headFiles } : null;
+  return types.every((n) => n.filePath === file) ? { type: types[0]!, file, heads } : null;
 }
 
 /**
  * The type a path written in the type `scope` of `file` names: the only one of
- * its last name, when a scope outward or an ancestor of one has the path. An
- * enum's values come first in it, and not all of them are in the index.
+ * its last name, when a scope outward or an ancestor of one has the path. In an
+ * enum its values come first, and `All` and `None`, which Flags adds.
  */
 function typeAt(path: string, absolute: boolean, scope: string, file: string, from: string, context: ResolutionContext): Node | null {
   const qn = typesOf(lastName(path), from, context)[0]?.qualifiedName;
   const type = qn === undefined ? null : soleType(qn, file, from, context);
-  if (!type || (absolute && qn !== path) || (!absolute && isEnum(scope, from, context))) return null;
+  if (!type || (absolute && qn !== path) || (!absolute && isEnumValue(scope, path.split('::')[0]!, from, context))) return null;
   if (qn === path) return type;
   for (let q = scope; q; q = outerOf(q)) {
     for (const owner of crystalAncestry(q, context, from)) if (`${owner}::${path}` === qn) return type;
@@ -308,5 +341,9 @@ function ownType(path: string, absolute: boolean, scope: string, file: string, f
   return type && (type.qualifiedName === scope || outerOf(type.qualifiedName) === scope) ? type : null;
 }
 
-const isEnum = (qn: string, from: string, context: ResolutionContext): boolean =>
-  typesOf(lastName(qn), from, context).some((n) => n.kind === 'enum');
+/** Whether code in `scope` may read `name` as a value of the enum `scope`. */
+function isEnumValue(scope: string, name: string, from: string, context: ResolutionContext): boolean {
+  const has = (qn: string, kind: Node['kind']): boolean =>
+    context.getNodesByQualifiedName(qn).some((n) => n.kind === kind && n.language === 'crystal' && isRubyDeclarationVisible(n, from));
+  return scope !== '' && (has(`${scope}::${name}`, 'enum_member') || ((name === 'All' || name === 'None') && has(scope, 'enum')));
+}

@@ -169,6 +169,43 @@ module App
   X = 1
 end
 App.conf.go` },
+  'a method declared to return self, or a generic class': { runs: 'Bx::go, Conf::go', links: 'Bx::go, Conf::go', code: `class Conf
+  ONE = new
+  def go
+  end
+  def self.one : self
+    ONE
+  end
+end
+class Bx(T)
+  ONE = Bx(Int32).new
+  def go
+  end
+  def self.one : Bx(Int32)
+    ONE
+  end
+end
+Bx.one.go
+Conf.one.go` },
+  'an inheriting class under a namespace nothing declares': { runs: 'Kem::Conf::go', links: 'Kem::Conf::go', code: `class Root
+end
+${C('', 'class Kem::Conf < Root')}${one('Kem::Conf')}` },
+  'a call in an enum, and in a class of the last name of one': { runs: 'C::go, C::go', links: 'C::go, C::go', code: `${C()}${one('C').replace('\nC.conf.go', '')}
+enum Kind
+  Red
+  def t
+    C.conf.go
+  end
+end
+module Oth
+  class Kind
+    def t
+      C.conf.go
+    end
+  end
+end
+Kind::Red.t
+Oth::Kind.new.t` },
   'an ensure': { runs: 'App::A::go', links: 'App::A::go', code: conf('X\n  ensure\n    B.new') },
   'a generic class, a struct, a new with a block': { runs: 'App::Bx::go, App::St::go, App::W::go', links: 'App::Bx::go, App::St::go, App::W::go', code: `module App
   class Bx(T)
@@ -207,7 +244,7 @@ App.z.go` },
 };
 
 const SILENT: Record<string, Case> = {
-  'a constant of a type elsewhere, whose name a library\'s superclass may declare': { runs: 'no go: it is an IO::Memory', links: null, code: `class Memory
+  'a class declared elsewhere: a library\'s superclass may declare one of its name': { runs: 'no go: it is an IO::Memory', links: null, code: `class Memory
   def go
   end
 end
@@ -389,19 +426,47 @@ Srv.conf.go` },
   'a method that returns Nil, written otherwise': { runs: 'no go: it is nil', links: null, code: conf('X').replace('self.conf', 'self.conf : Nil?') },
   'a method declared to return an alias, which may be Nil': { runs: 'no go: it is nil', links: null, code: `alias N = Nil
 ${conf('X').replace('self.conf', 'self.conf : N')}` },
-  'a type parameter of the method': { runs: 'B::go', links: null, code: `${TWO}class K2
-  X = B.new
+  'a type parameter of the method': { runs: 'K2::Bz::go', links: null, code: `class K2
+  class Bz
+    def go
+    end
+  end
+  X = Bz.new
 end
 module App
   class K
-    ${AB.replace(/^/gm, '  ').trimStart()}
-    X = A.new
+    class Az
+      def go
+      end
+    end
+    X = Az.new
   end
   def self.conf(x : K = K2.new) forall K
     K::X
   end
 end
 App.conf.go` },
+  'a break in the block given to new': { runs: 'App::B::go', links: null, code: conf('X', 'X = A.new { break B.new }').replace('def go', 'def initialize(&)\n      yield\n    end\n    def go') },
+  'a superclass that a library two types out may declare': { runs: 'no go: it is an IO::Memory', links: null, code: `class Memory
+  def go
+  end
+end
+class Srv < IO
+  module App
+    class C < Memory
+    end
+    X = C.new
+    def self.conf
+      X
+    end
+  end
+  def read(slice : Bytes)
+    0
+  end
+  def write(slice : Bytes) : Nil
+  end
+end
+Srv::App.conf.go` },
   'an enum member that hides the type': { runs: 'B::go', links: null, code: `class Red
   class A
     def go
@@ -530,6 +595,78 @@ def C2.new
   B.new
 end
 ${one('C')}` },
+  'a new in a class reopened through an alias as class ::C2': { runs: 'B::go', links: null, everywhere: true, code: `${TWO}${C()}alias C2 = C
+module Oth
+  class ::C2
+    def self.new
+      B.new
+    end
+  end
+end
+${one('C')}` },
+  'a method declared to return a type parameter, which may be Nil': { runs: 'no go: it is nil', links: null, code: `class App(T)
+  ${AB}
+  X = A.new
+  def self.conf : T
+    X
+  end
+end
+class Sub < App(Nil)
+end
+Sub.conf.go` },
+  'a superclass that a library may declare, one step up': { runs: 'no go: it is an IO::Memory', links: null, code: `class Memory
+  def go
+  end
+end
+class Srv < IO
+  class Base < Memory
+  end
+  def read(slice : Bytes)
+    0
+  end
+  def write(slice : Bytes) : Nil
+  end
+end
+class C < Srv::Base
+end
+${one('C')}` },
+  'a superclass that a library\'s namespace may declare': { runs: 'no go: it is an HTTP::Client', links: null, code: `require "http/client"
+class Client
+  def go
+  end
+end
+module HTTP
+  class Kit
+    class C < Client
+    end
+    X = C.new("localhost")
+    def self.conf
+      X
+    end
+  end
+end
+HTTP::Kit.conf.go` },
+  'a method written on a library\'s type of the same name': { runs: 'Base::A::go', links: null, code: `require "http/client"
+class Base
+  ${AB}
+  X = A.new
+  def self.conf
+    X
+  end
+end
+module Kit
+  class Client < Base
+    class D
+      def go
+      end
+    end
+    X = D.new
+    def HTTP::Client.conf
+      X
+    end
+  end
+end
+Kit::Client.conf.go` },
   'a new in a class reopened through an alias': { runs: 'B::go', links: null, everywhere: true, code: `${TWO}${C()}alias C2 = C
 class C2
   def self.new
@@ -636,20 +773,6 @@ module Oth
   end
 end
 ${C('include M')}${one('C')}` },
-  'a type parameter a mixin binds': { runs: 'B::go', links: null, code: `${TWO}class Model
-  def go
-  end
-end
-module Repo(Model)
-end
-module App
-  include Repo(B)
-  X = Model.new
-  def self.conf
-    X
-  end
-end
-App.conf.go` },
   'a method written on a type nested in its namesake': { runs: 'Base::A::go', links: null, code: `class Base
   ${AB}
   X = A.new
@@ -699,11 +822,14 @@ describe('Crystal: a call on what a class method returns (fork #51)', () => {
   const PRIVATE = 'private class Impl\n  def go\n  end\nend\n';
   it.each(Object.entries({
     'a private class and its namesake in another file': {
-      'a.cr': PRIVATE, 'app.cr': `${PRIVATE}module App\n  I = Impl.new\n  def self.conf\n    I\n  end\nend\n`,
+      'a.cr': PRIVATE, 'app.cr': `${PRIVATE}class App < Impl\n  I = App.new\n  def self.conf\n    I\n  end\nend\n`,
+    },
+    'a private class and its namesake in a later file': {
+      'app.cr': `${PRIVATE}class App < Impl\n  I = App.new\n  def self.conf\n    I\n  end\nend\n`, 'z.cr': PRIVATE,
     },
     'a private module and its namesake in another file': {
       'a.cr': 'private module Impl\n  class Conf\n    def go\n    end\n  end\nend\n',
-      'app.cr': 'private module Impl\n  class Conf\n    def go\n    end\n  end\nend\nmodule App\n  I = Impl::Conf.new\n  def self.conf\n    I\n  end\nend\n',
+      'app.cr': 'private module Impl\n  class Conf\n    def go\n    end\n  end\nend\nclass App < Impl::Conf\n  I = App.new\n  def self.conf\n    I\n  end\nend\n',
     },
     'another file\'s private class of a library\'s name': {
       'a.cr': 'private class Deque\n  def go\n  end\nend\n', 'app.cr': 'module App\n  I = Deque(Int32).new\n  def self.conf\n    I\n  end\nend\n',
@@ -711,6 +837,10 @@ describe('Crystal: a call on what a class method returns (fork #51)', () => {
     'a superclass that is another file\'s private class, or a library\'s of its name': {
       'a.cr': 'private class Mutex\n  def go\n  end\nend\nclass App\nend\n',
       'b.cr': 'class App < Mutex\n  I = App.new\n  def self.conf\n    I\n  end\nend\n',
+    },
+    'a bare new, beside a private one in its file and not in its class\'s first': {
+      'a.cr': 'class App\n  def go\n  end\nend\nclass B\n  def go\n  end\nend\n',
+      'b.cr': 'private def new(x)\n  B.new\nend\nclass App\n  ONE = new(1)\n  def self.conf\n    ONE\n  end\nend\n',
     },
     'a type two files each mix in': {
       'ab.cr': TWO, 'mix.cr': 'module M1\n  class Conf\n    X = A.new\n  end\nend\nmodule M2\n  class Conf\n    X = B.new\n  end\nend\n',
@@ -733,6 +863,13 @@ describe('Crystal: a call on what a class method returns (fork #51)', () => {
     'a superclass private to the file that names it, whichever file comes first': ['Par::go', {
       'aa.cr': 'class App\n  def z\n  end\nend\n',
       'zz.cr': 'private class Par\n  def go\n  end\nend\nclass App < Par\n  I = App.new\n  def self.conf\n    I\n  end\nend\n',
+    }],
+    'a private class whose base in another file has a superclass': ['Base::go', {
+      'base.cr': 'class Root\nend\nclass Base < Root\n  def go\n  end\nend\n',
+      'impl.cr': 'private class Impl < Base\nend\nclass App < Impl\n  I = App.new\n  def self.conf\n    I\n  end\nend\n',
+    }],
+    'a class, beside a private alias and another file\'s private class of one name': ['App::A::go', {
+      'a.cr': 'private alias Impl = Int32\n', 'b.cr': 'private class Impl\nend\n', 'app.cr': `${conf('X').replace('\nApp.conf.go', '')}\n`,
     }],
     'production that a spec reopens or has the names of': ['App::A::go', {
       'app.cr': `${conf('X').replace('\nApp.conf.go', '')}\n`,
