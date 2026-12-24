@@ -505,7 +505,11 @@ describe('Haskell names', () => {
       'I.hs': `${family}module I (State(..)) where\nimport E\n\ninstance K Int where\n  data State Int = First Int\n`,
       'Z.hs': 'module Z where\nimport I\n\nz = First 1\n',
       'Y.hs': 'module Y where\nimport I (State(First))\n\ny = First 1\n',
+      // All that a module without an export list defines, its instance's constructors with it.
+      'J.hs': `${family}module J where\nimport qualified C\n\ninstance C.K Bool where\n  data State Bool = Second Int\n`,
+      'X.hs': 'module X where\nimport J (State(..))\n\nx = Second 1\n',
     });
+    expect(uses('x')).toEqual(['instantiates J::C.K Bool::State::Second']);
     expect(uses('z')).toEqual(['instantiates I::K Int::State::First']);
     expect(uses('y')).toEqual(['instantiates I::K Int::State::First']);
   });

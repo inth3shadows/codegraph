@@ -493,8 +493,12 @@ function exportsTypeOf(file: HaskellFile, n: Node, context: ResolutionContext): 
   const type = typeOf(n, context)!;
   const owner = haskellOwner(n);
   const { within } = fileOf(n.filePath, context).types.get(owner) ?? {};
-  if (within !== undefined) return isFamily(file, EXPORTED, type, within, n, context);
   const exported = exportedAs(file, 'type', type, context);
+  if (within !== undefined) {
+    // Without an export list a module passes on all it defines, an instance's part of a family too.
+    const passesOnAll = !file.exports && file.path === n.filePath && exported.length === 0;
+    return passesOnAll || isFamily(file, EXPORTED, type, within, n, context);
+  }
   return exported.length > 0 && exported.every((t) => t.filePath === n.filePath && t.qualifiedName === owner);
 }
 
