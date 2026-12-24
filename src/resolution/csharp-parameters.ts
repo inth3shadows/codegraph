@@ -19,7 +19,7 @@ const KEYWORD_TYPES: Readonly<Record<string, string>> = Object.fromEntries(Objec
 const PARAMETER_MODIFIERS: ReadonlySet<string> = new Set(['this', 'ref', 'out', 'in', 'params', 'scoped', 'readonly']);
 
 /** A comment, a string, a character, a name, a number, or any other character on its own. */
-const TOKEN = /\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<raw>"""+)|@"(?:[^"]|"")*"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)+'|@?[\p{L}_][\p{L}\p{N}_]*|\d[\w.]*|[^]/uy;
+const TOKEN = /\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<raw>"""+)|@"(?:[^"]|"")*"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)+'|@?[\p{L}_]\p{ID_Continue}*|\d[\w.]*|[^]/uy;
 
 const NAME = /^@?[\p{L}_]/u;
 const OPENING: Readonly<Record<string, string>> = { '(': ')', '[': ']', '{': '}', '<': '>' };
@@ -151,7 +151,7 @@ function typeOf(tokens: readonly string[], own: ReadonlySet<string>, methods: Re
   if (last === ']' || last === '*' || tokens[0] === '(' || tokens[0] === 'delegate') return { kind: 'compound', ...holdsOwn };
   const generic = tokens.indexOf('<');
   const path = (generic < 0 ? tokens : tokens.slice(0, generic)).map(plain).join('').replace(/^global::/, 'global.');
-  if (!/^[\p{L}_][\p{L}\p{N}_.]*$/u.test(path)) return undefined;
+  if (!/^[\p{L}_][\p{ID_Continue}.]*$/u.test(path)) return undefined;
   if (generic >= 0) return last === '>' ? { kind: 'name', name: path, args: tokens.slice(generic + 1, -1).map((t) => KEYWORD_TYPES[t] ?? t).join(''), ...holdsOwn } : undefined;
   if (methods.has(path)) return { kind: 'variable' };
   if (own.has(path)) return { kind: 'own', name: path };

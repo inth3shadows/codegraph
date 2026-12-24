@@ -448,7 +448,7 @@ function fileScopeOf(filePath: string, context: ResolutionContext): FileScope {
       .sort((a, b) => b.startLine - a.startLine || b.startColumn - a.startColumn)[0];
     if (n.language === 'csharp') {
       // `using Shop;` opens a namespace, `using Row = Shop.Item;` names one type, and `using static` neither.
-      const using = /^(?:global\s+)?using\s+(static\s)?\s*(?:@?([\p{L}_][\p{L}\p{N}_]*)\s*=)?/u.exec(n.signature ?? '');
+      const using = /^(?:global\s+)?using\s+(static\s)?\s*(?:@?([\p{L}_]\p{ID_Continue}*)\s*=)?/u.exec(n.signature ?? '');
       if (using?.[2] !== undefined) scope.usingAliases.add(using[2]);
       else if (using && !using[1]) scope.opens.push({ node: n, owner });
     } else if (n.signature) scope.aliases.push({ node: n, owner });
