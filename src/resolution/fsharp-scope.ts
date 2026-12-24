@@ -776,7 +776,7 @@ const KNOWN_BASE_METHODS: Readonly<Record<string, readonly string[]>> = {
 /**
  * Whether what `owner` stands for may have a method `name` for `count`
  * arguments that is not among its members here: every object's own, one of a
- * base type outside the project, or an extension of C# style, which is not
+ * base type outside the project, or a C# extension method, which is not
  * looked for on a value.
  */
 function mayHaveAnother(name: string, count: number | undefined, owner: MemberOwner, context: ResolutionContext): boolean {
@@ -790,9 +790,8 @@ function mayHaveAnother(name: string, count: number | undefined, owner: MemberOw
   }));
 }
 
-/** Whether the method `node` extends the type of its first parameter: C#'s `Go(this Repo r)`, F#'s `[<Extension>] static member Go(r: Repo)`. */
+/** Whether the C# method `node` extends the type of its first parameter: `Go(this Repo r)`. The index does not hold F#'s `[<Extension>]` on a member. */
 const isCsharpStyleExtension = perNode((node, context): boolean => {
-  if (node.language === 'fsharp') return (node.decorators ?? []).some((d) => isAttribute(attributeOf(d).name, 'Extension'));
   if (node.language !== 'csharp' || !node.isStatic) return false;
   const { text, at, name } = csharpDeclaration(node, context);
   return new RegExp(`${name}\\s*(?:<[^()]*>\\s*)?\\(\\s*(?:\\[[^\\]]*\\]\\s*)*(?:(?:ref|in|scoped)\\s+)*this\\s`).test(text.slice(at, at + 1000));

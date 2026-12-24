@@ -146,9 +146,26 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
   other methods every object has.
 - **An overloaded method handed on without its arguments has no link**: `List.map r.Load`,
   `1 |> r.Load`.
-- **Extension methods of C#'s kind** (`static int Go(this Repo r)`, `[<Extension>]`) **are not looked
-  for on a value.** `r.Go 1` never links to one. Where the project has one of the name, it links to
-  the type's own `Go` only when every argument is of exactly the type that takes.
+- **A call can link to the wrong overload when a type is read wrong.** A call is linked when only one
+  overload can take it. That goes wrong where the index misreads the type of an argument or
+  parameter, or doesn't know of another method the call could mean:
+  - a base type written through another name (`type B = Base`, `using B = Shop.Base;`), or a C# type
+    named by a `global using X = …` in another file
+  - the result of a C# method whose type is a class or enum nested in its own class, is written with
+    its namespace, is nullable, or is a `using` alias
+  - a project type named like a .NET one (`Single`, `Char`) with `open System` after it
+  - `Box` and `Box<int>`, a function handed over without being called, a value named `int` or
+    `string`, and what `let!` binds in a computation of the project's own
+  - extension methods: F#'s `[<Extension>]` members, those on a type outside the project
+    (`type System.Exception with`), and .NET's own, such as `Contains` after `open System.Linq`
+- **C#'s extension methods** (`static int Go(this Repo r)`) **are not looked for on a value.** `r.Go 1`
+  never links to one. Where the project has one of the name, it links to the type's own `Go` only
+  when every argument is of exactly the type that takes.
+- **Some calls F# settles have no link**: `r.Find 1` where an overload takes a type outside the
+  project (`Find(id: Guid)`) or a list, `log.Info "x"` beside one with a `ParamArray`, a method of a type
+  written `inherit exn(…)` or `inherit obj()` or with an object expression inside it unless the
+  arguments match exactly, a C# method handed its arguments as one tuple value, and a union case or
+  function named like two generic types.
 - **A member on a value whose type only inference gives has no link**: `x` in `fun x -> x.Name`, the
   result of a function with no written return type unless its body is a constructor call, and `this`
   inside an object expression.
@@ -180,6 +197,8 @@ in `codegraph.json`: `{ "extensions": { ".fs": "fsharp" } }` indexes every
 - **A sync re-resolves the project's F# when a declaration moves.** Editing what an F# or C# file
   declares (a name, type, attribute, parameter, base type or `open`) re-opens every F# reference.
   An edit inside a body re-opens nothing outside its file.
+- **Moving a C# `implicit operator` from one class to another in a file, and nothing else,** is not
+  seen by a sync: F# calls that turn on it keep the link they had until the next full index.
 
 ## Checking the links against the F# compiler
 

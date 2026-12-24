@@ -38,7 +38,11 @@ A real project's packages are not there, so many of its lines are `rejected`.
 
 `compare-csharp.mjs` matches a link to the exact line and column of the C# declaration, so two
 overloads on one line are told apart. It names each library that doesn't compile: nothing in one of
-those is checked, and there should be none.
+those is checked, and there should be none. Two calls on one line of the F# are not told apart, so
+write one call a line.
+
+The random programs write few of the shapes listed as limits: 0 wrong on them does not mean there are
+none.
 
 **When it finds a wrong link,** cut the program down, add it to `__tests__/fsharp-members.test.ts`
 or `fsharp-scope.test.ts` with the compiler's answer as the expectation, and check the seeds again.

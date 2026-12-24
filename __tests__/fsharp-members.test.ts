@@ -1442,37 +1442,21 @@ let f4 (r: Repo) (i: Shop.Models.Row) = r.Al(i)
     }, { 'Use.fs': { f1: 'Repo.cs:5', f2: 'Repo.cs:9', f3: 'Repo.cs:10', f4: 'Repo.cs:7' } });
   });
 
-  it('a method an extension of C# style may fit better than is not said to be meant', async () => {
+  it('a method a C# extension may fit better than is not said to be meant', async () => {
     await expectLinks({
       'Ext.cs': `namespace Shop;
-public class Can { public int Go(object x) { return 1; } public int Go2(int x) { return 1; } }
+public class Can { public int Go(object x) { return 1; } public int Run(int x) { return 1; } }
 public static class More {
   public static int Go(this Can c, int x) { return 2; }
-  public static int Go2(this Can c, int x) { return 2; }
+  public static int Run(this Can c, int x) { return 2; }
 }
-`,
-      'A.fs': `namespace Shop.Core
-open System.Runtime.CompilerServices
-type Repo() =
-    member _.Go(x: obj) = 1
-    member _.Run(x: int) = 1
-[<Extension>]
-type Exts =
-    [<Extension>]
-    static member Go(r: Repo, x: int) = 2
-    [<Extension>]
-    static member Run(r: Repo, x: int) = 2
 `,
       'Use.fs': `module App.Use
 open Shop
-open Shop.Core
-let f0 (r: Repo) = r.Go(1)
-let f1 (r: Repo) = r.Run(1)
-let f2 (c: Can) = c.Go(1)
-let f3 (c: Can) = c.Go2(1)
-let f4 (r: Repo) = Exts.Go(r, 1)
+let f0 (c: Can) = c.Go(1)
+let f1 (c: Can) = c.Run(1)
 `,
-    }, { 'Use.fs': { f0: null, f1: 'A.fs:5', f2: null, f3: 'Ext.cs:2', f4: 'A.fs:8' } });
+    }, { 'Use.fs': { f0: null, f1: 'Ext.cs:2' } });
   });
 
   it('a C# method that is not public does not come before one inherited from outside the project', async () => {
