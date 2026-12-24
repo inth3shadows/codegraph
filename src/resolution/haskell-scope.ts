@@ -20,7 +20,7 @@
  */
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
-import { HASKELL_FAMILY, HASKELL_NO_SELECTORS, haskellHolds, haskellLocalOf, haskellOwner, haskellTopLevel, haskellWildcardsOf } from '../extraction/languages/haskell-family';
+import { HASKELL_FAMILY, HASKELL_NO_SELECTORS, haskellExtensions, haskellHolds, haskellLocalOf, haskellOwner, haskellTopLevel, haskellWildcardsOf } from '../extraction/languages/haskell-family';
 
 /** Whether `ref` is a Haskell name that this module alone answers: any but an import's module. */
 export function isHaskellNameRef(ref: UnresolvedRef): boolean {
@@ -70,8 +70,8 @@ interface HaskellFile {
   defines: Map<string, Node[]>;
   /** Every definition by where it starts (`line:column`): a file may hold thousands named `go`. */
   byPlace: Map<string, Node>;
-  /** Every type and class by qualified name; `inside` for an associated data family's instance, which its instance holds. */
-  types: Map<string, { name: string; inside: boolean }>;
+  /** Every type and class by qualified name; `within` is the instance (`K Int`) that holds an associated data family's. */
+  types: Map<string, { name: string; within?: string }>;
   /** Each constructor's fields, by the constructor's id. */
   fields: Map<string, Node[]>;
   /** Whether a field is a function too: not under NoFieldSelectors. */
@@ -105,6 +105,8 @@ interface Memo {
   fieldsInScope: Map<string, Set<string>>;
   /** By file and constructor: what its `C{..}` binds, or null for one the index can't tell. */
   wildcards: Map<string, Set<string> | null>;
+  /** By file, qualifier, name and class: see `reaches`. */
+  reached: Map<string, boolean>;
   /** By name: whether any Haskell file defines it. */
   known: Map<string, boolean>;
 }
@@ -118,7 +120,7 @@ export function clearHaskellScopeMemos(context: ResolutionContext): void {
 
 function memoOf(context: ResolutionContext): Memo {
   let memo = memos.get(context);
-  if (!memo) memos.set(context, (memo = { files: new Map(), modules: new Map(), exported: new Map(), reading: null, inScope: new Map(), meant: new Map(), fieldsInScope: new Map(), wildcards: new Map(), known: new Map() }));
+  if (!memo) memos.set(context, (memo = { files: new Map(), modules: new Map(), exported: new Map(), reading: null, inScope: new Map(), meant: new Map(), fieldsInScope: new Map(), wildcards: new Map(), reached: new Map(), known: new Map() }));
   return memo;
 }
 
@@ -223,9 +225,13 @@ function fileOf(path: string, context: ResolutionContext): HaskellFile {
     if (exports) file.exports = readEntries(exports);
     file.selectors = option !== HASKELL_NO_SELECTORS;
   }
-  const instances = new Set(nodes.filter((n) => n.kind === 'class').map((n) => n.qualifiedName));
+  // Without a `module` line there is no node to keep the pragma beside.
+  if (file.module === null && nodes.some((n) => n.kind === 'field')) {
+    file.selectors = haskellExtensions(context.readFile(path) ?? '').get('FieldSelectors') !== false;
+  }
+  const instances = new Map(nodes.filter((n) => n.kind === 'class').map((n) => [n.qualifiedName, n.name]));
   for (const n of nodes) {
-    if (SPACE_OF_KIND[n.kind] === 'type') file.types.set(n.qualifiedName, { name: n.name, inside: instances.has(haskellOwner(n)) });
+    if (SPACE_OF_KIND[n.kind] === 'type') file.types.set(n.qualifiedName, { name: n.name, within: instances.get(haskellOwner(n)) });
   }
   // No constructor is written inside another, so a field's is the last to start before it.
   const members = nodes.filter((n) => n.kind === 'enum_member' || n.kind === 'field')
@@ -360,7 +366,9 @@ function listed(file: HaskellFile, entries: Entries, space: Space, name: string,
     const withType = (n: Node, from: (type: string, qualifier: string) => boolean): boolean => {
       const owner = typeOf(n, context);
       const type = owner === undefined ? undefined : entries.types.get(owner);
-      return type !== undefined && (type.all || type.members.has(name)) && from(owner!, type.qualifier);
+      if (type === undefined || !(type.all || type.members.has(name))) return false;
+      const { within } = fileOf(n.filePath, context).types.get(haskellOwner(n)) ?? {};
+      return within === undefined ? from(owner!, type.qualifier) : isFamily(file, type.qualifier, owner!, within, n, context);
     };
     add(own.filter((n) => withType(n, (_type, qualifier) => isOwn(qualifier))));
     // `T(..)` passes on the members of `T` in scope by any qualifier, `T` being what the list's own names.
@@ -368,8 +376,7 @@ function listed(file: HaskellFile, entries: Entries, space: Space, name: string,
       for (const i of file.imports) {
         add(through(i, file, space, name, context).filter((n) => withType(n, (type, qualifier) =>
           !(isOwn(qualifier) && defined(file, 'type', type).length > 0) &&
-          // An associated family is declared in a class, and is no type of its own here.
-          (fileOf(n.filePath, context).types.get(haskellOwner(n))?.inside === true || imported(file, qualifier, 'type', type, context).some((t) => t.filePath === n.filePath && t.qualifiedName === haskellOwner(n))))));
+          imported(file, qualifier, 'type', type, context).some((t) => t.filePath === n.filePath && t.qualifiedName === haskellOwner(n)))));
       }
     }
   }
@@ -384,6 +391,58 @@ function listed(file: HaskellFile, entries: Entries, space: Space, name: string,
     }
   }
   return [...found];
+}
+
+/**
+ * Whether `type`, as `file` writes it, is the data family that `n` belongs
+ * to, by the instance (`K Int`) that holds it. A family declared in a class
+ * is no symbol, so its class stands for it; one the index lacks passes on
+ * nothing.
+ */
+function isFamily(file: HaskellFile, qualifier: string, type: string, instance: string, n: Node, context: ResolutionContext): boolean {
+  const cls = split(instance.split(' ')[0]!);
+  const from = fileOf(n.filePath, context);
+  const classes = context.getNodesByName(cls.base)
+    .filter((c) => c.kind === 'trait' && HASKELL_FAMILY.has(c.language) && reaches(from, cls.qualifier, cls.base, c, context));
+  return classes.length === 1 && reaches(file, qualifier, type, classes[0]!, context);
+}
+
+/** Whether `name`, as `file` writes it (under any qualifier when null), is the class `of` or a family declared in it. */
+function reaches(file: HaskellFile, qualifier: string | null, name: string, of: Node, context: ResolutionContext): boolean {
+  const { reached } = memoOf(context);
+  const key = (f: HaskellFile, q: string | null, what: string): string => `${f.path}\0${q ?? '*'}\0${what}\0${of.id}`;
+  const known = reached.get(key(file, qualifier, name));
+  if (known !== undefined) return known;
+  const seen = new Set<string>();
+  const inScope = (f: HaskellFile, q: string | null, what: string): boolean => {
+    const k = key(f, q, what);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    if (f.path === of.filePath && (!q || q === f.module)) return true;
+    return f.imports.some((i) => {
+      if (q === null ? false : q === '' ? i.qualifiedOnly : i.qualifier !== q) return false;
+      if (i.entries && names(i.entries, what) === i.hiding) return false;
+      const from = fileOfModule(i.module, f.path, context);
+      return from !== undefined && exportsIt(from, what);
+    });
+  };
+  /** Whether a list has `what`, as itself or with its class. */
+  const names = (entries: Entries, what: string): boolean => entries.types.has(what) || (what !== of.name && withClass(entries, what));
+  const withClass = (entries: Entries, what: string): boolean => {
+    const cls = entries.types.get(of.name);
+    return cls !== undefined && (cls.all || cls.members.has(what));
+  };
+  const exportsIt = (f: HaskellFile, what: string): boolean => {
+    const { exports } = f;
+    if (!exports) return f.path === of.filePath;
+    const itself = exports.types.get(what);
+    if (itself && inScope(f, itself.qualifier, what)) return true;
+    if (what !== of.name && withClass(exports, what) && inScope(f, exports.types.get(of.name)!.qualifier, of.name) && inScope(f, null, what)) return true;
+    return [...exports.modules].some((m) => inScope(f, m, what));
+  };
+  const is = inScope(file, qualifier, name);
+  reached.set(key(file, qualifier, name), is);
+  return is;
 }
 
 /** What one import brings by `name`. */

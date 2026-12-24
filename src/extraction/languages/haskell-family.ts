@@ -77,3 +77,39 @@ export function haskellTopLevel(nodes: readonly Node[]): Node[] {
     return !held || (classes.has(owner) && !held.some((i) => haskellHolds(i, n)));
   });
 }
+
+/** Where the block comment that opens at `at` ends; one may hold others. */
+export function haskellCommentEnd(source: string, at: number): number {
+  const brackets = /\{-|-\}/g;
+  brackets.lastIndex = at;
+  let depth = 0;
+  for (let m = brackets.exec(source); m; m = brackets.exec(source)) {
+    depth += m[0] === '{-' ? 1 : -1;
+    if (depth === 0) return brackets.lastIndex;
+  }
+  return source.length;
+}
+
+/**
+ * The extensions the pragmas at a file's head turn on (true) and off (false):
+ * `NoArrows` turns `Arrows` off. A pragma a comment holds is none, and one a
+ * package's settings make up for is not written anywhere here.
+ */
+export function haskellExtensions(source: string): Map<string, boolean> {
+  const found = new Map<string, boolean>();
+  // Spaces, line comments, a `#!` line and the lines of an `#if`.
+  const skipped = /(?:\s+|\uFEFF|--+[^\n]*|#[^\n]*)*/y;
+  for (let at = 0; ; ) {
+    skipped.lastIndex = at;
+    at += skipped.exec(source)?.[0].length ?? 0;
+    if (!source.startsWith('{-', at)) return found;
+    const end = haskellCommentEnd(source, at);
+    const pragma = /^\{-#\s*(LANGUAGE|OPTIONS_GHC|OPTIONS)\b([^]*)#-\}$/i.exec(source.slice(at, end));
+    const names = pragma?.[1]!.toUpperCase() === 'LANGUAGE' ? pragma[2]!.matchAll(/(\w+)/g) : pragma?.[2]!.matchAll(/-X(\w+)/g);
+    for (const [, name] of names ?? []) {
+      const off = /^No(?=[A-Z])/.test(name!);
+      found.set(off ? name!.slice(2) : name!, !off);
+    }
+    at = end;
+  }
+}

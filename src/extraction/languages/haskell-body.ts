@@ -1,6 +1,6 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { getChildByField, getNodeText, namedChildrenOf } from '../tree-sitter-helpers';
-import { CONSTRUCTOR_TYPES, constructorName, definedName, haskellCallee, patternsOf, signatureNames } from './haskell';
+import { definedName, haskellCallee, patternsOf } from './haskell';
 
 /**
  * Haskell operators, all Prelude's, whose operand runs and not the operator:
@@ -14,9 +14,6 @@ const APPLICATION_OPERATORS = new Map<string, readonly ('left' | 'right')[]>([
   ['<&>', ['right']],
   ...['.', '>=>', '<=<', '<$>', '<*>', '*>', '<*', '>>=', '=<<', '>>']
     .map((operator) => [operator, ['left', 'right']] as [string, readonly ('left' | 'right')[]]),
-  // `f -< x`, in arrow notation, hands `x` to the arrow `f`.
-  ['-<', ['left']],
-  ['-<<', ['left']],
 ]);
 
 /** Nodes that hold no code that runs here: types, comments, quoted names and text. */
@@ -24,6 +21,9 @@ const INERT = new Set([
   'type_application', 'type_binder', 'th_quoted_name', 'quasiquote', 'comment', 'haddock', 'pragma', 'cpp',
   'literal', 'field_name',
 ]);
+
+/** What a `[d| … |]` may hold and still be read: definitions of functions. */
+const PLAIN_DECLARATIONS = new Set(['function', 'bind', 'signature', 'comment', 'haddock', 'pragma']);
 
 /** What a name means where it is written: a definition's place, or null for a parameter or another bound value. */
 type Place = string | null;
@@ -53,8 +53,6 @@ interface Frame {
   names: Set<string>;
   /** How many `C{..}` patterns were in scope before it. */
   wildcards: number;
-  /** Whether it is a `proc`'s. */
-  arrow: boolean;
 }
 
 export interface HaskellBodyHost {
@@ -81,10 +79,6 @@ export class HaskellBodyReader {
   private readonly wildcards: Wildcard[] = [];
   private readonly frames: Frame[] = [];
   private bindings = 0;
-  /** For each `proc` around the code, the last binding before its own. */
-  private readonly arrows: number[] = [];
-  /** The bindings the code can't see, each run by the last before it and its last: `f` of `f -< x` sees none of its `proc`'s. */
-  private readonly hidden: [number, number][] = [];
   /** While patterns bind their names only, their view patterns' functions having been read. */
   private silent = false;
 
@@ -122,8 +116,6 @@ export class HaskellBodyReader {
       if (!(error instanceof RangeError)) throw error;
       this.frames.length = 0;
       this.wildcards.length = 0;
-      this.arrows.length = 0;
-      this.hidden.length = 0;
       this.bound.clear();
       this.silent = false;
     }
@@ -161,8 +153,10 @@ export class HaskellBodyReader {
         return null;
       case 'signature': return getChildByField(node, 'expression');
       case 'lambda': {
-        // The grammar reads a `proc` as a lambda: haskell.ts.
-        this.open(this.host.source().startsWith('proc', node.startIndex));
+        // The grammar reads a `proc` as a lambda (haskell.ts). Its commands
+        // see its names in some places and not in others: none is linked.
+        if (this.host.source()[node.startIndex] !== '\\') return null;
+        this.open();
         const patterns = getChildByField(node, 'patterns');
         if (patterns) this.bindPattern(patterns);
         return getChildByField(node, 'expression');
@@ -214,35 +208,16 @@ export class HaskellBodyReader {
   }
 
   /**
-   * `[d| f x = … |]`: definitions that see each other, and that no code
-   * outside does. What a type or class among them declares has no place to
-   * link to, and hides what its name means outside.
+   * `[d| f x = … |]`: functions that see each other, and that no code outside
+   * does. A quote that declares anything else is not read: what a type, a
+   * class or a splice in it declares hides an outer name as well.
    */
   private quoted(node: SyntaxNode): void {
+    if ([...namedChildrenOf(node)].some((d) => !PLAIN_DECLARATIONS.has(d.type))) return;
     this.open();
-    const source = this.host.source();
-    for (const d of namedChildrenOf(node)) {
-      if (d.type === 'class') {
-        for (const signature of getChildByField(d, 'declarations')?.namedChildren ?? []) {
-          if (signature?.type === 'signature') for (const name of signatureNames(signature)) this.bind(getNodeText(name, source), null);
-        }
-      } else if (d.type === 'data_type' || d.type === 'newtype' || d.type === 'data_instance') {
-        for (const declared of d.descendantsOfType(['field', ...CONSTRUCTOR_TYPES])) {
-          if (!declared) continue;
-          const names = declared.type === 'field' ? declared.childrenForFieldName('name').map((n) => n && getNodeText(n, source)) : [constructorName(declared, source)];
-          for (const name of names) if (name) this.bind(name, null);
-        }
-      }
-    }
     this.bindNames(node);
     this.definitions(node);
-    for (const d of namedChildrenOf(node)) {
-      if (d.type === 'top_splice') this.walk(d);
-      else if (d.type === 'class' || d.type === 'instance') {
-        const members = getChildByField(d, 'declarations');
-        if (members) this.definitions(members);
-      }
-    }
+    this.close();
   }
 
   /**
@@ -451,10 +426,19 @@ export class HaskellBodyReader {
     }
     // A type's application has no function.
     if (!head) return null;
+    if (this.isArrow(node, head)) return null;
     if (haskellCallee(head, this.host.source())) this.emit(head);
     else this.walk(head);
     for (let i = args.length - 1; i > 0; i--) this.walk(args[i]!);
     return args[0] ?? null;
+  }
+
+  /**
+   * `proc x -> …` in a file only its package's settings turn arrow notation on
+   * for: an application, with an error where the arrow is.
+   */
+  private isArrow(application: SyntaxNode, head: SyntaxNode): boolean {
+    return application.hasError && head.type === 'variable' && getNodeText(head, this.host.source()) === 'proc';
   }
 
   /**
@@ -473,12 +457,7 @@ export class HaskellBodyReader {
       at = getChildByField(at, 'right_operand');
     }
     operands.push(at);
-    const names = operators.map((o) => (o ? getNodeText(o, this.host.source()) : ''));
-    const sides = names.map((name) => APPLICATION_OPERATORS.get(name));
-    // `-<` binds loosest, so all before it is the arrow. That of a `-<<` sees what its `proc` binds.
-    const tail = names.findIndex((name) => name === '-<' || name === '-<<');
-    const arrow = names[tail] === '-<' ? this.arrows.at(-1) : undefined;
-    if (arrow !== undefined) this.hidden.push([arrow, this.bindings]);
+    const sides = operators.map((o) => (o ? APPLICATION_OPERATORS.get(getNodeText(o, this.host.source())) : undefined));
     for (const [i, operand] of operands.entries()) {
       const operator = operators[i];
       if (operator && !sides[i]) this.emit(operator);
@@ -491,27 +470,14 @@ export class HaskellBodyReader {
           this.walk(operand);
         }
       }
-      if (i === tail && arrow !== undefined) this.hidden.pop();
     }
     return null;
-  }
-
-  /** The nearest binding of a name the code can see. */
-  private meant(name: string): Binding | undefined {
-    const stack = this.bound.get(name) ?? [];
-    let i = stack.length - 1;
-    while (i >= 0 && this.isHidden(stack[i]!.at)) i--;
-    return stack[i];
-  }
-
-  private isHidden(at: number): boolean {
-    return this.hidden.some(([before, last]) => at > before && at <= last);
   }
 
   private emit(node: SyntaxNode): void {
     const callee = haskellCallee(node, this.host.source());
     if (!callee) return;
-    const binding = this.meant(callee.name);
+    const binding = this.bound.get(callee.name)?.at(-1);
     if (binding?.place === null) return;
     // A field a wildcard binds is written bare.
     const nearer = new Set<string>();
@@ -521,7 +487,7 @@ export class HaskellBodyReader {
       for (let i = last; i >= 0 && this.wildcards[i]!.at > since; i--) {
         if (last - i >= MOST_WILDCARDS) return;
         const wildcard = this.wildcards[i]!;
-        if (!wildcard.named.has(callee.name) && !this.isHidden(wildcard.at)) nearer.add(wildcard.constructor);
+        if (!wildcard.named.has(callee.name)) nearer.add(wildcard.constructor);
       }
     }
     this.host.call(callee.name, node, callee.constructs, binding?.place ?? null, [...nearer]);
@@ -539,15 +505,13 @@ export class HaskellBodyReader {
     frame.names.add(name);
   }
 
-  private open(arrow = false): void {
-    if (arrow) this.arrows.push(this.bindings);
-    this.frames.push({ names: new Set(), wildcards: this.wildcards.length, arrow });
+  private open(): void {
+    this.frames.push({ names: new Set(), wildcards: this.wildcards.length });
   }
 
   private close(): void {
     const frame = this.frames.pop()!;
     this.wildcards.length = frame.wildcards;
-    if (frame.arrow) this.arrows.pop();
     for (const name of frame.names) {
       const stack = this.bound.get(name)!;
       stack.pop();

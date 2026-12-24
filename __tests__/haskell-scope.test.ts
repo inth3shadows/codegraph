@@ -323,52 +323,82 @@ describe('Haskell names', () => {
     expect(uses('within')).toEqual([]);
   });
 
-  it('reads the code of a quoted instance, class and splice, and what the quote itself declares', async () => {
+  it('reads a quote of functions, and none that declares anything else', async () => {
     await index({
-      'P.hs': value('P'),
+      'P.hs': `${value('P')}data T = B Int | MkF Int | Pat Int\n`,
       'Z.hs': z([
-        'inst = [d| instance Show W where { show _ = show (helper 1) } |] :: Q [Dec]', '',
-        'cls = [d| class K a where { api :: a -> Int; other :: a -> Int; other x = api x + helper 1 } |] :: Q [Dec]', '',
-        'rec1 = [d| data R = R { helper :: Int -> Int }; use r = helper r (api 1) |] :: Q [Dec]', '',
-        'spliced = [d| $(pure (const [] (api 1))); f = 2 |] :: Q [Dec]',
-      ].join('\n'), 'import P\nimport Language.Haskell.TH', 'TemplateHaskell'),
+        'functions = [d| { api :: Int -> Int; api x = helper x; use = api 1 } |] :: Q [Dec]', '',
+        'inst = [d| instance K Int where { data F Int = MkF Int; mk n = MkF (helper n) } |] :: Q [Dec]', '',
+        'gadt = [d| { data G where { A, B :: Int -> G }; v = B 1 } |] :: Q [Dec]', '',
+        'family = [d| { instance K Int where { newtype F Int = MkF { helper :: Int } }; v x = MkF (helper x) } |] :: Q [Dec]', '',
+        'synonym = [d| { pattern Pat :: Int -> Maybe Int; pattern Pat x = Just x; v = Pat 1 } |] :: Q [Dec]', '',
+        'foreigner = [d| { foreign import ccall "sin" helper :: Double -> Double; v = helper 1 } |] :: Q [Dec]', '',
+        'after = helper 1',
+      ].join('\n'), 'import P\nimport Language.Haskell.TH', 'TemplateHaskell, TypeFamilies, GADTs, PatternSynonyms'),
     });
-    const calls = (line: number) => cg!.getNodesInFile('Z.hs').flatMap((n) => cg!.getOutgoingEdges(n.id))
-      .filter((e) => e.kind === 'calls' && e.line === line).map((e) => cg!.getNode(e.target)!.qualifiedName).filter((q) => q.startsWith('P::')).sort();
-    expect([6, 8, 10, 12].map(calls)).toEqual([['P::helper'], ['P::helper'], ['P::api'], ['P::api']]);
+    const used = (line: number) => cg!.getNodesInFile('Z.hs').flatMap((n) => cg!.getOutgoingEdges(n.id))
+      .filter((e) => (e.kind === 'calls' || e.kind === 'instantiates') && e.line === line).map((e) => cg!.getNode(e.target)!.qualifiedName).sort();
+    expect([6, 8, 10, 12, 14, 16, 18].map(used)).toEqual([['P::helper', 'Z::functions::api'], [], [], [], [], [], ['P::helper']]);
   });
 
-  it('reads arrow notation, where an arrow sees no name its proc binds', async () => {
+  it('links nothing in a proc, and all of the code around one', async () => {
     await index({
       'P.hs': `${value('P')}untilA :: a -> a\nuntilA x = x\n`,
       'Z.hs': z([
         'first = proc (helper, y) -> returnA -< helper y', '',
         'later = api $ id $ proc (helper, y) -> returnA -< helper (api y)', '',
         'whole = api $ proc x@(helper, y) -> returnA -< helper y', '',
-        'lazy = proc ~(helper, y) -> returnA -< helper y', '',
-        'strict = api $ proc !helper -> returnA -< helper 1', '',
+        'strict = api $proc !helper -> returnA -< helper 1', '',
+        'tight =proc y -> returnA -< y', '',
+        'composed = api.proc (helper, y) -> returnA -< helper y', '',
         'outside = proc helper -> do { let { api n = n }; z <- arr id . helper -< helper 1; api -<< api z }', '',
-        'control = proc y -> (| untilA (returnA -< helper y) |)', '',
+        'control = proc y -> do { let { untilA z = z }; (| untilA (returnA -< helper y) |) }', '',
+        'closed = proc y -> (|untilA (returnA -< helper y)|)', '',
+        'reversed = arr id >>>proc (helper, y) -> do { z <- helper y >- returnA; helper z >- returnA }', '',
         '-- | Not a proc -> of its own.',
         'procs = proc y -> returnA -< (y, "a proc -> b")', '',
         "after = proc' (api 1) where proc' n = helper n",
       ].join('\n'), 'import P\nimport Control.Arrow', 'Arrows, BangPatterns'),
-      // Without Arrows, `proc` is a name like any other.
-      'Y.hs': 'module Y where\nimport P\n\ny proc = proc (helper 1)\n\nproc2 = (\\proc -> helper proc)\n\n-- f -< x\nproc3 = "(-<)" ++ show (helper 2)\n',
     });
-    expect(uses('first')).toEqual([]);
-    expect(uses('later')).toEqual(['calls P::api', 'calls P::api']);
+    for (const name of ['first', 'tight', 'outside', 'control', 'closed', 'reversed', 'procs']) {
+      expect(cg!.getNodesByName(name), name).toHaveLength(1);
+      expect(uses(name), name).toEqual([]);
+    }
+    expect(uses('later')).toEqual(['calls P::api']);
     expect(uses('whole')).toEqual(['calls P::api']);
-    expect(uses('lazy')).toEqual([]);
     expect(uses('strict')).toEqual(['calls P::api']);
-    expect(uses('outside')).toEqual(['calls P::helper', 'calls Z::outside::api', 'calls Z::outside::api']);
-    expect(uses('control')).toEqual(['calls P::helper', 'calls P::untilA']);
+    expect(uses('composed')).toEqual(['calls P::api']);
     expect(cg!.getNodesByName('procs')[0]!.docstring).toBe('Not a proc -> of its own.');
     expect(uses('after')).toEqual(['calls P::api', "calls Z::after::proc'"]);
-    expect(uses('y')).toEqual(['calls P::helper']);
-    expect(uses('proc2')).toEqual(['calls P::helper']);
-    expect(uses('proc3')).toEqual(['calls P::helper']);
   });
+
+  it('takes proc and -< for names where no pragma turns arrow notation on', async () => {
+    const own = 'proc :: Int -> Int\nproc n = n\n\nuse = proc (helper 1)\n';
+    await index({
+      'P.hs': value('P'),
+      'Nested.hs': `module Nested where\nimport P\n\n{- outer {- inner -} then f -< x -}\n${own}`,
+      'Quasi.hs': `{-# LANGUAGE QuasiQuotes #-}\nmodule Quasi where\nimport P\n\nusage = [r| tool a -< b |]\n\n${own}`,
+      'Off.hs': `{- {-# LANGUAGE Arrows #-} -}\n{-# LANGUAGE Arrows, NoArrows #-}\nmodule Off where\nimport P\n\ntext = "-<"\n\n${own}`,
+      'Op.hs': 'module Op where\nimport P\n\ninfixl 1 -<\n(-<) :: (Int -> Int) -> Int -> Int\nf -< x = f x\n\nrender n = n\n\napplied = render -< 1\n\ny proc = proc (helper 1)\n',
+    });
+    for (const m of ['Nested', 'Quasi', 'Off']) {
+      const use = cg!.getNodesInFile(`${m}.hs`).find((n) => n.name === 'use');
+      expect(use && cg!.getOutgoingEdges(use.id).filter((e) => e.kind === 'calls').map((e) => cg!.getNode(e.target)!.qualifiedName).sort(), m).toEqual(['P::helper', `${m}::proc`].sort());
+    }
+    expect(uses('applied')).toEqual(['calls Op::-<']);
+    expect(uses('y')).toEqual(['calls P::helper']);
+  });
+
+  it('reads text that never closes in time that grows with the file', async () => {
+    const start = performance.now();
+    await index({
+      'P.hs': value('P'),
+      'Z.hs': z(`p = proc y -> id -< y\n\ngaps = [r| "${'\\ '.repeat(42)} |]\n\nz = helper 1\n\ncomments = [r| ${'{-'.repeat(20_000)} |]`, 'import P', 'Arrows, QuasiQuotes'),
+      'Y.hs': z(`p = proc y -> id -< y\n\ndashes = [r| proc ${'-'.repeat(40_000)}> |]\n\ny = helper 1`, 'import P', 'Arrows, QuasiQuotes'),
+    });
+    expect(performance.now() - start).toBeLessThan(10_000);
+    expect(uses('z')).toEqual(['calls P::helper']);
+  }, 60_000);
 
   it('takes no field for a function where a module has none', async () => {
     const pragma = '{-# LANGUAGE NoFieldSelectors, DuplicateRecordFields #-}\n';
@@ -384,6 +414,36 @@ describe('Haskell names', () => {
     expect(uses('z')).toEqual(['calls P::size']);
     expect(uses('wild')).toEqual([]);
     expect(uses('d')).toEqual(['calls P::size']);
+  });
+
+  it('takes the pragmas of a file from its head, however they are written', async () => {
+    const data = 'data T = T { id :: Int, filter :: Int }\n\n';
+    await index({
+      'Option.hs': `{-# OPTIONS_GHC -Wall -XNoFieldSelectors #-}\nmodule Option where\n\n${data}option x = id x\n`,
+      'U.hs': 'module U where\nimport Option\n\nimporter x = id x\n',
+      'main.hs': `#!/usr/bin/env runghc\n{-# LANGUAGE NoFieldSelectors #-}\n${data}o2 = filter even [1]\n\nmain = print (id 3)\n`,
+      'Off.hs': `-- One day: {-# LANGUAGE NoFieldSelectors #-}\n{- {-# LANGUAGE NoFieldSelectors #-} -}\nmodule Off where\n\ndata R = R { width :: Int }\n\nown r = width r\n`,
+    });
+    expect(['option', 'importer', 'o2', 'main'].flatMap((n) => uses(n))).toEqual([]);
+    expect(uses('own')).toEqual(['calls Off::R::width']);
+  });
+
+  it('exports with a type no constructor of a data family that shares its name', async () => {
+    const family = '{-# LANGUAGE TypeFamilies #-}\n';
+    await index({
+      'C.hs': `${family}module C where\n\nclass K a where\n  data State a\n`,
+      'I.hs': `${family}module I where\nimport C\n\ninstance K Int where\n  data State Int = First Int | Halt { getLast :: Int }\n`,
+      'A.hs': 'module A where\n\ndata State = Idle { idle :: Int }\n',
+      'Q.hs': 'module Q (State(..)) where\nimport A (State(..))\nimport qualified I\n',
+      'R.hs': 'module R where\n\ndata F = Halt { getIt :: Int }\n',
+      'Z.hs': z('z = First (getLast 1)\n\ny = Halt (idle 1)\n', 'import Q\nimport R'),
+      // The family itself, through a module that passes on what others declare.
+      'B.hs': 'module B (module C, C.State(..)) where\nimport C\nimport I\n',
+      'W.hs': z('w = getLast (Halt 1)\n', 'import B'),
+    });
+    expect(uses('z')).toEqual([]);
+    expect(uses('y')).toEqual(['calls A::State::idle', 'instantiates R::F::Halt']);
+    expect(uses('w')).toEqual(['calls I::K Int::State::getLast', 'instantiates I::K Int::State::Halt']);
   });
 
   it('exports with an associated data family what its instances construct', async () => {

@@ -1,7 +1,7 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { getNodeText, getChildByField, sliceUnits } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
-import { HASKELL_NO_SELECTORS } from './haskell-family';
+import { HASKELL_NO_SELECTORS, haskellCommentEnd, haskellExtensions } from './haskell-family';
 
 /**
  * Haskell extraction (tree-sitter/tree-sitter-haskell).
@@ -35,7 +35,7 @@ const HASKELL_BODY_FIELDS: Record<string, string> = {
   instance: 'declarations',
 };
 
-export const CONSTRUCTOR_TYPES: ReadonlySet<string> = new Set(['data_constructor', 'newtype_constructor', 'gadt_constructor']);
+const CONSTRUCTOR_TYPES = new Set(['data_constructor', 'newtype_constructor', 'gadt_constructor']);
 
 const DECLARATION_TYPES = new Set(['data_type', 'newtype', 'type_synonym', 'class', 'instance']);
 
@@ -114,7 +114,7 @@ export function haddockFor(node: SyntaxNode, source: string): string | undefined
 }
 
 /** The names a signature declares: `f :: T`, `f, g :: T`, or `(<+>) :: T`. */
-export function signatureNames(signature: SyntaxNode): SyntaxNode[] {
+function signatureNames(signature: SyntaxNode): SyntaxNode[] {
   // Asked for `name`, the grammar answers a list's first.
   const list = getChildByField(signature, 'names');
   const names = list ? list.childrenForFieldName('name') : [getChildByField(signature, 'name')];
@@ -177,37 +177,55 @@ export function haskellCallee(n: SyntaxNode, source: string): { name: string; co
 }
 
 /** `Circle` in `Circle Double`, `Rect { … }` or a GADT's `Lit :: …`; `:+:` written infix. */
-export function constructorName(node: SyntaxNode, source: string): string | undefined {
+function constructorName(node: SyntaxNode, source: string): string | undefined {
   const shape = node.type === 'data_constructor' ? getChildByField(node, 'constructor') : node;
   const name = shape && (getChildByField(shape, 'name') ?? getChildByField(shape, 'operator'));
   return name ? getNodeText(name, source) : undefined;
 }
 
-const SYMBOL = String.raw`[!#$%&*+./<=>?@\\^|~:-]`;
+const SYMBOL = '(?!`)[\\p{S}!#%&*\\-./:?@\\\\]';
+const ENDS_IN_SYMBOL = new RegExp(`${SYMBOL}$`, 'u');
 
-/** `proc`, `-<`, a control operator's banana brackets, and the text and comments that may hold any of them. */
-const ARROW_TOKENS = new RegExp([
-  String.raw`\{-[\s\S]*?-\}`, `--+(?!${SYMBOL})[^\n]*`, String.raw`"(?:[^"\\\n]|\\\s+\\|\\.)*"`, String.raw`'\\?"'`,
-  String.raw`(?<![\p{ID_Continue}'.])proc(?![\p{ID_Continue}'])`, String.raw`\(\|(?=\s)`, String.raw`(?<=\s)\|\)`,
-  `(?<!${SYMBOL})-<<?(?!${SYMBOL})`,
-].join('|'), 'gu');
-
-const ARROW_STAND_INS: Record<string, string> = { proc: '\\   ', '(|': '( ', '|)': ' )' };
+/** `proc`, a control operator's banana brackets, and the text and comments that may hold either. */
+const ARROW_TOKENS = [
+  String.raw`\{-`, `(?<!${SYMBOL})--+(?!${SYMBOL})[^\n]*`, String.raw`"(?:[^"\\\n]|\\\s+\\|\\\S)*"`, String.raw`'\\?"'`,
+  String.raw`(?<![\p{ID_Continue}'])proc(?![\p{ID_Continue}'])`, `\\(\\|(?!${SYMBOL})`, `(?<!${SYMBOL})\\|\\)`,
+].join('|');
 
 /**
  * The grammar has no `proc x -> …`, and one can cost it the rest of the file.
- * Its shape is a lambda's, so the grammar is given that; what it means apart
- * from one is haskell-body.ts's. Where no `-<` is written, `proc` is a name
- * like any other: the extension may be the package's, so no pragma tells.
+ * Its shape is a lambda's, so in a file that turns arrow notation on, where
+ * `proc` is a keyword, the grammar is given that. haskell-body.ts tells one
+ * by the text, and links nothing in it.
  */
 function readArrowsAsLambdas(source: string): string {
-  if (!source.includes('proc') || !source.includes('-<')) return source;
-  let arrows = false;
-  const read = source.replace(ARROW_TOKENS, (token) => {
-    arrows ||= token === '-<' || token === '-<<';
-    return ARROW_STAND_INS[token] ?? token;
-  });
-  return arrows ? read : source;
+  if (!source.includes('proc') || !haskellExtensions(source).get('Arrows')) return source;
+  const tokens = new RegExp(ARROW_TOKENS, 'gu');
+  let read = '';
+  let from = 0;
+  for (let m = tokens.exec(source); m; m = tokens.exec(source)) {
+    const at = m.index;
+    let standIn: string | undefined;
+    if (m[0] === '{-') tokens.lastIndex = haskellCommentEnd(source, at);
+    else if (m[0] === '(|') standIn = '( ';
+    else if (m[0] === '|)') standIn = ' )';
+    else if (m[0] === 'proc' && !isQualified(source, at)) {
+      // After an operator's symbol a `\` would be one more of it.
+      standIn = at > 0 && ENDS_IN_SYMBOL.test(source[at - 1]!) ? ' \\  ' : '\\   ';
+    }
+    if (!standIn) continue;
+    read += source.slice(from, at) + standIn;
+    from = at + standIn.length;
+  }
+  return from > 0 ? read + source.slice(from) : source;
+}
+
+/** `P.proc`, and not the `f.proc` of a composition. */
+function isQualified(source: string, at: number): boolean {
+  if (source[at - 1] !== '.') return false;
+  let start = at - 1;
+  while (start > 0 && /[\p{ID_Continue}']/u.test(source[start - 1]!)) start--;
+  return /\p{Lu}/u.test(source[start]!);
 }
 
 export const haskellExtractor: LanguageExtractor = {
@@ -246,7 +264,7 @@ export const haskellExtractor: LanguageExtractor = {
   getPackageRecord: (node, source) => {
     const exports = getChildByField(node, 'exports');
     const list = exports ? codeOf(exports, source, exports.endIndex, [...NOT_CODE, 'pragma']) : '';
-    if (/\{-#\s*LANGUAGE\b[^#]*\bNoFieldSelectors\b/i.test(source.slice(0, node.startIndex))) return [list, HASKELL_NO_SELECTORS];
+    if (haskellExtensions(source).get('FieldSelectors') === false) return [list, HASKELL_NO_SELECTORS];
     return list ? [list] : undefined;
   },
 
