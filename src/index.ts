@@ -54,6 +54,7 @@ import type { FileWatcher, WatchOptions, PendingFile } from './sync';
 import { LockUnavailableError } from './errors';
 import { EXTRACTION_VERSION } from './extraction/extraction-version';
 import { IMPORT_TYPE_RECORDS_KEY } from './extraction/import-type-record';
+import { haskellTopLevel } from './extraction/languages/haskell-family';
 import { getCodeGraphDir } from './directory';
 import { deriveProjectNameTokens } from './search/query-utils';
 import ignore from 'ignore';
@@ -1067,6 +1068,20 @@ export class CodeGraph {
   }
 
   /**
+   * A Haskell file as the sync compares it: that it is there, its module and
+   * export list, its imports, and what it defines at top level, in order. A
+   * definition nested in another, or moved down the file, changes nothing.
+   */
+  private haskellDeclarations(filePath: string): string {
+    const nodes = this.queries.getNodesByFile(filePath).sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
+    return [
+      ...nodes.filter((n) => n.kind === 'file' || n.kind === 'namespace' || n.kind === 'import')
+        .map((n) => (n.kind === 'file' ? 'file' : `${n.kind}\0${n.name}\0${n.signature ?? ''}`)),
+      ...haskellTopLevel(nodes).map((n) => `${n.kind}\0${n.qualifiedName}`),
+    ].join('\n');
+  }
+
+  /**
    * What a Crystal file declares that a call elsewhere is resolved by: each
    * type, alias, constant, field, getter and def, by its kind, qualified name,
    * side, visibility, signature and, for a def, what it takes and whether it
@@ -1363,6 +1378,9 @@ export class CodeGraph {
         // Each changed Tcl file's procs by qualified name, before the sync
         // replaces them (see the Tcl re-open below).
         const tclProcsBefore = new Map<string, string>();
+        // What each changed Haskell file declared before the sync replaced it
+        // (see haskellDeclarations, and the re-open below).
+        const haskellBefore = new Map<string, string>();
         // What each changed Crystal file declared before this sync replaced it
         // (see crystalDeclarations, and the re-open below).
         const crystalBefore = new Map<string, string>();
@@ -1396,6 +1414,7 @@ export class CodeGraph {
             flowChange.before(filePath);
             if (filePath.endsWith('.cr') && !crystalBefore.has(filePath)) crystalBefore.set(filePath, this.crystalDeclarations(filePath));
             if (this.queries.getFileByPath(filePath)?.language === 'tcl') tclProcsBefore.set(filePath, this.tclProcKeys(filePath));
+            if (this.queries.getFileByPath(filePath)?.language === 'haskell') haskellBefore.set(filePath, this.haskellDeclarations(filePath));
             rememberDotnet(filePath, content);
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
             if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
@@ -1517,6 +1536,32 @@ export class CodeGraph {
             const reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('tcl');
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(`[phase-timing] sync-tcl-procs: ${Date.now() - tTcl}ms (${reopened} refs re-opened)`);
+            }
+          }
+        }
+
+        // Haskell: a name is looked up through imports and export lists
+        // (resolution/haskell-scope.ts), which a module may pass on from
+        // others, so what any file declares, exports or imports moves what
+        // names in files the sync never touched mean. When one of those
+        // differs, or a Haskell file came or went, re-open every Haskell
+        // resolution for the sweep below; an edit to a body re-opens nothing.
+        {
+          let haskellMoved = false;
+          for (const p of [...(result.changedFilePaths ?? []), ...(result.removedFilePaths ?? [])]) {
+            if (!haskellBefore.has(p) && this.queries.getFileByPath(p)?.language === 'haskell') haskellBefore.set(p, '');
+          }
+          for (const [p, before] of haskellBefore) {
+            if (before !== this.haskellDeclarations(p)) {
+              haskellMoved = true;
+              break;
+            }
+          }
+          if (haskellMoved) {
+            const tHaskell = Date.now();
+            const reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('haskell');
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+              console.error(`[phase-timing] sync-haskell-declarations: ${Date.now() - tHaskell}ms (${reopened} refs re-opened)`);
             }
           }
         }

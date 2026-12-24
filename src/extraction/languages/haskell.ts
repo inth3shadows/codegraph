@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText, getChildByField, namedChildrenOf, sliceUnits } from '../tree-sitter-helpers';
+import { getNodeText, getChildByField, sliceUnits } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 
 /**
@@ -21,9 +21,8 @@ import type { LanguageExtractor } from '../tree-sitter-types';
  * Type classes map to `trait`, as Rust's do — an instance supplies the
  * implementation from outside the type.
  *
- * Call extraction lives in the core's Haskell branch, not here:
- * visitFunctionBody dispatches callTypes straight to the core and never
- * invokes this hook, so a walker here would be dead inside every body.
+ * What a definition calls is read in ./haskell-body.ts, by the names in scope
+ * where each is written.
  */
 
 const KEYWORD_TOKEN_TYPES = new Set(['import', 'newtype', 'class', 'instance', 'data_type']);
@@ -120,16 +119,10 @@ function hasDefinitionAfter(signature: SyntaxNode, name: string, source: string)
 }
 
 /** What a definition or case alternative binds; written infix, a definition's operands. */
-function patternsOf(owner: SyntaxNode | null): SyntaxNode | null {
+export function patternsOf(owner: SyntaxNode | null): SyntaxNode | null {
   if (!owner) return null;
   const infix = owner.firstNamedChild?.type === 'infix' ? owner.firstNamedChild : null;
   return getChildByField(owner, 'patterns') ?? getChildByField(owner, 'pattern') ?? infix;
-}
-
-function binds(pattern: SyntaxNode, name: string, source: string): boolean {
-  if (pattern.type === 'variable') return getNodeText(pattern, source) === name;
-  for (const part of namedChildrenOf(pattern)) if (binds(part, name, source)) return true;
-  return false;
 }
 
 /** The `T` of a `x :: T` signature or record field, on one line. */
@@ -142,16 +135,21 @@ function typeText(holder: SyntaxNode, source: string): string | undefined {
 function declarationText(node: SyntaxNode, source: string): string | undefined {
   if (!DECLARATION_TYPES.has(node.type)) return undefined;
   const members = node.type === 'class' || node.type === 'instance' ? getChildByField(node, 'declarations') : null;
-  const end = members?.startIndex ?? node.endIndex;
+  const text = codeOf(node, source, members?.startIndex ?? node.endIndex);
+  return sliceUnits(text.replace(/ ?\bwhere ?$/, ''), DECLARATION_SIGNATURE_UNITS);
+}
+
+/** A node's text up to `end`, on one line and without comments or the `#if` lines among it. */
+function codeOf(node: SyntaxNode, source: string, end = node.endIndex): string {
   let text = '';
   let from = node.startIndex;
-  for (const comment of node.descendantsOfType(['comment', 'haddock'])) {
-    if (!comment || comment.startIndex >= end) continue;
-    text += source.slice(from, comment.startIndex);
-    from = comment.endIndex;
+  for (const other of node.descendantsOfType(['comment', 'haddock', 'cpp'])) {
+    if (!other || other.startIndex >= end || other.startIndex < from) continue;
+    text += `${source.slice(from, other.startIndex)} `;
+    from = other.endIndex;
   }
-  text += source.slice(from, end);
-  return sliceUnits(text.replace(/\s+/g, ' ').replace(/ ?\bwhere ?$/, '').trim(), DECLARATION_SIGNATURE_UNITS);
+  text += source.slice(Math.min(from, end), end);
+  return text.replace(/\s+/g, ' ').trim();
 }
 
 const CALLEE_TYPES = new Set(['variable', 'operator', 'constructor', 'constructor_operator']);
@@ -162,13 +160,6 @@ export function haskellCallee(n: SyntaxNode, source: string): { name: string; co
   const id = named?.type === 'qualified' ? getChildByField(named, 'id') : named;
   if (!named || !id || !CALLEE_TYPES.has(id.type)) return undefined;
   return { name: getNodeText(named, source), constructs: id.type.startsWith('constructor') };
-}
-
-/** `f` of `f a b`, which nests as apply(apply(f, a), b). */
-export function spineHead(apply: SyntaxNode): SyntaxNode | null {
-  let head: SyntaxNode | null = apply;
-  while (head?.type === 'apply') head = getChildByField(head, 'function');
-  return head;
 }
 
 /** `Circle` in `Circle Double`, `Rect { … }` or a GADT's `Lit :: …`; `:+:` written infix. */
@@ -190,9 +181,8 @@ export const haskellExtractor: LanguageExtractor = {
   enumTypes: [],
   typeAliasTypes: ['type_synonym'],
   importTypes: ['import'],
-  // Both dispatch to the core's Haskell branch (see extractCall):
-  // application is curried, and operators are applications written infix.
-  callTypes: ['apply', 'infix'],
+  // Calls are read with the scope they are written in: ./haskell-body.ts.
+  callTypes: [],
   variableTypes: [],
   // Record fields are built in visitNode: one declaration can name several.
   fieldTypes: [],
@@ -207,6 +197,9 @@ export const haskellExtractor: LanguageExtractor = {
     const moduleNode = getChildByField(node, 'module');
     return moduleNode ? getNodeText(moduleNode, source) : null;
   },
+
+  // The export list says which of the module's names an import brings.
+  getPackageSignature: (node, source) => codeOf(node, source),
 
   // A newtype's one constructor is its own field, not in a container, so the
   // newtype is its body.
@@ -236,26 +229,12 @@ export const haskellExtractor: LanguageExtractor = {
   // Not inside the body: haddockFor finds what the preceding-comment lookup can't.
   getBodyDocstring: haddockFor,
 
-  // A name that is a whole `do` statement, a `<-`'s right side or a whole
-  // body runs with no argument written: `setup`, `cfg <- loadConfig`,
-  // `main = runApp`. No apply or infix node holds it.
-  extractBareCall: (node, source) => {
-    const parent = node.parent;
-    const whole = parent?.type === 'exp' ||
-      ((parent?.type === 'bind' || parent?.type === 'match') && getChildByField(parent, 'expression')?.id === node.id);
-    const callee = whole ? haskellCallee(node, source) : undefined;
-    if (!callee || callee.constructs) return undefined;
-    // A body that is one of its own parameters (`go acc [] = acc`) returns it.
-    const bound = parent?.type === 'match' ? patternsOf(parent.parent) : null;
-    return bound && binds(bound, callee.name, source) ? undefined : callee.name;
-  },
-
   extractImport: (node, source) => {
     const moduleNode = getChildByField(node, 'module');
     if (!moduleNode) return null;
     return {
       moduleName: getNodeText(moduleNode, source),
-      signature: getNodeText(node, source).replace(/\s+/g, ' ').trim(),
+      signature: codeOf(node, source),
     };
   },
 
@@ -265,6 +244,17 @@ export const haskellExtractor: LanguageExtractor = {
 
     // Quirk 1: nothing defined means the type-level arrow.
     if (node.type === 'function' && !definedName(node, ctx.source)) return true;
+
+    // `(a, b) = split x` and `makeLenses ''T` run code and define no one name.
+    if ((node.type === 'bind' && !definedName(node, ctx.source)) || node.type === 'top_splice') {
+      ctx.visitFunctionBody(node, '');
+      return true;
+    }
+    // A pattern synonym's patterns construct nothing; how it constructs, when written out, is code.
+    if (node.type === 'pattern_synonym') {
+      for (const how of node.descendantsOfType('constructor_synonym')) if (how) ctx.visitFunctionBody(how, '');
+      return true;
+    }
 
     // A constructor is its type's member, as an enum's case is, so `Circle 5.0`
     // resolves to it. Left unhandled, so the walk still reaches record fields.

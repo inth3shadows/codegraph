@@ -1,3 +1,4 @@
+import { HASKELL_LOCAL_MARK } from './languages/haskell-family';
 import { TCL_CHAIN_MARK } from './tcl-chain';
 
 /**
@@ -94,8 +95,8 @@ export function recordedCrystalParamType(ref: { candidates?: string[] }): string
   return ref.candidates?.[0] === CRYSTAL_PARAM_RECEIVER_MARK ? ref.candidates[1] ?? null : null;
 }
 
-/** The first entry of the `candidates` the resolver reads: an import type's record, a Crystal call's or a Tcl call's lookup chain (tcl-chain.ts). */
-const RECORD_MARKS: ReadonlySet<string> = new Set([IMPORT_TYPE_MARK, CRYSTAL_LOCAL_RECEIVER_MARK, CRYSTAL_PARAM_RECEIVER_MARK, CRYSTAL_CALL_MARK, TCL_CHAIN_MARK]);
+/** The first entry of the `candidates` the resolver reads: an import type's record, a Crystal call's, a Tcl call's lookup chain (tcl-chain.ts) or a Haskell call's local definition (languages/haskell-family.ts). */
+const RECORD_MARKS: ReadonlySet<string> = new Set([IMPORT_TYPE_MARK, CRYSTAL_LOCAL_RECEIVER_MARK, CRYSTAL_PARAM_RECEIVER_MARK, CRYSTAL_CALL_MARK, TCL_CHAIN_MARK, HASKELL_LOCAL_MARK]);
 
 /** Whether a reference's `candidates` are a record the resolver reads, which an edge keeps for the reference it may become again. */
 export function isResolverRecord(candidates: readonly unknown[] | undefined): boolean {

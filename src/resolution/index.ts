@@ -59,6 +59,7 @@ import { clearCrystalReceiverMemos, matchCrystalCall } from './crystal-receivers
 import { importsBoundTo, importsReadBy } from './import-lookup';
 import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, resolveCrystalRequire, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { isBashRef, resolveBashRef, clearBashResolutionMemos } from './bash-resolution';
+import { clearHaskellScopeMemos, isHaskellNameRef, matchHaskellName } from './haskell-scope';
 import { isTclCallRef, isTclImportRef, resolveTclCall, resolveTclImport, clearTclResolutionMemos } from './tcl-resolution';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
@@ -968,6 +969,7 @@ export class ReferenceResolver {
       clearImportResolverMemos(this.context);
       clearBashResolutionMemos(this.context);
       clearTclResolutionMemos(this.context);
+      clearHaskellScopeMemos(this.context);
       clearNameMatcherMemos(this.context);
       clearRubyConstantPathMemos(this.context);
       clearCrystalReceiverMemos(this.context);
@@ -1974,6 +1976,9 @@ export class ReferenceResolver {
     // recorded on the reference: never a guess by name (see ./tcl-resolution).
     if (isTclCallRef(ref)) return resolveTclCall(ref, this.context);
     if (isTclImportRef(ref)) return resolveTclImport(ref, this.context);
+    // A Haskell name is what its scope rules say it is: a definition around it,
+    // the module's own, or what an import brings (see ./haskell-scope).
+    if (isHaskellNameRef(ref)) return matchHaskellName(ref, this.context);
     // A local C++ object construction (`T obj(args)`, ref `ns::T::T/1`)
     // resolves ONLY to a constructor of the lexically nearest `T` (#1839).
     if (isCppConstructorRef(ref)) return matchCppConstructor(ref, this.context);
@@ -2565,8 +2570,9 @@ export class ReferenceResolver {
           // reference too: resurrected without it, `import("./m").A.B` would
           // be read as a name alone. So is what a Crystal call records of its
           // receiver and its arguments, and a Tcl call's lookup chain
-          // (extraction/tcl-chain.ts): without it the call links nothing.
-          ...(recordedImportType(ref.original) || ((ref.original.language === 'crystal' || ref.original.language === 'tcl') && isResolverRecord(ref.original.candidates)) ? { refCandidates: ref.original.candidates } : {}),
+          // (extraction/tcl-chain.ts), and where a Haskell call's local definition
+          // starts: without it the call links nothing, or another definition.
+          ...(recordedImportType(ref.original) || ((ref.original.language === 'crystal' || ref.original.language === 'tcl' || ref.original.language === 'haskell') && isResolverRecord(ref.original.candidates)) ? { refCandidates: ref.original.candidates } : {}),
           // Uniform marker for function-as-value edges (#756), regardless of
           // which strategy resolved them (import vs matchFunctionRef) — lets
           // tooling label "callback registration" and lets validation diff

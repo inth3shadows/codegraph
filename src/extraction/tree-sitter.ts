@@ -25,8 +25,8 @@ import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDe
 import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
-import { haskellCallee, spineHead } from './languages/haskell';
-import { HASKELL_FAMILY } from './languages/haskell-family';
+import { HaskellBodyReader } from './languages/haskell-body';
+import { HASKELL_FAMILY, HASKELL_LOCAL_MARK } from './languages/haskell-family';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
 import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
 import {
@@ -108,28 +108,6 @@ const ERLANG_PREDEFINED_MACROS = new Set([
   'FUNCTION_NAME', 'FUNCTION_ARITY', 'OTP_RELEASE',
   'FEATURE_AVAILABLE', 'FEATURE_ENABLED',
 ]);
-
-/**
- * Haskell operators, all Prelude's, whose operand runs and not the operator:
- * `f $ x` runs the left, `x & f` the right, `f . g` and `fetch >>= store`
- * both. Any other operator is the function applied.
- */
-const HASKELL_APPLICATION_OPERATORS: Record<string, readonly ('left' | 'right')[]> = {
-  $: ['left'],
-  '$!': ['left'],
-  '&': ['right'],
-  '<&>': ['right'],
-  '.': ['left', 'right'],
-  '>=>': ['left', 'right'],
-  '<=<': ['left', 'right'],
-  '<$>': ['left', 'right'],
-  '<*>': ['left', 'right'],
-  '*>': ['left', 'right'],
-  '<*': ['left', 'right'],
-  '>>=': ['left', 'right'],
-  '=<<': ['left', 'right'],
-  '>>': ['left', 'right'],
-};
 
 const ERLANG_MFA_CALLS = new Set([
   'spawn', 'spawn_link', 'spawn_monitor', 'spawn_opt', 'apply',
@@ -2440,7 +2418,8 @@ export class TreeSitterExtractor {
     const pkgName = this.extractor.extractPackage(pkgNode, this.source);
     if (!pkgName) return null;
 
-    const ns = this.createNode('namespace', pkgName, pkgNode);
+    const signature = this.extractor.getPackageSignature?.(pkgNode, this.source);
+    const ns = this.createNode('namespace', pkgName, pkgNode, signature ? { signature } : undefined);
     return ns?.id ?? null;
   }
 
@@ -2671,7 +2650,7 @@ export class TreeSitterExtractor {
         owner.endColumn = node.endPosition.column;
         this.haskellClauses.set(node.id, owner);
         this.nodeStack.push(owner.id);
-        this.visitHaskellClause(node, owner.id);
+        this.haskellBodies.clause(node);
         this.nodeStack.pop();
         return;
       }
@@ -2710,7 +2689,7 @@ export class TreeSitterExtractor {
     this.nodeStack.push(funcNode.id);
     if (haskellLike) {
       this.haskellClauses.set(node.id, funcNode);
-      this.visitHaskellClause(node, funcNode.id);
+      this.haskellBodies.clause(node);
       this.nodeStack.pop();
       return;
     }
@@ -2728,28 +2707,34 @@ export class TreeSitterExtractor {
 
   /**
    * The symbol an earlier clause of this definition created, if any. Clauses
-   * are adjacent siblings (comments aside), so the nearest one decides -- and
+   * are adjacent siblings (comments and `#if` lines aside), so the nearest one decides -- and
    * siblings share a scope, so two instances' `show` never merge.
    */
   private haskellClauseOwner(node: SyntaxNode, name: string): Node | undefined {
     let prev = node.previousNamedSibling;
-    while (prev && (prev.type === 'comment' || prev.type === 'haddock')) prev = prev.previousNamedSibling;
+    while (prev && (prev.type === 'comment' || prev.type === 'haddock' || prev.type === 'cpp')) prev = prev.previousNamedSibling;
     if (!prev) return undefined;
     if (this.extractor?.resolveName?.(prev, this.source) !== name) return undefined;
     return this.haskellClauses.get(prev.id);
   }
 
-  /**
-   * A clause's code is not one `bodyField` child: each guard is its own
-   * `match`, and the `where` helpers sit beside them under `binds`.
-   */
-  private visitHaskellClause(node: SyntaxNode, functionId: string): void {
-    for (const field of ['match', 'binds']) {
-      for (const child of node.childrenForFieldName(field)) {
-        if (child) this.visitFunctionBody(child, functionId);
-      }
-    }
-  }
+  /** Haskell: reads each definition's code by the names in scope where it is written, those of the definitions around it included. */
+  private readonly haskellBodies = new HaskellBodyReader({
+    source: () => this.source,
+    call: (name, at, constructs, local) => {
+      const callerId = this.nodeStack[this.nodeStack.length - 1];
+      if (!callerId) return;
+      this.unresolvedReferences.push({
+        fromNodeId: callerId,
+        referenceName: name,
+        referenceKind: constructs ? 'instantiates' : 'calls',
+        line: at.startPosition.row + 1,
+        column: at.startPosition.column,
+        ...(local ? { candidates: [HASKELL_LOCAL_MARK, local] } : {}),
+      });
+    },
+    define: (node) => this.extractFunction(node),
+  });
 
   /**
    * The constructor (or class) a function assigned to `Ctor.prototype.m` or
@@ -6117,69 +6102,11 @@ export class TreeSitterExtractor {
     });
   }
 
-  /** Haskell's call sites: a curried application's spine head, and `f $ x`, an application written infix. */
-  private extractHaskellCall(node: SyntaxNode, callerId: string): void {
-    const emit = (n: SyntaxNode | null): void => {
-      const callee = n && haskellCallee(n, this.source);
-      if (!callee) return;
-      this.unresolvedReferences.push({
-        fromNodeId: callerId,
-        referenceName: callee.name,
-        referenceKind: callee.constructs ? 'instantiates' : 'calls',
-        line: n.startPosition.row + 1,
-        column: n.startPosition.column,
-      });
-    };
-
-    if (node.type === 'apply') {
-      // A partial application shares its parent's spine head; only the
-      // outermost link may emit.
-      const parent = node.parent;
-      if (parent?.type === 'apply' && getChildByField(parent, 'function')?.id === node.id) return;
-      // Type application has no `function` field: this skips every signature without walking ancestors.
-      if (!getChildByField(node, 'function')) return;
-      emit(spineHead(node));
-      return;
-    }
-
-    if (node.type !== 'infix') return;
-    // The grammar knows no fixities and nests every chain to the right, so a
-    // chain is read once, from its first infix, and each operand by the
-    // operators beside it, which holds however the chain really nests.
-    const parent = node.parent;
-    if (parent?.type === 'infix' && getChildByField(parent, 'right_operand')?.id === node.id) return;
-    const operands: (SyntaxNode | null)[] = [];
-    const operators: (SyntaxNode | null)[] = [];
-    for (let at: SyntaxNode | null = node; at; ) {
-      operands.push(getChildByField(at, 'left_operand'));
-      operators.push(getChildByField(at, 'operator'));
-      const right = getChildByField(at, 'right_operand');
-      if (right?.type === 'infix') {
-        at = right;
-      } else {
-        operands.push(right);
-        at = null;
-      }
-    }
-    const sides = (operator: SyntaxNode | null | undefined) =>
-      operator ? HASKELL_APPLICATION_OPERATORS[getNodeText(operator, this.source)] : undefined;
-    for (const operator of operators) if (!sides(operator)) emit(operator);
-    operands.forEach((operand, i) => {
-      if (sides(operators[i - 1])?.includes('right') || sides(operators[i])?.includes('left')) emit(operand);
-    });
-  }
-
   private extractCall(node: SyntaxNode): void {
     if (this.nodeStack.length === 0) return;
 
     const callerId = this.nodeStack[this.nodeStack.length - 1];
     if (!callerId) return;
-
-    // Haskell: the generic `function` field of `f a b` is the nested apply, whose text is no name.
-    if (HASKELL_FAMILY.has(this.language)) {
-      this.extractHaskellCall(node, callerId);
-      return;
-    }
 
     // CFML `cfinclude(template="x.cfm")` includes a template, as `include
     // "x.cfm";` does (#2651): an import of the file, never a call.
@@ -8492,6 +8419,10 @@ export class TreeSitterExtractor {
 
   private visitFunctionBody(body: SyntaxNode, _functionId: string): void {
     if (!this.extractor) return;
+    if (HASKELL_FAMILY.has(this.language)) {
+      this.haskellBodies.walk(body);
+      return;
+    }
 
     // `parent` is handed down by the walk (absent at the body's root): reading
     // `node.parent` walks down from the tree's root on every call.
