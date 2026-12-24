@@ -106,6 +106,17 @@ const CASES = {
   // A class of the file's and Prelude's Show, an instance of each per type, and a call to each
   // method per type: every call has as many same-named instance methods as the file has types.
   'haskell/instances': () => one('src/Big.hs', fill((i) => `data T${i} = T${i}\n\ninstance Pretty T${i} where\n  pretty T${i} = "t${i}"\n\ninstance Show T${i} where\n  show T${i} = "T${i}"\n\nuse${i} :: T${i} -> String\nuse${i} t = pretty t ++ show t\n\n`, 'module Big where\n\nclass Pretty a where\n  pretty :: a -> String\n\n')),
+  // One chain of operators as long as the file, which the grammar nests as deep as it is long.
+  'haskell/chain': () => one('src/Big.hs', fill((i) => `  <> field${i} (helper ${i})\n`, 'module Big where\n\nhelper :: Int -> Int\nhelper x = x\n\nall :: String\nall = start\n')),
+  // An export list, and a file that imports by name, as long as what they name.
+  'haskell/exports': () => {
+    const n = count(140);
+    const names = Array.from({ length: n }, (_, i) => `thing${i}`).join('\n  , ');
+    return { files: {
+      'src/Big.hs': `module Big\n  ( ${names}\n  ) where\n\n${Array.from({ length: n }, (_, i) => `thing${i} :: Int -> Int\nthing${i} n = go n where go m = thing${p(i)} m\n\n`).join('')}`,
+      'src/Use.hs': `module Use where\n\nimport Big\n  ( ${names}\n  )\n\n${Array.from({ length: n }, (_, i) => `use${i} n = thing${i} n\n`).join('')}`,
+    }, main: 'src/Big.hs' };
+  },
   'mybatis/mapper': () => ({ files: {
     'src/main/java/x/BigMapper.java': `package x;\n\npublic interface BigMapper {\n${Array.from({ length: Math.min(2000, count(90)) }, (_, i) => `  Object find${i}(int id);\n`).join('')}}\n`,
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),

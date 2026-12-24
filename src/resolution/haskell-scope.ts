@@ -65,6 +65,8 @@ interface HaskellFile {
   imports: Import[];
   /** By namespace and name, what the file defines at top level, first to last. */
   defines: Map<string, Node[]>;
+  /** Every definition by where it starts (`line:column`): a file may hold thousands named `go`. */
+  byPlace: Map<string, Node>;
 }
 
 interface Memo {
@@ -173,11 +175,12 @@ function fileOf(path: string, context: ResolutionContext): HaskellFile {
   const { files } = memoOf(context);
   let file = files.get(path);
   if (file) return file;
-  file = { path, module: null, exports: null, imports: [], defines: new Map() };
+  file = { path, module: null, exports: null, imports: [], defines: new Map(), byPlace: new Map() };
   files.set(path, file);
   const nodes = context.getNodesInFile(path);
   for (const n of nodes) {
     if (n.kind === 'import') file.imports.push(readImport(n));
+    if (n.kind === 'function') file.byPlace.set(`${n.startLine}:${n.startColumn}`, n);
     if (n.kind !== 'namespace' || file.module !== null) continue;
     file.module = n.name;
     const open = n.signature?.indexOf('(') ?? -1;
@@ -345,13 +348,12 @@ function named(n: Node, context: ResolutionContext): Node {
 
 /** The definition a Haskell name means where `ref` writes it, or null. */
 export function matchHaskellName(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  const file = fileOf(ref.filePath, context);
   const local = haskellLocalOf(ref);
   if (local !== null) {
-    const target = (context.getNodesInFileNamed?.(ref.filePath, ref.referenceName) ?? context.getNodesInFile(ref.filePath))
-      .find((n) => n.name === ref.referenceName && n.kind === 'function' && `${n.startLine}:${n.startColumn}` === local);
-    return target ? { original: ref, targetNodeId: target.id, confidence: 0.95, resolvedBy: 'exact-match' } : null;
+    const target = file.byPlace.get(local);
+    return target?.name === ref.referenceName ? { original: ref, targetNodeId: target.id, confidence: 0.95, resolvedBy: 'exact-match' } : null;
   }
-  const file = fileOf(ref.filePath, context);
   const { qualifier, base } = split(ref.referenceName);
   const space = spaceOf(ref);
   if (qualifier === '' || qualifier === file.module) {
