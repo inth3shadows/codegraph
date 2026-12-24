@@ -14,12 +14,16 @@ export const HASKELL_FAMILY: ReadonlySet<Language> = new Set<Language>(['haskell
  * - where the definition it means starts (`line:column`), when a `where`, a
  *   `let` or a `do` block defines it, else ''. Which of a file's many `go` a
  *   call means is a matter of scope, and the name does not say;
- * - each constructor whose `C{..}` pattern is nearer than that definition.
- *   Should `C` have a field of the name, the call is of the value it binds.
+ * - each constructor whose `C{..}` pattern is nearer than that definition,
+ *   but one whose pattern names that field itself. Should `C` have a field of
+ *   the name, the call is of the value it binds.
  *
  * The edge keeps the record, so a sync that re-opens it resolves the same reference.
  */
 export const HASKELL_LOCAL_MARK = 'haskell-local()';
+
+/** Beside a module's export list: its fields are read by pattern and update only, and are no functions. */
+export const HASKELL_NO_SELECTORS = 'NoFieldSelectors';
 
 /** Where the definition a call names starts, for a call to a local definition; null for any other. */
 export function haskellLocalOf(ref: { candidates?: string[] }): string | null {

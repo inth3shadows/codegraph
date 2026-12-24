@@ -117,6 +117,11 @@ const CASES = {
       'src/Use.hs': `module Use where\n\nimport Big\n  ( ${names}\n  )\n\n${Array.from({ length: n }, (_, i) => `use${i} n = thing${i} n\n`).join('')}`,
     }, main: 'src/Big.hs' };
   },
+  // As many records of one field name as the file is long, each opened by its `C{..}`.
+  'haskell/wildcards': () => one('src/Big.hs', fill((i) => `data T${i} = T${i} { name :: Int, tag :: Int }\n\nshow${i} T${i}{..} = render name (helper tag)\n\n`, '{-# LANGUAGE RecordWildCards, DuplicateRecordFields #-}\nmodule Big where\n\nhelper :: Int -> Int\nhelper x = x\n\nrender a b = a\n\n')),
+  // One block with a `C{..}` in every other statement, all in scope to its end.
+  'haskell/wildcard-block': () => one('src/Big.hs', fill((i) => `  T${p(i) % 50}{..} <- load ${i}\n  helper ${i}\n`, `{-# LANGUAGE RecordWildCards #-}\nmodule Big where\n\n${Array.from({ length: 50 }, (_, i) => `data T${i} = T${i} { name${i} :: Int }\n`).join('')}\nhelper x = x\n\nrun = do\n`)),
+  'haskell/arrows': () => one('src/Big.hs', fill((i) => `thing${i} = proc (x, y) -> do\n  z <- arr helper -< x\n  returnA -< helper (y + z)\n\n`, '{-# LANGUAGE Arrows #-}\nmodule Big where\n\nimport Control.Arrow\n\nhelper :: Int -> Int\nhelper x = x\n\n')),
   // A module that passes on by their qualifier as many types as another declares.
   'haskell/passed-on': () => {
     const n = count(150);

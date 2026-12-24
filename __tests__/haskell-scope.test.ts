@@ -276,6 +276,129 @@ describe('Haskell names', () => {
     expect(uses('f')).toEqual([]);
   });
 
+  it('binds by a wildcard no field its pattern names itself', async () => {
+    await index({
+      'P.hs': 'module P where\n\ndata Conf = Conf { port :: Int -> Int, host :: Int -> Int }\n',
+      'Z.hs': z([
+        'named Conf{port = n, ..} = port (Conf (+ 1) (+ 2)) (host 1)', '',
+        'qualified Conf{P.port = n, ..} = port (Conf (+ 1) (+ 2)) (host 1)', '',
+        'pun Conf{port, ..} = port (host 1)',
+      ].join('\n'), 'import P', 'RecordWildCards, NamedFieldPuns'),
+    });
+    expect(uses('named')).toEqual(['calls P::Conf::port', 'instantiates P::Conf']);
+    expect(uses('qualified')).toEqual(['calls P::Conf::port', 'instantiates P::Conf']);
+    expect(uses('pun')).toEqual([]);
+  });
+
+  it('calls nothing by a bare name under the wildcard of a record it does not know', async () => {
+    await index({
+      'P.hs': 'module P where\n\nappEndo :: Int -> Int\nappEndo n = n\n',
+      'Z.hs': z([
+        'open M.Endo{..} = appEndo 1 + P.appEndo 2', '',
+        'nearer M.Endo{..} = let appEndo n = n in appEndo 1', '',
+        'closed (M.Endo f) = appEndo 1',
+      ].join('\n'), 'import P\nimport qualified Data.Monoid as M', 'RecordWildCards'),
+    });
+    expect(uses('open')).toEqual(['calls P::appEndo']);
+    expect(uses('nearer')).toEqual(['calls Z::nearer::appEndo']);
+    expect(uses('closed')).toEqual(['calls P::appEndo']);
+  });
+
+  it('runs a view pattern of a group of definitions outside the group', async () => {
+    await index({
+      'P.hs': value('P'),
+      'Z.hs': z([
+        'viaRec, viaMdo, viaLet, viaWhere :: IO Int',
+        'viaRec = do { rec { (helper -> y) <- pure 3; let { helper n = n + 1 } }; pure y }', '',
+        'viaMdo = mdo { (api -> y) <- pure 3; api <- pure (+ 1); pure y }', '',
+        'viaLet = let { helper n = n + 1; (helper -> y) = 3 } in pure y', '',
+        'viaWhere = pure y where { api n = n + 1; (api -> y) = 3 }', '',
+        'within = let (f, (f -> y)) = (id, 3) in y',
+      ].join('\n'), 'import P', 'ViewPatterns, RecursiveDo'),
+    });
+    expect(uses('viaRec')).toEqual(['calls P::helper']);
+    expect(uses('viaMdo')).toEqual(['calls P::api']);
+    expect(uses('viaLet')).toEqual(['calls P::helper']);
+    expect(uses('viaWhere')).toEqual(['calls P::api']);
+    expect(uses('within')).toEqual([]);
+  });
+
+  it('reads the code of a quoted instance, class and splice, and what the quote itself declares', async () => {
+    await index({
+      'P.hs': value('P'),
+      'Z.hs': z([
+        'inst = [d| instance Show W where { show _ = show (helper 1) } |] :: Q [Dec]', '',
+        'cls = [d| class K a where { api :: a -> Int; other :: a -> Int; other x = api x + helper 1 } |] :: Q [Dec]', '',
+        'rec1 = [d| data R = R { helper :: Int -> Int }; use r = helper r (api 1) |] :: Q [Dec]', '',
+        'spliced = [d| $(pure (const [] (api 1))); f = 2 |] :: Q [Dec]',
+      ].join('\n'), 'import P\nimport Language.Haskell.TH', 'TemplateHaskell'),
+    });
+    const calls = (line: number) => cg!.getNodesInFile('Z.hs').flatMap((n) => cg!.getOutgoingEdges(n.id))
+      .filter((e) => e.kind === 'calls' && e.line === line).map((e) => cg!.getNode(e.target)!.qualifiedName).filter((q) => q.startsWith('P::')).sort();
+    expect([6, 8, 10, 12].map(calls)).toEqual([['P::helper'], ['P::helper'], ['P::api'], ['P::api']]);
+  });
+
+  it('reads arrow notation, where an arrow sees no name its proc binds', async () => {
+    await index({
+      'P.hs': `${value('P')}untilA :: a -> a\nuntilA x = x\n`,
+      'Z.hs': z([
+        'first = proc (helper, y) -> returnA -< helper y', '',
+        'later = api $ id $ proc (helper, y) -> returnA -< helper (api y)', '',
+        'whole = api $ proc x@(helper, y) -> returnA -< helper y', '',
+        'lazy = proc ~(helper, y) -> returnA -< helper y', '',
+        'strict = api $ proc !helper -> returnA -< helper 1', '',
+        'outside = proc helper -> do { let { api n = n }; z <- arr id . helper -< helper 1; api -<< api z }', '',
+        'control = proc y -> (| untilA (returnA -< helper y) |)', '',
+        '-- | Not a proc -> of its own.',
+        'procs = proc y -> returnA -< (y, "a proc -> b")', '',
+        "after = proc' (api 1) where proc' n = helper n",
+      ].join('\n'), 'import P\nimport Control.Arrow', 'Arrows, BangPatterns'),
+      // Without Arrows, `proc` is a name like any other.
+      'Y.hs': 'module Y where\nimport P\n\ny proc = proc (helper 1)\n\nproc2 = (\\proc -> helper proc)\n\n-- f -< x\nproc3 = "(-<)" ++ show (helper 2)\n',
+    });
+    expect(uses('first')).toEqual([]);
+    expect(uses('later')).toEqual(['calls P::api', 'calls P::api']);
+    expect(uses('whole')).toEqual(['calls P::api']);
+    expect(uses('lazy')).toEqual([]);
+    expect(uses('strict')).toEqual(['calls P::api']);
+    expect(uses('outside')).toEqual(['calls P::helper', 'calls Z::outside::api', 'calls Z::outside::api']);
+    expect(uses('control')).toEqual(['calls P::helper', 'calls P::untilA']);
+    expect(cg!.getNodesByName('procs')[0]!.docstring).toBe('Not a proc -> of its own.');
+    expect(uses('after')).toEqual(['calls P::api', "calls Z::after::proc'"]);
+    expect(uses('y')).toEqual(['calls P::helper']);
+    expect(uses('proc2')).toEqual(['calls P::helper']);
+    expect(uses('proc3')).toEqual(['calls P::helper']);
+  });
+
+  it('takes no field for a function where a module has none', async () => {
+    const pragma = '{-# LANGUAGE NoFieldSelectors, DuplicateRecordFields #-}\n';
+    await index({
+      'P.hs': 'module P where\n\nsize :: Int -> Int\nsize n = n\n',
+      'N.hs': `${pragma}module N where\nimport P\n\ndata A = A { size :: Int, length :: Int }\n\nown n = size n\n\nprelude xs = length xs\n`,
+      'Z.hs': z('z n = size n\n\nwild N.A{..} = size 1', 'import P\nimport N', 'RecordWildCards'),
+      // As a package's default-extensions would have it, with nothing in the file to say so.
+      'D.hs': 'module D where\nimport P\n\ndata B = B { size :: Int }\n\nd n = size n\n',
+    });
+    expect(uses('own')).toEqual(['calls P::size']);
+    expect(uses('prelude')).toEqual([]);
+    expect(uses('z')).toEqual(['calls P::size']);
+    expect(uses('wild')).toEqual([]);
+    expect(uses('d')).toEqual(['calls P::size']);
+  });
+
+  it('exports with an associated data family what its instances construct', async () => {
+    await index({
+      'P.hs': '{-# LANGUAGE TypeFamilies #-}\nmodule P (K(..), F(..)) where\n\nclass K a where\n  data F a\n  mk :: a -> F a\n\ninstance K Int where\n  data F Int = MkF Int | G { unG :: Int }\n  mk n = MkF n\n',
+      'Q.hs': 'module Q (F(..)) where\nimport P\n',
+      'H.hs': 'module H where\nimport P (F)\n\nh = MkF 1\n',
+      'Z.hs': z('z = unG (G 4)\n'),
+      'Y.hs': 'module Y where\nimport Q (F(..))\n\ny = unG (MkF 4)\n',
+    });
+    expect(uses('z')).toEqual(['calls P::K Int::F::unG', 'instantiates P::K Int::F::G']);
+    expect(uses('y')).toEqual(['calls P::K Int::F::unG', 'instantiates P::K Int::F::MkF']);
+    expect(uses('h')).toEqual([]);
+  });
+
   it('keeps the side by side lists of a comprehension, and quoted definitions, apart', async () => {
     await index({
       'P.hs': value('P'),
@@ -408,4 +531,22 @@ describe('Haskell names', () => {
     read(100);
     expect(read(4000)).toBeLessThan(3000);
   }, 60_000);
+
+  it('resolves records by their wildcards in time that grows with the file', async () => {
+    const n = 4000;
+    const each = (f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i)).join('');
+    const pragma = '{-# LANGUAGE RecordWildCards, DuplicateRecordFields #-}\n';
+    const start = performance.now();
+    await index({
+      // As many records of one field name as the file is long, and as many wildcards in one block.
+      'S.hs': `${pragma}module S where\n\nrender a b = a\n\n${each((i) => `data T${i} = T${i} { name :: Int }\nshow${i} T${i}{..} = render name (name 1)\n`)}`,
+      'U.hs': `${pragma}module U where\nimport S\n\n${each((i) => `use${i} T${i}{..} = render name (name 1)\n`)}`,
+      'B.hs': `${pragma}module B where\nimport S\n\nhelper n = n\n\nrun = do\n${each((i) => `  T${i}{..} <- load ${i}\n  helper ${i}\n`)}`,
+    });
+    const took = performance.now() - start;
+    expect(uses('show7')).toEqual(['calls S::render']);
+    expect(uses('use7')).toEqual(['calls S::render']);
+    expect(uses('run').slice(0, 1)).toEqual(['calls B::helper']);
+    expect(took).toBeLessThan(25_000);
+  }, 180_000);
 });

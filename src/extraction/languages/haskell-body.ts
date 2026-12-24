@@ -1,6 +1,6 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { getChildByField, getNodeText, namedChildrenOf } from '../tree-sitter-helpers';
-import { definedName, haskellCallee, patternsOf } from './haskell';
+import { CONSTRUCTOR_TYPES, constructorName, definedName, haskellCallee, patternsOf, signatureNames } from './haskell';
 
 /**
  * Haskell operators, all Prelude's, whose operand runs and not the operator:
@@ -14,6 +14,9 @@ const APPLICATION_OPERATORS = new Map<string, readonly ('left' | 'right')[]>([
   ['<&>', ['right']],
   ...['.', '>=>', '<=<', '<$>', '<*>', '*>', '<*', '>>=', '=<<', '>>']
     .map((operator) => [operator, ['left', 'right']] as [string, readonly ('left' | 'right')[]]),
+  // `f -< x`, in arrow notation, hands `x` to the arrow `f`.
+  ['-<', ['left']],
+  ['-<<', ['left']],
 ]);
 
 /** Nodes that hold no code that runs here: types, comments, quoted names and text. */
@@ -31,11 +34,27 @@ interface Binding {
   at: number;
 }
 
+/** A `C{f = p, ..}` pattern in scope: it binds the fields of `C` but those it names itself. */
+interface Wildcard {
+  constructor: string;
+  named: ReadonlySet<string>;
+  at: number;
+}
+
+/**
+ * A call records the wildcards that may bind its name. In a block of
+ * thousands that would be a record as long as the block for each call, so
+ * past this many a call links to nothing.
+ */
+const MOST_WILDCARDS = 32;
+
 /** What a scope binds, taken away when it closes. */
 interface Frame {
   names: Set<string>;
   /** How many `C{..}` patterns were in scope before it. */
   wildcards: number;
+  /** Whether it is a `proc`'s. */
+  arrow: boolean;
 }
 
 export interface HaskellBodyHost {
@@ -59,11 +78,15 @@ export interface HaskellBodyHost {
  */
 export class HaskellBodyReader {
   private readonly bound = new Map<string, Binding[]>();
-  private readonly wildcards: { constructor: string; at: number }[] = [];
+  private readonly wildcards: Wildcard[] = [];
   private readonly frames: Frame[] = [];
   private bindings = 0;
-  /** While the names of a block are read ahead of its code. */
-  private ahead = false;
+  /** For each `proc` around the code, the last binding before its own. */
+  private readonly arrows: number[] = [];
+  /** The bindings the code can't see, each run by the last before it and its last: `f` of `f -< x` sees none of its `proc`'s. */
+  private readonly hidden: [number, number][] = [];
+  /** While patterns bind their names only, their view patterns' functions having been read. */
+  private silent = false;
 
   constructor(private readonly host: HaskellBodyHost) {}
 
@@ -99,8 +122,10 @@ export class HaskellBodyReader {
       if (!(error instanceof RangeError)) throw error;
       this.frames.length = 0;
       this.wildcards.length = 0;
+      this.arrows.length = 0;
+      this.hidden.length = 0;
       this.bound.clear();
-      this.ahead = false;
+      this.silent = false;
     }
   }
 
@@ -136,7 +161,8 @@ export class HaskellBodyReader {
         return null;
       case 'signature': return getChildByField(node, 'expression');
       case 'lambda': {
-        this.open();
+        // The grammar reads a `proc` as a lambda: haskell.ts.
+        this.open(this.host.source().startsWith('proc', node.startIndex));
         const patterns = getChildByField(node, 'patterns');
         if (patterns) this.bindPattern(patterns);
         return getChildByField(node, 'expression');
@@ -152,11 +178,8 @@ export class HaskellBodyReader {
         this.open();
         this.qualifiers(node.childrenForFieldName('qualifiers').filter((q): q is SyntaxNode => !!q));
         return getChildByField(node, 'expression');
-      // `[d| f x = … |]`: definitions that see each other, and that no code outside does.
       case 'quoted_decls':
-        this.open();
-        this.bindNames(node);
-        this.definitions(node);
+        this.quoted(node);
         return null;
       default: {
         const parts = [...namedChildrenOf(node)];
@@ -190,18 +213,50 @@ export class HaskellBodyReader {
     this.close();
   }
 
-  /** Statements, each seeing the names bound before it; in a `mdo` or a `rec`, all of the block's. Answers the last one's code. */
-  private statements(block: SyntaxNode, recursive: boolean): SyntaxNode | null {
-    const all = [...namedChildrenOf(block)];
-    if (recursive && !this.ahead) {
-      this.ahead = true;
-      this.bindAhead(all);
-      this.ahead = false;
+  /**
+   * `[d| f x = … |]`: definitions that see each other, and that no code
+   * outside does. What a type or class among them declares has no place to
+   * link to, and hides what its name means outside.
+   */
+  private quoted(node: SyntaxNode): void {
+    this.open();
+    const source = this.host.source();
+    for (const d of namedChildrenOf(node)) {
+      if (d.type === 'class') {
+        for (const signature of getChildByField(d, 'declarations')?.namedChildren ?? []) {
+          if (signature?.type === 'signature') for (const name of signatureNames(signature)) this.bind(getNodeText(name, source), null);
+        }
+      } else if (d.type === 'data_type' || d.type === 'newtype' || d.type === 'data_instance') {
+        for (const declared of d.descendantsOfType(['field', ...CONSTRUCTOR_TYPES])) {
+          if (!declared) continue;
+          const names = declared.type === 'field' ? declared.childrenForFieldName('name').map((n) => n && getNodeText(n, source)) : [constructorName(declared, source)];
+          for (const name of names) if (name) this.bind(name, null);
+        }
+      }
     }
+    this.bindNames(node);
+    this.definitions(node);
+    for (const d of namedChildrenOf(node)) {
+      if (d.type === 'top_splice') this.walk(d);
+      else if (d.type === 'class' || d.type === 'instance') {
+        const members = getChildByField(d, 'declarations');
+        if (members) this.definitions(members);
+      }
+    }
+  }
+
+  /**
+   * Statements, each seeing the names bound before it; in a `mdo` or a `rec`,
+   * all of the block's, which `bound` says are bound already, by the block
+   * around it. Answers the last one's code.
+   */
+  private statements(block: SyntaxNode, recursive: boolean, bound = false): SyntaxNode | null {
+    const all = [...namedChildrenOf(block)];
+    if (recursive && !bound) this.bindGroup(this.patternsAhead(all), () => this.bindAhead(all));
     const last = all[all.length - 1];
     for (const statement of all) {
       if (statement.type === 'rec') {
-        const rest = this.statements(statement, true);
+        const rest = this.statements(statement, true, recursive);
         if (rest) this.walk(rest);
       } else if (statement === last && statement.type === 'exp') {
         const parts = [...namedChildrenOf(statement)].filter((part) => !INERT.has(part.type));
@@ -209,10 +264,44 @@ export class HaskellBodyReader {
         for (const part of parts) this.whole(part);
         return end ? this.wholeBut(end) : null;
       } else {
-        this.step(statement);
+        this.step(statement, recursive);
       }
     }
     return null;
+  }
+
+  /**
+   * Binds the names of definitions that see each other. A view pattern among
+   * them runs its function outside the group, seeing only what its own
+   * pattern binds before it, so those are read first.
+   */
+  private bindGroup(patterns: SyntaxNode[], bindNames: () => void): void {
+    for (const pattern of patterns) {
+      this.open();
+      this.bindPattern(pattern);
+      this.close();
+    }
+    const { silent } = this;
+    this.silent = true;
+    bindNames();
+    this.silent = silent;
+  }
+
+  private patternsAhead(statements: SyntaxNode[]): SyntaxNode[] {
+    return statements.flatMap((s) => {
+      if (s.type === 'rec') return this.patternsAhead([...namedChildrenOf(s)]);
+      const binds = s.type === 'let' ? getChildByField(s, 'binds') : null;
+      if (binds) return this.namelessIn(binds);
+      const pattern = s.type === 'bind' ? getChildByField(s, 'pattern') : null;
+      return pattern ? [pattern] : [];
+    });
+  }
+
+  /** The patterns of a group's `(a, b) = …`, which define no one name. */
+  private namelessIn(binds: SyntaxNode): SyntaxNode[] {
+    return [...namedChildrenOf(binds)]
+      .map((d) => (d.type === 'bind' && !definedName(d, this.host.source()) ? getChildByField(d, 'pattern') : null))
+      .filter((p): p is SyntaxNode => !!p);
   }
 
   private bindAhead(statements: SyntaxNode[]): void {
@@ -221,7 +310,7 @@ export class HaskellBodyReader {
       else if (s.type === 'rec') this.bindAhead([...namedChildrenOf(s)]);
       else if (s.type === 'let') {
         const binds = getChildByField(s, 'binds');
-        if (binds) this.bindNames(binds);
+        if (binds) this.bindSilently(binds);
       }
     }
   }
@@ -233,21 +322,21 @@ export class HaskellBodyReader {
       return;
     }
     const names: [string, Place][] = [];
-    const wildcards: string[] = [];
+    const wildcards: Wildcard[] = [];
     for (const list of lists) {
       this.open();
       for (const q of namedChildrenOf(list)) this.step(q);
       const frame = this.frames[this.frames.length - 1]!;
       for (const name of frame.names) names.push([name, this.bound.get(name)!.at(-1)!.place]);
-      for (const w of this.wildcards.slice(frame.wildcards)) wildcards.push(w.constructor);
+      wildcards.push(...this.wildcards.slice(frame.wildcards));
       this.close();
     }
-    for (const constructor of wildcards) this.wildcards.push({ constructor, at: ++this.bindings });
+    for (const wildcard of wildcards) this.wildcards.push({ ...wildcard, at: ++this.bindings });
     for (const [name, place] of names) this.bind(name, place);
   }
 
-  /** A `do` statement, a guard or a comprehension's qualifier: what it runs, then what it binds for those after it. */
-  private step(node: SyntaxNode): void {
+  /** A `do` statement, a guard or a comprehension's qualifier: what it runs, then what it binds for those after it, unless `bound` already. */
+  private step(node: SyntaxNode, bound = false): void {
     switch (node.type) {
       case 'bind':
       case 'pattern_guard':
@@ -257,9 +346,9 @@ export class HaskellBodyReader {
           if (node.type === 'bind') this.whole(from);
           else this.walk(from);
         }
-        return this.bindStatement(node);
+        return bound ? undefined : this.bindStatement(node);
       }
-      case 'let': return this.localBinds(node);
+      case 'let': return this.localBinds(node, bound);
       case 'exp':
         for (const part of namedChildrenOf(node)) if (!INERT.has(part.type)) this.whole(part);
         return;
@@ -272,15 +361,19 @@ export class HaskellBodyReader {
     if (pattern) this.bindPattern(pattern);
   }
 
-  private localBinds(holder: SyntaxNode): void {
+  private localBinds(holder: SyntaxNode, bound = false): void {
     const binds = getChildByField(holder, 'binds');
     if (!binds) return;
-    this.bindNames(binds);
+    if (!bound) this.bindNames(binds);
     this.definitions(binds);
   }
 
   /** The names a `where` or `let` defines, each in scope in all of them. */
   private bindNames(binds: SyntaxNode): void {
+    this.bindGroup(this.namelessIn(binds), () => this.bindSilently(binds));
+  }
+
+  private bindSilently(binds: SyntaxNode): void {
     const seen = new Set<string>();
     for (const d of namedChildrenOf(binds)) {
       if (d.type !== 'function' && d.type !== 'bind') continue;
@@ -309,7 +402,7 @@ export class HaskellBodyReader {
         return this.bind(getNodeText(pattern, this.host.source()), null);
       case 'view_pattern': {
         const view = getChildByField(pattern, 'expression');
-        if (view && !this.ahead) this.whole(view);
+        if (view && !this.silent) this.whole(view);
         return this.bindStatement(pattern);
       }
       case 'signature': return this.bindStatement(pattern);
@@ -318,7 +411,13 @@ export class HaskellBodyReader {
         const constructor = getChildByField(pattern, 'constructor');
         const fields = pattern.childrenForFieldName('field').filter((f): f is SyntaxNode => !!f);
         if (constructor && fields.some((f) => f.firstNamedChild?.type === 'wildcard')) {
-          this.wildcards.push({ constructor: getNodeText(constructor, this.host.source()), at: ++this.bindings });
+          const names = fields.map((f) => getChildByField(f, 'field')).filter((f): f is SyntaxNode => !!f);
+          this.wildcards.push({
+            constructor: getNodeText(constructor, this.host.source()),
+            // `P.size` names the field `size`.
+            named: new Set(names.map((f) => getNodeText(f, this.host.source()).replace(/^.*\./su, ''))),
+            at: ++this.bindings,
+          });
         }
         for (const field of fields) this.bindPattern(field);
         return;
@@ -343,7 +442,6 @@ export class HaskellBodyReader {
 
   /** `f a b`, which nests as apply(apply(f, a), b): the spine's head runs, once. Answers the last argument. */
   private application(node: SyntaxNode): SyntaxNode | null {
-    if (this.isArrow(node)) return null;
     const args: SyntaxNode[] = [];
     let head: SyntaxNode | null = node;
     while (head?.type === 'apply') {
@@ -357,14 +455,6 @@ export class HaskellBodyReader {
     else this.walk(head);
     for (let i = args.length - 1; i > 0; i--) this.walk(args[i]!);
     return args[0] ?? null;
-  }
-
-  /** `proc x -> …`, which the grammar reads as an application with an error in it, and whose `x` it does not bind. */
-  private isArrow(node: SyntaxNode): boolean {
-    if (!node.hasError) return false;
-    let head: SyntaxNode | null = node;
-    while (head?.type === 'apply') head = getChildByField(head, 'function');
-    return head?.type === 'variable' && getNodeText(head, this.host.source()) === 'proc';
   }
 
   /**
@@ -383,32 +473,58 @@ export class HaskellBodyReader {
       at = getChildByField(at, 'right_operand');
     }
     operands.push(at);
-    if (operands[0]?.type === 'apply' && this.isArrow(operands[0])) return null;
-    const sides = operators.map((o) => (o ? APPLICATION_OPERATORS.get(getNodeText(o, this.host.source())) : undefined));
-    operators.forEach((o, i) => {
-      if (o && !sides[i]) this.emit(o);
-    });
+    const names = operators.map((o) => (o ? getNodeText(o, this.host.source()) : ''));
+    const sides = names.map((name) => APPLICATION_OPERATORS.get(name));
+    // `-<` binds loosest, so all before it is the arrow. That of a `-<<` sees what its `proc` binds.
+    const tail = names.findIndex((name) => name === '-<' || name === '-<<');
+    const arrow = names[tail] === '-<' ? this.arrows.at(-1) : undefined;
+    if (arrow !== undefined) this.hidden.push([arrow, this.bindings]);
     for (const [i, operand] of operands.entries()) {
-      if (!operand) continue;
-      if (haskellCallee(operand, this.host.source())) {
-        if (sides[i - 1]?.includes('right') || sides[i]?.includes('left')) this.emit(operand);
-      } else if (i === operands.length - 1) {
-        return operand;
-      } else {
-        this.walk(operand);
+      const operator = operators[i];
+      if (operator && !sides[i]) this.emit(operator);
+      if (operand) {
+        if (haskellCallee(operand, this.host.source())) {
+          if (sides[i - 1]?.includes('right') || sides[i]?.includes('left')) this.emit(operand);
+        } else if (i === operands.length - 1) {
+          return operand;
+        } else {
+          this.walk(operand);
+        }
       }
+      if (i === tail && arrow !== undefined) this.hidden.pop();
     }
     return null;
+  }
+
+  /** The nearest binding of a name the code can see. */
+  private meant(name: string): Binding | undefined {
+    const stack = this.bound.get(name) ?? [];
+    let i = stack.length - 1;
+    while (i >= 0 && this.isHidden(stack[i]!.at)) i--;
+    return stack[i];
+  }
+
+  private isHidden(at: number): boolean {
+    return this.hidden.some(([before, last]) => at > before && at <= last);
   }
 
   private emit(node: SyntaxNode): void {
     const callee = haskellCallee(node, this.host.source());
     if (!callee) return;
-    const binding = this.bound.get(callee.name)?.at(-1);
+    const binding = this.meant(callee.name);
     if (binding?.place === null) return;
     // A field a wildcard binds is written bare.
-    const nearer = callee.constructs || callee.qualified ? [] : this.wildcards.filter((w) => w.at > (binding?.at ?? 0));
-    this.host.call(callee.name, node, callee.constructs, binding?.place ?? null, [...new Set(nearer.map((w) => w.constructor))]);
+    const nearer = new Set<string>();
+    if (!callee.constructs && !callee.qualified) {
+      const since = binding?.at ?? 0;
+      const last = this.wildcards.length - 1;
+      for (let i = last; i >= 0 && this.wildcards[i]!.at > since; i--) {
+        if (last - i >= MOST_WILDCARDS) return;
+        const wildcard = this.wildcards[i]!;
+        if (!wildcard.named.has(callee.name) && !this.isHidden(wildcard.at)) nearer.add(wildcard.constructor);
+      }
+    }
+    this.host.call(callee.name, node, callee.constructs, binding?.place ?? null, [...nearer]);
   }
 
   private bind(name: string, place: Place): void {
@@ -423,13 +539,15 @@ export class HaskellBodyReader {
     frame.names.add(name);
   }
 
-  private open(): void {
-    this.frames.push({ names: new Set(), wildcards: this.wildcards.length });
+  private open(arrow = false): void {
+    if (arrow) this.arrows.push(this.bindings);
+    this.frames.push({ names: new Set(), wildcards: this.wildcards.length, arrow });
   }
 
   private close(): void {
     const frame = this.frames.pop()!;
     this.wildcards.length = frame.wildcards;
+    if (frame.arrow) this.arrows.pop();
     for (const name of frame.names) {
       const stack = this.bound.get(name)!;
       stack.pop();

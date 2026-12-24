@@ -1,6 +1,7 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { getNodeText, getChildByField, sliceUnits } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
+import { HASKELL_NO_SELECTORS } from './haskell-family';
 
 /**
  * Haskell extraction (tree-sitter/tree-sitter-haskell).
@@ -34,7 +35,7 @@ const HASKELL_BODY_FIELDS: Record<string, string> = {
   instance: 'declarations',
 };
 
-const CONSTRUCTOR_TYPES = new Set(['data_constructor', 'newtype_constructor', 'gadt_constructor']);
+export const CONSTRUCTOR_TYPES: ReadonlySet<string> = new Set(['data_constructor', 'newtype_constructor', 'gadt_constructor']);
 
 const DECLARATION_TYPES = new Set(['data_type', 'newtype', 'type_synonym', 'class', 'instance']);
 
@@ -113,7 +114,7 @@ export function haddockFor(node: SyntaxNode, source: string): string | undefined
 }
 
 /** The names a signature declares: `f :: T`, `f, g :: T`, or `(<+>) :: T`. */
-function signatureNames(signature: SyntaxNode): SyntaxNode[] {
+export function signatureNames(signature: SyntaxNode): SyntaxNode[] {
   // Asked for `name`, the grammar answers a list's first.
   const list = getChildByField(signature, 'names');
   const names = list ? list.childrenForFieldName('name') : [getChildByField(signature, 'name')];
@@ -176,13 +177,42 @@ export function haskellCallee(n: SyntaxNode, source: string): { name: string; co
 }
 
 /** `Circle` in `Circle Double`, `Rect { … }` or a GADT's `Lit :: …`; `:+:` written infix. */
-function constructorName(node: SyntaxNode, source: string): string | undefined {
+export function constructorName(node: SyntaxNode, source: string): string | undefined {
   const shape = node.type === 'data_constructor' ? getChildByField(node, 'constructor') : node;
   const name = shape && (getChildByField(shape, 'name') ?? getChildByField(shape, 'operator'));
   return name ? getNodeText(name, source) : undefined;
 }
 
+const SYMBOL = String.raw`[!#$%&*+./<=>?@\\^|~:-]`;
+
+/** `proc`, `-<`, a control operator's banana brackets, and the text and comments that may hold any of them. */
+const ARROW_TOKENS = new RegExp([
+  String.raw`\{-[\s\S]*?-\}`, `--+(?!${SYMBOL})[^\n]*`, String.raw`"(?:[^"\\\n]|\\\s+\\|\\.)*"`, String.raw`'\\?"'`,
+  String.raw`(?<![\p{ID_Continue}'.])proc(?![\p{ID_Continue}'])`, String.raw`\(\|(?=\s)`, String.raw`(?<=\s)\|\)`,
+  `(?<!${SYMBOL})-<<?(?!${SYMBOL})`,
+].join('|'), 'gu');
+
+const ARROW_STAND_INS: Record<string, string> = { proc: '\\   ', '(|': '( ', '|)': ' )' };
+
+/**
+ * The grammar has no `proc x -> …`, and one can cost it the rest of the file.
+ * Its shape is a lambda's, so the grammar is given that; what it means apart
+ * from one is haskell-body.ts's. Where no `-<` is written, `proc` is a name
+ * like any other: the extension may be the package's, so no pragma tells.
+ */
+function readArrowsAsLambdas(source: string): string {
+  if (!source.includes('proc') || !source.includes('-<')) return source;
+  let arrows = false;
+  const read = source.replace(ARROW_TOKENS, (token) => {
+    arrows ||= token === '-<' || token === '-<<';
+    return ARROW_STAND_INS[token] ?? token;
+  });
+  return arrows ? read : source;
+}
+
 export const haskellExtractor: LanguageExtractor = {
+  preParse: readArrowsAsLambdas,
+  readAsWritten: true,
   functionTypes: ['function', 'bind'],
   // The container its method definitions live in; naming it "Cls Ty" (see
   // resolveName) keeps them attached rather than floating at file scope.
@@ -211,10 +241,13 @@ export const haskellExtractor: LanguageExtractor = {
     return moduleNode ? getNodeText(moduleNode, source) : null;
   },
 
-  // The export list says which of the module's names an import brings.
+  // The export list says which of the module's names an import brings, and
+  // NoFieldSelectors that its fields are no functions.
   getPackageRecord: (node, source) => {
     const exports = getChildByField(node, 'exports');
-    return exports ? [codeOf(exports, source, exports.endIndex, [...NOT_CODE, 'pragma'])] : undefined;
+    const list = exports ? codeOf(exports, source, exports.endIndex, [...NOT_CODE, 'pragma']) : '';
+    if (/\{-#\s*LANGUAGE\b[^#]*\bNoFieldSelectors\b/i.test(source.slice(0, node.startIndex))) return [list, HASKELL_NO_SELECTORS];
+    return list ? [list] : undefined;
   },
 
   // A newtype's one constructor is its own field, not in a container, so the

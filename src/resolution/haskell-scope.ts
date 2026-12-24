@@ -5,7 +5,8 @@
  * - a definition a `where`, `let` or `do` around the call holds, which the
  *   extractor read from the syntax tree and recorded on the reference
  *   (haskellLocalOf). A parameter or another bound value never gets here, but
- *   a field a `C{..}` pattern binds does, and is told by C's fields;
+ *   a field a `C{..}` pattern binds does, and is told by C's fields. When C
+ *   is none of the project's, any bare name may be one of them: no edge;
  * - the module's own top-level definition;
  * - what an import brings: a name the imported module exports, its own or one
  *   it passes on, that the import's list names or its `hiding` does not.
@@ -19,7 +20,7 @@
  */
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
-import { HASKELL_FAMILY, haskellHolds, haskellLocalOf, haskellOwner, haskellTopLevel, haskellWildcardsOf } from '../extraction/languages/haskell-family';
+import { HASKELL_FAMILY, HASKELL_NO_SELECTORS, haskellHolds, haskellLocalOf, haskellOwner, haskellTopLevel, haskellWildcardsOf } from '../extraction/languages/haskell-family';
 
 /** Whether `ref` is a Haskell name that this module alone answers: any but an import's module. */
 export function isHaskellNameRef(ref: UnresolvedRef): boolean {
@@ -69,6 +70,12 @@ interface HaskellFile {
   defines: Map<string, Node[]>;
   /** Every definition by where it starts (`line:column`): a file may hold thousands named `go`. */
   byPlace: Map<string, Node>;
+  /** Every type and class by qualified name; `inside` for an associated data family's instance, which its instance holds. */
+  types: Map<string, { name: string; inside: boolean }>;
+  /** Each constructor's fields, by the constructor's id. */
+  fields: Map<string, Node[]>;
+  /** Whether a field is a function too: not under NoFieldSelectors. */
+  selectors: boolean;
 }
 
 /**
@@ -92,6 +99,12 @@ interface Memo {
   exported: Map<string, Node[]>;
   reading: Reading | null;
   inScope: Map<string, Node[]>;
+  /** By file, qualifier, namespace and name: a name thousands of records share is looked through once. */
+  meant: Map<string, Node | undefined>;
+  /** By file and name: the ids of the fields any import brings, by whatever qualifier. */
+  fieldsInScope: Map<string, Set<string>>;
+  /** By file and constructor: what its `C{..}` binds, or null for one the index can't tell. */
+  wildcards: Map<string, Set<string> | null>;
   /** By name: whether any Haskell file defines it. */
   known: Map<string, boolean>;
 }
@@ -105,7 +118,7 @@ export function clearHaskellScopeMemos(context: ResolutionContext): void {
 
 function memoOf(context: ResolutionContext): Memo {
   let memo = memos.get(context);
-  if (!memo) memos.set(context, (memo = { files: new Map(), modules: new Map(), exported: new Map(), reading: null, inScope: new Map(), known: new Map() }));
+  if (!memo) memos.set(context, (memo = { files: new Map(), modules: new Map(), exported: new Map(), reading: null, inScope: new Map(), meant: new Map(), fieldsInScope: new Map(), wildcards: new Map(), known: new Map() }));
   return memo;
 }
 
@@ -198,7 +211,7 @@ function fileOf(path: string, context: ResolutionContext): HaskellFile {
   const { files } = memoOf(context);
   let file = files.get(path);
   if (file) return file;
-  file = { path, module: null, exports: null, imports: [], defines: new Map(), byPlace: new Map() };
+  file = { path, module: null, exports: null, imports: [], defines: new Map(), byPlace: new Map(), types: new Map(), fields: new Map(), selectors: true };
   files.set(path, file);
   const nodes = context.getNodesInFile(path);
   for (const n of nodes) {
@@ -206,8 +219,21 @@ function fileOf(path: string, context: ResolutionContext): HaskellFile {
     if (n.kind === 'function') file.byPlace.set(`${n.startLine}:${n.startColumn}`, n);
     if (n.kind !== 'namespace' || file.module !== null) continue;
     file.module = n.name;
-    const exports = n.typeParameters?.[0];
-    if (exports !== undefined) file.exports = readEntries(exports);
+    const [exports, option] = n.typeParameters ?? [];
+    if (exports) file.exports = readEntries(exports);
+    file.selectors = option !== HASKELL_NO_SELECTORS;
+  }
+  const instances = new Set(nodes.filter((n) => n.kind === 'class').map((n) => n.qualifiedName));
+  for (const n of nodes) {
+    if (SPACE_OF_KIND[n.kind] === 'type') file.types.set(n.qualifiedName, { name: n.name, inside: instances.has(haskellOwner(n)) });
+  }
+  // No constructor is written inside another, so a field's is the last to start before it.
+  const members = nodes.filter((n) => n.kind === 'enum_member' || n.kind === 'field')
+    .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn || (a.kind === 'field' ? 1 : 0) - (b.kind === 'field' ? 1 : 0));
+  let constructor: Node | undefined;
+  for (const n of members) {
+    if (n.kind === 'enum_member') file.fields.set((constructor = n).id, []);
+    else if (constructor && haskellHolds(constructor, n)) file.fields.get(constructor.id)!.push(n);
   }
   // Prelude is open unless the file imports it itself.
   if (!file.imports.some((i) => i.module === 'Prelude')) {
@@ -231,8 +257,11 @@ const defined = (file: HaskellFile, space: Space, name: string): Node[] => file.
 function typeOf(n: Node, context: ResolutionContext): string | undefined {
   if (n.kind === 'function') return undefined;
   const owner = haskellOwner(n);
+  const file = fileOf(n.filePath, context);
+  const type = file.types.get(owner);
+  if (type) return type.name;
   // By the module's name and not by `::`, which a type's own name may start with a colon beside: `M:::+:`.
-  const { module } = fileOf(n.filePath, context);
+  const { module } = file;
   if (module === null) return owner || undefined;
   return owner.startsWith(`${module}::`) ? owner.slice(module.length + 2) : undefined;
 }
@@ -339,7 +368,8 @@ function listed(file: HaskellFile, entries: Entries, space: Space, name: string,
       for (const i of file.imports) {
         add(through(i, file, space, name, context).filter((n) => withType(n, (type, qualifier) =>
           !(isOwn(qualifier) && defined(file, 'type', type).length > 0) &&
-          imported(file, qualifier, 'type', type, context).some((t) => t.filePath === n.filePath && t.qualifiedName === haskellOwner(n)))));
+          // An associated family is declared in a class, and is no type of its own here.
+          (fileOf(n.filePath, context).types.get(haskellOwner(n))?.inside === true || imported(file, qualifier, 'type', type, context).some((t) => t.filePath === n.filePath && t.qualifiedName === haskellOwner(n))))));
       }
     }
   }
@@ -418,29 +448,64 @@ function named(n: Node, context: ResolutionContext): Node {
 
 /** The one top-level definition a name written in `file` means; undefined when none, or when the index can't tell. */
 function meant(file: HaskellFile, qualifier: string, space: Space, name: string, context: ResolutionContext): Node | undefined {
-  let found = qualifier === '' || qualifier === file.module ? defined(file, space, name) : [];
-  // A function may have a field's name only under NoFieldSelectors, where the field is no function.
-  if (space === 'value' && found.some((n) => n.kind === 'function')) found = found.filter((n) => n.kind === 'function');
-  if (found.length === 0) found = imported(file, qualifier, space, name, context);
+  const memo = memoOf(context).meant;
+  const key = `${file.path}\0${qualifier}\0${space}\0${name}`;
+  if (!memo.has(key)) memo.set(key, readMeant(file, qualifier, space, name, context));
+  return memo.get(key);
+}
+
+function readMeant(file: HaskellFile, qualifier: string, space: Space, name: string, context: ResolutionContext): Node | undefined {
+  // Where a field is no function, a call is of something else.
+  const callable = (nodes: Node[]): Node[] =>
+    space === 'value' ? nodes.filter((n) => n.kind !== 'field' || fileOf(n.filePath, context).selectors) : nodes;
+  const isField = (n: Node): boolean => n.kind === 'field';
+  let found = qualifier === '' || qualifier === file.module ? callable(defined(file, space, name)) : [];
+  // A function may have a field's name, or be imported beside it, only under
+  // NoFieldSelectors, which a package's settings can turn on as well.
+  if (space === 'value' && !found.every(isField)) found = found.filter((n) => !isField(n));
+  if (found.every(isField)) {
+    const brought = callable(imported(file, qualifier, space, name, context));
+    const functions = brought.filter((n) => !isField(n));
+    if (functions.length > 0) found = functions;
+    else if (found.length === 0) found = brought;
+  }
   const first = found[0];
   // One definition written twice is a field several constructors share, or one under each branch of an `#if`.
   return first && found.every((n) => n.filePath === first.filePath && haskellOwner(n) === haskellOwner(first)) ? first : undefined;
 }
 
-/** Whether the pattern `C{..}` binds `name`: whether it is a field of `C` the file has in scope, by whatever qualifier. */
-function wildcardBinds(file: HaskellFile, constructor: string, name: string, context: ResolutionContext): boolean {
-  if (!isKnown(name, context)) return false;
-  const { qualifier, base } = split(constructor);
-  const of = meant(file, qualifier, 'constructor', base, context);
-  if (!of) return false;
-  const isField = (n: Node): boolean => n.kind === 'field' && n.filePath === of.filePath && haskellOwner(n) === haskellOwner(of) && haskellHolds(of, n);
-  return defined(file, 'value', name).some(isField) || file.imports.some((i) => through(i, file, 'value', name, context).some(isField));
+/** What the pattern `C{..}` binds: the fields of `C` the file has in scope, by whatever qualifier. Null when the index has no such `C`. */
+function wildcardBinds(file: HaskellFile, constructor: string, context: ResolutionContext): Set<string> | null {
+  const { wildcards } = memoOf(context);
+  const key = `${file.path}\0${constructor}`;
+  let binds = wildcards.get(key);
+  if (binds === undefined) {
+    const { qualifier, base } = split(constructor);
+    const of = meant(file, qualifier, 'constructor', base, context);
+    binds = of ? new Set(fieldsOf(of, context).filter((f) => f.filePath === file.path || fieldsInScope(file, f.name, context).has(f.id)).map((f) => f.name)) : null;
+    wildcards.set(key, binds);
+  }
+  return binds;
+}
+
+const fieldsOf = (constructor: Node, context: ResolutionContext): Node[] => fileOf(constructor.filePath, context).fields.get(constructor.id) ?? [];
+
+function fieldsInScope(file: HaskellFile, name: string, context: ResolutionContext): Set<string> {
+  const { fieldsInScope: memo } = memoOf(context);
+  const key = `${file.path}\0${name}`;
+  let ids = memo.get(key);
+  if (!ids) {
+    ids = new Set();
+    for (const i of file.imports) for (const n of through(i, file, 'value', name, context)) if (n.kind === 'field') ids.add(n.id);
+    memo.set(key, ids);
+  }
+  return ids;
 }
 
 /** The definition a Haskell name means where `ref` writes it, or null. */
 export function matchHaskellName(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const file = fileOf(ref.filePath, context);
-  if (haskellWildcardsOf(ref).some((constructor) => wildcardBinds(file, constructor, ref.referenceName, context))) return null;
+  if (haskellWildcardsOf(ref).some((constructor) => wildcardBinds(file, constructor, context)?.has(ref.referenceName) ?? true)) return null;
   const local = haskellLocalOf(ref);
   if (local !== null) {
     const target = file.byPlace.get(local);
