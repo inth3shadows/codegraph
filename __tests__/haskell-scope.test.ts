@@ -10,6 +10,7 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
+import { haskellExtensions } from '../src/extraction/languages/haskell-family';
 
 beforeAll(async () => {
   await initGrammars();
@@ -355,12 +356,13 @@ describe('Haskell names', () => {
         'control = proc y -> do { let { untilA z = z }; (| untilA (returnA -< helper y) |) }', '',
         'closed = proc y -> (|untilA (returnA -< helper y)|)', '',
         'reversed = arr id >>>proc (helper, y) -> do { z <- helper y >- returnA; helper z >- returnA }', '',
+        'dotted = id •proc (helper, y) -> returnA -< helper y', '',
         '-- | Not a proc -> of its own.',
         'procs = proc y -> returnA -< (y, "a proc -> b")', '',
         "after = proc' (api 1) where proc' n = helper n",
       ].join('\n'), 'import P\nimport Control.Arrow', 'Arrows, BangPatterns'),
     });
-    for (const name of ['first', 'tight', 'outside', 'control', 'closed', 'reversed', 'procs']) {
+    for (const name of ['first', 'tight', 'outside', 'control', 'closed', 'reversed', 'dotted', 'procs']) {
       expect(cg!.getNodesByName(name), name).toHaveLength(1);
       expect(uses(name), name).toEqual([]);
     }
@@ -428,6 +430,24 @@ describe('Haskell names', () => {
     expect(uses('own')).toEqual(['calls Off::R::width']);
   });
 
+  it('takes nothing a comment in a pragma, or another option, holds', async () => {
+    const own = (name: string): string => `module ${name.toUpperCase()} where\n\ndata T = T { filter :: Int }\n\n${name} x = filter even x\n`;
+    await index({
+      'A.hs': `{-# LANGUAGE NoFieldSelectors\n  -- , FieldSelectors\n  #-}\n${own('a')}`,
+      'B.hs': `{-# LANGUAGE NoFieldSelectors {- was: {- , -} FieldSelectors -} #-}\n${own('b')}`,
+      'C.hs': `{-# LANGUAGE CPP #-}\n#define FOO \\\n  1\n{-# LANGUAGE NoFieldSelectors #-}\n${own('c')}`,
+      'D.hs': `{-# LANGUAGE NoFieldSelectors #-}\n{-# OPTIONS_GHC -optc-DX=-XFieldSelectors #-}\n${own('d')}`,
+      'E.hs': '{-# LANGUAGE BangPatterns\n  -- , Arrows\n  #-}\nmodule E where\n\nproc :: Int -> Int\nproc n = n\n\ne = proc 1\n',
+    });
+    expect(['a', 'b', 'c', 'd'].flatMap((n) => uses(n))).toEqual([]);
+    expect(uses('e')).toEqual(['calls E::proc']);
+  });
+
+  it('reads the pragmas below a head of any length', () => {
+    const long = `${'--\n'.repeat(1_400_000)}{-# LANGUAGE NoFieldSelectors #-}\n`;
+    expect(haskellExtensions(long).get('FieldSelectors')).toBe(false);
+  });
+
   it('exports with a type no constructor of a data family that shares its name', async () => {
     const family = '{-# LANGUAGE TypeFamilies #-}\n';
     await index({
@@ -444,6 +464,50 @@ describe('Haskell names', () => {
     expect(uses('z')).toEqual([]);
     expect(uses('y')).toEqual(['calls A::State::idle', 'instantiates R::F::Halt']);
     expect(uses('w')).toEqual(['calls I::K Int::State::getLast', 'instantiates I::K Int::State::Halt']);
+  });
+
+  it('imports with a type no constructor of a data family that shares its name', async () => {
+    const family = '{-# LANGUAGE TypeFamilies #-}\n';
+    const instance = (cls: string): string => `\ninstance ${cls} Int where\n  data State Int = First Int | Halt { getLast :: Int }\n`;
+    const code = (name: string): string => `${name} = First (getLast 1)\n\n${name}2 = idle 1\n`;
+    await index({
+      'C.hs': `${family}module C where\n\nclass K a where\n  data State a\n`,
+      'T.hs': `${family}module T where\n\ndata family State a\n`,
+      'A.hs': 'module A where\n\ndata State = Idle { idle :: Int }\n',
+      // Each exports A's type or its own as `State`, and the family's instance only as a part of the module.
+      'I.hs': `${family}module I (A.State(..), module I) where\nimport C\nimport qualified A\n${instance('K')}`,
+      'J.hs': `${family}module J (State(..), module J) where\nimport qualified C\n\ndata State = Idle { idle :: Int }\n${instance('C.K')}`,
+      'L.hs': `${family}module L (A.State(..), module L) where\nimport T\nimport qualified A\n\ndata instance State Int = First Int | Halt { getLast :: Int }\n`,
+      // `module C` of a qualified import passes on nothing.
+      'B.hs': 'module B (module C) where\nimport qualified C\n',
+      'M.hs': `${family}module M where\nimport C\n${instance('K')}`,
+      'Q.hs': 'module Q (State(..)) where\nimport A (State(..))\nimport B\nimport qualified M\n',
+      'Wi.hs': `module Wi where\nimport I (State(..))\n\n${code('wi')}`,
+      'Wj.hs': `module Wj where\nimport J (State(..))\n\n${code('wj')}`,
+      'Wl.hs': `module Wl where\nimport L (State(..))\n\n${code('wl')}`,
+      'Wq.hs': `module Wq where\nimport Q\n\n${code('wq')}`,
+      'All.hs': 'module All where\nimport I\n\nall1 = First 1\n',
+    });
+    expect(['wi', 'wj', 'wl', 'wq'].flatMap((n) => uses(n))).toEqual([]);
+    // L's instance reads as a second type of the name, so which of them its `State` is stays open.
+    expect(['wi2', 'wj2', 'wl2', 'wq2'].map((n) => uses(n))).toEqual([
+      ['calls A::State::idle'], ['calls J::State::idle'], [], ['calls A::State::idle'],
+    ]);
+    expect(uses('all1')).toEqual(['instantiates I::K Int::State::First']);
+  });
+
+  it('knows a data family whose class comes through several modules', async () => {
+    const family = '{-# LANGUAGE TypeFamilies #-}\n';
+    await index({
+      'C.hs': `${family}module C (K(..)) where\n\nclass K a where\n  data State a\n`,
+      'D.hs': 'module D (K(..)) where\nimport C\n',
+      'E.hs': 'module E (module D, K(..)) where\nimport D\n',
+      'I.hs': `${family}module I (State(..)) where\nimport E\n\ninstance K Int where\n  data State Int = First Int\n`,
+      'Z.hs': 'module Z where\nimport I\n\nz = First 1\n',
+      'Y.hs': 'module Y where\nimport I (State(First))\n\ny = First 1\n',
+    });
+    expect(uses('z')).toEqual(['instantiates I::K Int::State::First']);
+    expect(uses('y')).toEqual(['instantiates I::K Int::State::First']);
   });
 
   it('exports with an associated data family what its instances construct', async () => {

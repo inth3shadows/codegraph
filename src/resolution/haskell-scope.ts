@@ -274,7 +274,7 @@ function typeOf(n: Node, context: ResolutionContext): string | undefined {
 
 /** Whether a list names `n`, itself or with its type. */
 function lists(entries: Entries, n: Node, space: Space, context: ResolutionContext): boolean {
-  if (space === 'type' ? entries.types.has(n.name) : entries.values.has(n.name)) return true;
+  if (isListed(entries, n, space)) return true;
   if (!entries.open && !entries.members.has(n.name)) return false;
   const owner = typeOf(n, context);
   const type = owner === undefined ? undefined : entries.types.get(owner);
@@ -394,12 +394,12 @@ function listed(file: HaskellFile, entries: Entries, space: Space, name: string,
 }
 
 /**
- * Whether `type`, as `file` writes it, is the data family that `n` belongs
- * to, by the instance (`K Int`) that holds it. A family declared in a class
- * is no symbol, so its class stands for it; one the index lacks passes on
- * nothing.
+ * Whether `type`, as `file` writes it (or exports it, for EXPORTED), is the
+ * data family that `n` belongs to, by the instance (`K Int`) that holds it. A
+ * family declared in a class is no symbol, so its class stands for it; one the
+ * index lacks passes on nothing.
  */
-function isFamily(file: HaskellFile, qualifier: string, type: string, instance: string, n: Node, context: ResolutionContext): boolean {
+function isFamily(file: HaskellFile, qualifier: Qualifier, type: string, instance: string, n: Node, context: ResolutionContext): boolean {
   const cls = split(instance.split(' ')[0]!);
   const from = fileOf(n.filePath, context);
   const classes = context.getNodesByName(cls.base)
@@ -407,23 +407,42 @@ function isFamily(file: HaskellFile, qualifier: string, type: string, instance: 
   return classes.length === 1 && reaches(file, qualifier, type, classes[0]!, context);
 }
 
-/** Whether `name`, as `file` writes it (under any qualifier when null), is the class `of` or a family declared in it. */
-function reaches(file: HaskellFile, qualifier: string | null, name: string, of: Node, context: ResolutionContext): boolean {
+/** The qualifier a name is written with, '' for none; or any at all; or no use of the name in the module, but what it exports. */
+type Qualifier = string | typeof ANY | typeof EXPORTED;
+const ANY = Symbol('any');
+const EXPORTED = Symbol('exported');
+
+/** Whether `name`, as `file` writes or exports it, is the class `of` or a family declared in it. */
+function reaches(file: HaskellFile, qualifier: Qualifier, name: string, of: Node, context: ResolutionContext): boolean {
   const { reached } = memoOf(context);
-  const key = (f: HaskellFile, q: string | null, what: string): string => `${f.path}\0${q ?? '*'}\0${what}\0${of.id}`;
+  const key = (f: HaskellFile, q: Qualifier, what: string): string =>
+    `${f.path}\0${typeof q === 'symbol' ? `*${q.description}` : q}\0${what}\0${of.id}`;
   const known = reached.get(key(file, qualifier, name));
   if (known !== undefined) return known;
-  const seen = new Set<string>();
-  const inScope = (f: HaskellFile, q: string | null, what: string): boolean => {
+  // Modules that import each other are asked again until no more of them say yes.
+  const yes = new Set<string>();
+  const asked = new Set<string>();
+  const asking = new Set<string>();
+  let cyclic = false;
+  const inScope = (f: HaskellFile, q: Qualifier, what: string): boolean => {
     const k = key(f, q, what);
-    if (seen.has(k)) return false;
-    seen.add(k);
-    if (f.path === of.filePath && (!q || q === f.module)) return true;
+    if (asked.has(k)) {
+      if (asking.has(k)) cyclic = true;
+      return yes.has(k);
+    }
+    asked.add(k);
+    asking.add(k);
+    if (q === EXPORTED ? exportsIt(f, what) : hasIt(f, q, what)) yes.add(k);
+    asking.delete(k);
+    return yes.has(k);
+  };
+  const hasIt = (f: HaskellFile, q: Exclude<Qualifier, typeof EXPORTED>, what: string): boolean => {
+    if (f.path === of.filePath && (q === ANY || q === '' || q === f.module)) return true;
     return f.imports.some((i) => {
-      if (q === null ? false : q === '' ? i.qualifiedOnly : i.qualifier !== q) return false;
+      if (q === ANY ? false : q === '' ? i.qualifiedOnly : i.qualifier !== q) return false;
       if (i.entries && names(i.entries, what) === i.hiding) return false;
       const from = fileOfModule(i.module, f.path, context);
-      return from !== undefined && exportsIt(from, what);
+      return from !== undefined && inScope(from, EXPORTED, what);
     });
   };
   /** Whether a list has `what`, as itself or with its class. */
@@ -437,10 +456,17 @@ function reaches(file: HaskellFile, qualifier: string | null, name: string, of: 
     if (!exports) return f.path === of.filePath;
     const itself = exports.types.get(what);
     if (itself && inScope(f, itself.qualifier, what)) return true;
-    if (what !== of.name && withClass(exports, what) && inScope(f, exports.types.get(of.name)!.qualifier, of.name) && inScope(f, null, what)) return true;
-    return [...exports.modules].some((m) => inScope(f, m, what));
+    if (what !== of.name && withClass(exports, what) && inScope(f, exports.types.get(of.name)!.qualifier, of.name) && inScope(f, ANY, what)) return true;
+    // `module M` passes on what is in scope both as `M.x` and as `x`.
+    return [...exports.modules].some((m) => inScope(f, m, what) && inScope(f, '', what));
   };
-  const is = inScope(file, qualifier, name);
+  let is: boolean;
+  let before: number;
+  do {
+    before = yes.size;
+    asked.clear();
+    is = inScope(file, qualifier, name);
+  } while (cyclic && yes.size > before);
   reached.set(key(file, qualifier, name), is);
   return is;
 }
@@ -456,7 +482,20 @@ function through(i: Import, file: HaskellFile, space: Space, name: string, conte
   // `hiding (C)` hides a type and a constructor of the name.
   return i.hiding
     ? all.filter((n) => !lists(entries, n, space, context) && !(space === 'constructor' && entries.types.get(name)?.alone))
-    : all.filter((n) => lists(entries, n, space, context));
+    : all.filter((n) => lists(entries, n, space, context) && (isListed(entries, n, space) || exportsTypeOf(from, n, context)));
+}
+
+/** Whether a list names `n` itself, and not only its type. */
+const isListed = (entries: Entries, n: Node, space: Space): boolean => (space === 'type' ? entries.types.has(n.name) : entries.values.has(n.name));
+
+/** Whether the type `file` exports by the name of `n`'s is that very one, so `T(..)` has `n`. */
+function exportsTypeOf(file: HaskellFile, n: Node, context: ResolutionContext): boolean {
+  const type = typeOf(n, context)!;
+  const owner = haskellOwner(n);
+  const { within } = fileOf(n.filePath, context).types.get(owner) ?? {};
+  if (within !== undefined) return isFamily(file, EXPORTED, type, within, n, context);
+  const exported = exportedAs(file, 'type', type, context);
+  return exported.length > 0 && exported.every((t) => t.filePath === n.filePath && t.qualifiedName === owner);
 }
 
 /** Whether a list can name `name`, as itself or as a member some type lists; says no without a look at the module. */

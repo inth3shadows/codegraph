@@ -183,7 +183,8 @@ function constructorName(node: SyntaxNode, source: string): string | undefined {
   return name ? getNodeText(name, source) : undefined;
 }
 
-const SYMBOL = '(?!`)[\\p{S}!#%&*\\-./:?@\\\\]';
+/** What an operator is written with: Unicode's symbols and punctuation, but for what Haskell keeps for itself. */
+const SYMBOL = '(?![`"\',;_])[\\p{S}\\p{Pc}\\p{Pd}\\p{Po}]';
 const ENDS_IN_SYMBOL = new RegExp(`${SYMBOL}$`, 'u');
 
 /** `proc`, a control operator's banana brackets, and the text and comments that may hold either. */
@@ -211,7 +212,7 @@ function readArrowsAsLambdas(source: string): string {
     else if (m[0] === '|)') standIn = ' )';
     else if (m[0] === 'proc' && !isQualified(source, at)) {
       // After an operator's symbol a `\` would be one more of it.
-      standIn = at > 0 && ENDS_IN_SYMBOL.test(source[at - 1]!) ? ' \\  ' : '\\   ';
+      standIn = ENDS_IN_SYMBOL.test(source.slice(Math.max(0, at - 2), at)) ? ' \\  ' : '\\   ';
     }
     if (!standIn) continue;
     read += source.slice(from, at) + standIn;

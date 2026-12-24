@@ -32,6 +32,9 @@ inside it. In every other file `proc` and `-<` are names like any other.
   A project file named like a library's module (its own `Data/Map.hs`, in another package) is taken for that module.
 - **An extension only the package's settings turn on** (`default-extensions`) is not seen. Under such a `NoFieldSelectors`
   a field may be linked where GHC takes an import, and under such an `Arrows` a `proc` may upset the rest of its file.
+- **A class or instance written in braces on one line, with a `[d| … |]` in it:** the grammar cannot read it, so a name
+  the quote declares may be linked to one of the module's.
+- **A thousand modules in a row, each passing on the one before:** indexing stops with a stack overflow.
 
 Not linked, so missing and never wrong:
 
@@ -40,7 +43,7 @@ Not linked, so missing and never wrong:
 - a function used in a `RULES` pragma or a quasi-quote, which the grammar does not read;
 - anything inside a `proc`, and anything inside a `[d| … |]` that declares more than functions;
 - a constructor of an associated data family exported as `T(..)`, when the index lacks the family's class, and one of an
-  imported top-level family;
+  imported top-level family; nor one of a type whose module declares an instance of a family of the same name;
 - the names a view pattern beside `..` leaves in doubt (`C{host = (port -> y), ..}`);
 - a bare name under a `C{..}` whose record is a library's or a pattern synonym's, whose fields the index does not know;
   and one under more than 32 `C{..}` in scope at once;

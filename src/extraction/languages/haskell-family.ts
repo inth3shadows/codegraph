@@ -90,6 +90,36 @@ export function haskellCommentEnd(source: string, at: number): number {
   return source.length;
 }
 
+/** Where the code or block comment starts that follows the spaces, line comments, `#!` line and `#if` lines at a file's head. */
+function haskellHeadEnd(source: string, from: number): number {
+  const token = /\s+|--+[^\n]*|#[^\n]*/y;
+  let at = from;
+  for (;;) {
+    token.lastIndex = at;
+    const skipped = token.exec(source)?.[0];
+    if (skipped === undefined) return at;
+    at += skipped.length;
+    // A `#define` goes on after a line that ends in a backslash.
+    while (skipped.startsWith('#') && /\\\r?$/.test(source.slice(Math.max(from, at - 2), at)) && at < source.length) {
+      const next = source.indexOf('\n', at + 1);
+      at = next < 0 ? source.length : next;
+    }
+  }
+}
+
+/** `text` without its comments. */
+function withoutComments(text: string): string {
+  const comment = /\{-|--[^\n]*/g;
+  let code = '';
+  let from = 0;
+  for (let m = comment.exec(text); m; m = comment.exec(text)) {
+    code += `${text.slice(from, m.index)} `;
+    from = m[0] === '{-' ? haskellCommentEnd(text, m.index) : comment.lastIndex;
+    comment.lastIndex = from;
+  }
+  return code + text.slice(from);
+}
+
 /**
  * The extensions the pragmas at a file's head turn on (true) and off (false):
  * `NoArrows` turns `Arrows` off. A pragma a comment holds is none, and one a
@@ -97,15 +127,14 @@ export function haskellCommentEnd(source: string, at: number): number {
  */
 export function haskellExtensions(source: string): Map<string, boolean> {
   const found = new Map<string, boolean>();
-  // Spaces, line comments, a `#!` line and the lines of an `#if`.
-  const skipped = /(?:\s+|\uFEFF|--+[^\n]*|#[^\n]*)*/y;
   for (let at = 0; ; ) {
-    skipped.lastIndex = at;
-    at += skipped.exec(source)?.[0].length ?? 0;
+    at = haskellHeadEnd(source, at);
     if (!source.startsWith('{-', at)) return found;
     const end = haskellCommentEnd(source, at);
     const pragma = /^\{-#\s*(LANGUAGE|OPTIONS_GHC|OPTIONS)\b([^]*)#-\}$/i.exec(source.slice(at, end));
-    const names = pragma?.[1]!.toUpperCase() === 'LANGUAGE' ? pragma[2]!.matchAll(/(\w+)/g) : pragma?.[2]!.matchAll(/-X(\w+)/g);
+    const names = pragma?.[1]!.toUpperCase() === 'LANGUAGE'
+      ? withoutComments(pragma[2]!).matchAll(/(\w+)/g)
+      : pragma?.[2]!.matchAll(/(?<=[\s"])-X(\w+)/g);
     for (const [, name] of names ?? []) {
       const off = /^No(?=[A-Z])/.test(name!);
       found.set(off ? name!.slice(2) : name!, !off);
