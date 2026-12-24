@@ -45,6 +45,10 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
+import { csharpHeadersIn } from './csharp-parameters';
+import { readFileFacts } from '../extraction/languages/fsharp-store';
+import { fsharpConfigFiles, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
+import { msbuildDigestText } from './msbuild';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -384,6 +388,8 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
+    : /\.fsproj$/i.test(file) ? msbuildDigestText(readTextOrEmpty(abs))
+    : /\.fsi$/i.test(file) ? signatureNames(readTextOrEmpty(abs)).join('\n')
     : aliasConfigFields(abs) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
 }
@@ -435,6 +441,14 @@ function packageJsonMainOf(abs: string): string {
   }
 }
 
+function readTextOrEmpty(abs: string): string {
+  try {
+    return fs.readFileSync(abs, 'utf-8');
+  } catch {
+    return '';
+  }
+}
+
 function cargoManifestDigestText(abs: string): string {
   try {
     return cargoManifestFields(fs.readFileSync(abs, 'utf-8'));
@@ -456,7 +470,9 @@ export function changedModuleConfigs(was: ModuleConfigSnapshot, now: ModuleConfi
 /**
  * The languages whose imports a changed config file governs: the ES-module
  * family for a tsconfig / jsconfig, Go for a go.mod, Rust for a Cargo manifest,
- * C and C++ for a compile database.
+ * C and C++ for a compile database, and F# for an `.fsproj`'s compile order. An F# signature file
+ * governs only its own `.fs`: the sync re-opens what points there instead
+ * (see `CodeGraph.sync`).
  */
 export function moduleConfigLanguages(changed: readonly string[]): Set<Language> {
   const languages = new Set<Language>();
@@ -465,9 +481,23 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     else if (rel === PROJECT_CONFIG_FILENAME) languages.add('php');
     else if (/(?:^|\/)Cargo\.toml$/.test(rel)) languages.add('rust');
     else if (/(?:^|\/)compile_commands\.json$/.test(rel)) for (const language of ['c', 'cpp'] as const) languages.add(language);
+    else if (/\.fsproj$/i.test(rel)) languages.add('fsharp');
     else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }
   return languages;
+}
+
+/** The C# declarations F# reads the headers of. */
+const CSHARP_HEADER_KINDS: ReadonlySet<string> = new Set(['method', 'class', 'struct', 'interface', 'enum', 'type_alias']);
+
+/** What an F# or C# file declares that F# names elsewhere are resolved by (see `dotnetDeclarationsOf`). */
+export interface DotnetDeclarations {
+  /** Null for a file the index holds nothing of. */
+  language: Language | null;
+  /** Two of one file are equal when nothing it declares moved. */
+  digest: string;
+  /** For a C# file, the `csharpHeaderDigestOf` the index recorded; null when it has none. */
+  headers?: string | null;
 }
 
 /**
@@ -1300,6 +1330,8 @@ export class ReferenceResolver {
         return this.queries.getAllFilePaths();
       },
 
+      getFilePathsOfLanguage: (language) => this.queries.getFilePathsOfLanguage(language),
+
       listDirectories: (relativePath: string) => {
         const target = relativePath === '.' || relativePath === ''
           ? this.projectRoot
@@ -2127,6 +2159,11 @@ export class ReferenceResolver {
     // to that local, whatever the file imports (see matchRustUseBoundName).
     const rustBound = matchRustUseBoundName(ref, this.context);
     if (rustBound !== undefined) return this.gateLanguage(rustBound, ref);
+
+    // An F# name means what F#'s lookup says it does (see matchFsharpReference): the name as
+    // the extractor read it from the tree (where it is written, what it is written on) by F#'s scope rules, and
+    // no strategy past here guesses beyond that.
+    if (isFsharpSymbolReference(ref)) return this.gateLanguage(matchFsharpReference(ref, this.context), ref);
 
     // Fast pre-filter: skip if no symbol with this name exists anywhere
     // AND the name doesn't match a local import. The import escape is
@@ -3686,6 +3723,7 @@ export class ReferenceResolver {
     }
     const files = new Set<string>(this.moduleConfigFiles);
     for (const name of MODULE_CONFIG_ROOT_FILES) files.add(path.join(this.projectRoot, name));
+    for (const rel of fsharpConfigFiles(this.context)) files.add(path.join(this.projectRoot, rel));
     for (const rel of Object.keys(was)) files.add(path.join(this.projectRoot, rel));
     return moduleConfigSnapshot(this.projectRoot, files, was);
   }
@@ -3716,6 +3754,57 @@ export class ReferenceResolver {
     this.clearCaches();
     // Its manifests stay in the snapshot, whatever this sync resolves.
     this.readCargoCrates();
+  }
+
+  /**
+   * What an F# or C# file declares that an F# name elsewhere is resolved by,
+   * as one string a sync compares before and after:
+   * each declaration in source order (a later `let` shadows an earlier one)
+   * with its type, attributes and parameters, each `open`, and the types its
+   * types are written to inherit. No line is in it, so an edit inside a body
+   * leaves it as it was.
+   */
+  dotnetDeclarationsOf(file: string): DotnetDeclarations {
+    const nodes = this.queries.getNodesByFile(file)
+      .filter((n) => n.kind !== 'file')
+      .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
+    if (nodes.length === 0) return { language: null, digest: '' };
+    const language = nodes[0]!.language;
+    const fsharp = language === 'fsharp';
+    const facts = fsharp ? readFileFacts(this.projectRoot, file) : null;
+    const declared = nodes.map((n) => JSON.stringify([
+      n.kind, n.name, n.qualifiedName, n.visibility, n.isStatic, n.signature, n.returnType, n.decorators, n.typeParameters,
+      facts?.parameters.get(n.id), facts?.typeParameters.get(n.id), facts?.declaredTypeParameters.get(n.id), facts?.abbreviations.get(n.id),
+    ]));
+    // How many type arguments a base is written with tells `Base` from `Base<int>`, which its name does not.
+    const bases = [...(facts?.sites ?? [])].filter(([key]) => /^\d+:\d+:(?:extends|implements):/.test(key))
+      .map(([key, site]) => [key.split(':').map(Number), JSON.stringify([site.path, site.typeArgs])] as const)
+      .sort(([a], [b]) => a[0]! - b[0]! || a[1]! - b[1]!)
+      .map(([, written]) => written);
+    return {
+      language,
+      digest: createHash('sha256').update([...declared, ...this.queries.getSupertypeNamesWrittenIn(file), ...bases].join('\n')).digest('hex'),
+    };
+  }
+
+  /**
+   * A digest of what F# names are resolved by that the text of the C# file
+   * `file` says and the graph does not hold: its methods' parameters, what its
+   * types extend, and the conversions they declare. Null when the file is no
+   * longer the one that was indexed.
+   */
+  csharpHeaderDigestOf(file: string): string | null {
+    const indexed = this.queries.getFileByPath(file)?.contentHash;
+    let text: string;
+    try {
+      text = fs.readFileSync(path.join(this.projectRoot, file), 'utf-8');
+    } catch {
+      return null;
+    }
+    if (indexed !== createHash('sha256').update(text).digest('hex')) return null;
+    const declared = this.queries.getNodesByFile(file).filter((n) => CSHARP_HEADER_KINDS.has(n.kind))
+      .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
+    return createHash('sha256').update(csharpHeadersIn(text, declared)).digest('hex');
   }
 
   /** The fingerprint of the workspace map this resolver resolves by (see `workspaceFingerprint`). */
@@ -4335,6 +4424,7 @@ export class ReferenceResolver {
     const found = new Map<string, Node>();
     for (const ns of usings) {
       for (const cand of this.context.getNodesByQualifiedName(`${ns}::${ref.referenceName}`)) {
+        if (cand.language === 'fsharp') continue;
         found.set(cand.id, cand);
       }
     }

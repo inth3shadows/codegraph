@@ -43,7 +43,7 @@ import {
 } from './directory';
 import type { ExtractionOrchestrator, IndexProgress, IndexResult, SyncResult } from './extraction';
 import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLanguage, yieldsSymbols } from './extraction/grammars';
-import type { ReferenceResolver, ResolutionResult } from './resolution';
+import type { DotnetDeclarations, ReferenceResolver, ResolutionResult } from './resolution';
 import { engine } from './lazy-engine';
 import { GraphTraverser, GraphQueryManager } from './graph';
 import type { CallSiteRow } from './graph';
@@ -57,7 +57,7 @@ import { IMPORT_TYPE_RECORDS_KEY } from './extraction/import-type-record';
 import { getCodeGraphDir } from './directory';
 import { deriveProjectNameTokens } from './search/query-utils';
 import ignore from 'ignore';
-import { loadDeprioritizePatterns } from './project-config';
+import { loadDeprioritizePatterns, loadExtensionOverrides } from './project-config';
 import { CodeGraphPackageVersion } from './mcp/version';
 import { extractSegmentSearchWords, segmentLookupVariants, splitIdentifierSegments } from './search/identifier-segments';
 import { createYielder } from './resolution/cooperative-yield';
@@ -152,6 +152,10 @@ const WORKSPACE_METADATA_KEY = 'js_workspace_fingerprint';
 const WORKSPACE_MANIFESTS_METADATA_KEY = 'js_workspace_manifests';
 /** The tsconfig / jsconfig and go.mod files the index was resolved by, with a digest of each (#2977). */
 const MODULE_CONFIG_METADATA_KEY = 'module_config_snapshot';
+/** With a file's path after it: what the file declared before a sync that has not yet re-opened what that decides (see sync's F# re-open). */
+const DOTNET_BEFORE_METADATA_PREFIX = 'dotnet_declared_before:';
+/** With a C# file's path after it, in a project with F#: a digest of what F# is resolved by that only the file's text says (see `csharpHeaderDigestOf`). */
+const CSHARP_HEADERS_METADATA_PREFIX = 'csharp_headers:';
 /** Metadata key: the frameworks (sorted JSON names) the last full index extracted every file with. */
 const FRAMEWORKS_AT_INDEX_KEY = 'frameworks_at_index';
 /**
@@ -941,6 +945,7 @@ export class CodeGraph {
         if (result.success) this.stampWorkspaceFingerprint();
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
+        if (result.success) this.stampAllCsharpHeaders();
         if (result.success) this.stampIndexedFrameworks();
 
         if (result.success && result.filesIndexed > 0) {
@@ -1101,6 +1106,27 @@ export class CodeGraph {
     try {
       this.queries.setMetadata(PHP_WEB_ROOTS_METADATA_KEY, snapshot);
     } catch { /* metadata is advisory */ }
+  }
+
+  /** Record what `file`'s C# headers say, for a later sync to compare against, and return it; undefined for a file of another language. */
+  private stampCsharpHeaders(file: string): string | null | undefined {
+    if (this.queries.getFileByPath(file)?.language !== 'csharp') {
+      this.queries.deleteMetadata(CSHARP_HEADERS_METADATA_PREFIX + file);
+      return undefined;
+    }
+    const digest = this.resolver.csharpHeaderDigestOf(file);
+    // Null for a file edited since it was indexed: the sync that reads the edit knows nothing of what it said before.
+    if (digest === null) this.queries.deleteMetadata(CSHARP_HEADERS_METADATA_PREFIX + file);
+    else this.queries.setMetadata(CSHARP_HEADERS_METADATA_PREFIX + file, digest);
+    return digest;
+  }
+
+  /** The same for every C# file of a project with F#, once a full index has read them. */
+  private stampAllCsharpHeaders(): void {
+    try {
+      if (this.queries.getFilePathsOfLanguage('fsharp').length === 0) return;
+      this.db.transaction(() => { for (const file of this.queries.getFilePathsOfLanguage('csharp')) this.stampCsharpHeaders(file); });
+    } catch { /* a file with none recorded counts as moved */ }
   }
 
   /** Record the module-config files the index was resolved by, for a later sync to compare against (see sync). */
@@ -1340,11 +1366,37 @@ export class CodeGraph {
         // What each changed Crystal file declared before this sync replaced it
         // (see crystalDeclarations, and the re-open below).
         const crystalBefore = new Map<string, string>();
+        // What each changed F# file, and in a project with F# each changed C#
+        // file, declared before this sync replaced it (see the F# re-open below).
+        // Each is written down before the file is replaced and cleared once
+        // the re-open is done, so a sync that ends in between, and finds the
+        // file unchanged when it runs again, still knows what it declared.
+        const dotnetBefore = new Map<string, DotnetDeclarations>();
+        for (const [file, before] of this.queries.getMetadataUnder(DOTNET_BEFORE_METADATA_PREFIX)) dotnetBefore.set(file, JSON.parse(before) as DotnetDeclarations);
+        // A sync that ended early may have resolved against what the file held
+        // then, which is neither what it held before nor what it holds now.
+        const dotnetInterrupted = dotnetBefore.size > 0;
+        const hasFsharp = this.queries.getFilePathsOfLanguage('fsharp').length > 0;
+        const rememberDotnet = (filePath: string, content: string | undefined): void => {
+          if (dotnetBefore.has(filePath)) return;
+          const language = this.queries.getFileByPath(filePath)?.language ?? detectLanguage(filePath, content, loadExtensionOverrides(this.projectRoot), this.projectRoot);
+          if (language === 'csharp' && !hasFsharp) {
+            // Nothing is resolved by it now, and what an index with F# recorded of it would be out of date.
+            this.queries.deleteMetadata(CSHARP_HEADERS_METADATA_PREFIX + filePath);
+            return;
+          }
+          if (language !== 'fsharp' && language !== 'csharp') return;
+          const before = this.resolver.dotnetDeclarationsOf(filePath);
+          if (before.language === 'csharp') before.headers = this.queries.getMetadata(CSHARP_HEADERS_METADATA_PREFIX + filePath);
+          dotnetBefore.set(filePath, before);
+          this.queries.setMetadata(DOTNET_BEFORE_METADATA_PREFIX + filePath, JSON.stringify(before));
+        };
         const result = await this.orchestrator.sync(options.onProgress, options.paths, backpressure,
           (filePath, content) => {
             flowChange.before(filePath);
             if (filePath.endsWith('.cr') && !crystalBefore.has(filePath)) crystalBefore.set(filePath, this.crystalDeclarations(filePath));
             if (this.queries.getFileByPath(filePath)?.language === 'tcl') tclProcsBefore.set(filePath, this.tclProcKeys(filePath));
+            rememberDotnet(filePath, content);
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
             if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
               this.queries.wasSynthesisInput(filePath) ||
@@ -1518,6 +1570,8 @@ export class CodeGraph {
         // the ES-module imports. Cargo manifests and a compile database count
         // too. Looked at on every sync, read only when one's stamp moved.
         // An index stamped by an older engine has no snapshot: record one.
+        // The `.fs` files whose signature this sync saw change (see the F# names below).
+        const fsharpSignatureEdits: string[] = [];
         {
           const tConfig = Date.now();
           const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
@@ -1526,7 +1580,9 @@ export class CodeGraph {
           if (changed.length > 0) {
             this.resolver.resetModuleConfig();
             let reopened = 0;
-            for (const language of moduleConfigLanguages(changed)) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
+            // An F# signature decides only what its own `.fs` shows: that file's names, below.
+            for (const rel of changed) if (/\.fsi$/i.test(rel)) fsharpSignatureEdits.push(rel.slice(0, -1));
+            for (const language of moduleConfigLanguages(changed.filter((rel) => !/\.fsi$/i.test(rel)))) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
             refreshSynthesis = true;
             this.queries.setMetadata('synthesis_pending', '1');
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
@@ -1874,6 +1930,33 @@ export class CodeGraph {
               `[phase-timing] sync-rebind: ${Date.now() - tRebind}ms (${result.definitionDelta.length} changed names, ${rebound} edges and ${reopenedFailed} failed refs re-opened)`
             );
           }
+        }
+
+        // F#: a name is looked up through the modules, attributes, types,
+        // parameters and base types other F# and C# files declare. When what a
+        // changed, added or removed one declares moved, or a signature file
+        // did, re-open every F# resolution for the sweep below, as Tcl and
+        // Crystal do. An edit inside a body re-opens nothing.
+        {
+          const tFsharp = Date.now();
+          // A C# file whose headers the index has not recorded may have declared anything.
+          const headersMoved = new Map([...dotnetBefore].map(([f, before]) =>
+            [f, this.stampCsharpHeaders(f) !== before.headers || (before.language === 'csharp' && before.headers === null)]));
+          const moved = dotnetInterrupted || fsharpSignatureEdits.length > 0 ||
+            [...dotnetBefore].some(([f, before]) => headersMoved.get(f) || this.resolver.dotnetDeclarationsOf(f).digest !== before.digest);
+          if (moved) {
+            this.resolver.clearCaches();
+            const reopened = this.orchestrator.resurrectResolutionEdgesForLanguage('fsharp');
+            if (!refreshSynthesis) {
+              refreshSynthesis = true;
+              this.queries.setMetadata('synthesis_pending', '1');
+            }
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+              console.error(`[phase-timing] sync-fsharp-declarations: ${Date.now() - tFsharp}ms (${reopened} refs re-opened)`);
+            }
+          }
+          // What was re-opened is pending in the database, where any later sync finds it.
+          if (dotnetBefore.size > 0) this.queries.deleteMetadataUnder(DOTNET_BEFORE_METADATA_PREFIX);
         }
 
         // The same for a route whose answer is read from a module: one that

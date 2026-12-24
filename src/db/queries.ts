@@ -566,6 +566,7 @@ export class QueryBuilder {
     getUnresolvedDependentsAfter?: SqliteStatement;
     deleteRefsByRowIdsFull?: SqliteStatement;
     getAllFilePaths?: SqliteStatement;
+    getFilePathsOfLanguage?: SqliteStatement;
     getAllNodeNames?: SqliteStatement;
     getCppIncludeNodes?: SqliteStatement;
     getDominantFile?: SqliteStatement;
@@ -5030,6 +5031,14 @@ export class QueryBuilder {
     }));
   }
 
+  /** The paths of the files indexed as `language`. */
+  getFilePathsOfLanguage(language: Language): string[] {
+    if (!this.stmts.getFilePathsOfLanguage) {
+      this.stmts.getFilePathsOfLanguage = this.db.prepare('SELECT path FROM files WHERE language = ? ORDER BY path');
+    }
+    return (this.stmts.getFilePathsOfLanguage.all(language) as Array<{ path: string }>).map((r) => r.path);
+  }
+
   /**
    * Get all tracked file paths (lightweight — no full FileRecord objects)
    */
@@ -5881,6 +5890,22 @@ export class QueryBuilder {
     return this.loadResolutionEdges(language, [...candidates]);
   }
 
+  /** The types the declarations of `file` are written to extend or implement, resolved or not, as `declaration name` lines in order. */
+  getSupertypeNamesWrittenIn(file: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT n.qualified_name AS type, json_extract(e.metadata, '$.refName') AS base
+           FROM nodes n CROSS JOIN edges e ON e.source = n.id
+          WHERE n.file_path = ? AND e.kind IN ('extends', 'implements')
+          UNION
+         SELECT n.qualified_name, u.reference_name
+           FROM unresolved_refs u CROSS JOIN nodes n ON n.id = u.from_node_id
+          WHERE u.file_path = ? AND u.reference_kind IN ('extends', 'implements')`
+      )
+      .all(file, file) as Array<{ type: string; base: string | null }>;
+    return rows.filter((r) => r.base !== null).map((r) => `${r.type} ${r.base}`).sort();
+  }
+
   /**
    * Resolution edges leaving any node of `files` — the candidates when an
    * importer's bindings may have moved (a Python package's `__init__.py`
@@ -6347,6 +6372,23 @@ export class QueryBuilder {
     this.db.prepare(
       'INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
     ).run(key, value, Date.now());
+  }
+
+  /** The metadata whose key starts with `prefix`, by the rest of the key. */
+  getMetadataUnder(prefix: string): Map<string, string> {
+    const rows = this.db
+      .prepare('SELECT key, value FROM project_metadata WHERE substr(key, 1, ?) = ?')
+      .all(prefix.length, prefix) as Array<{ key: string; value: string }>;
+    return new Map(rows.map((r) => [r.key.slice(prefix.length), r.value]));
+  }
+
+  deleteMetadata(key: string): void {
+    this.db.prepare('DELETE FROM project_metadata WHERE key = ?').run(key);
+  }
+
+  /** Delete the metadata whose key starts with `prefix`. */
+  deleteMetadataUnder(prefix: string): void {
+    this.db.prepare('DELETE FROM project_metadata WHERE substr(key, 1, ?) = ?').run(prefix.length, prefix);
   }
 
   /**

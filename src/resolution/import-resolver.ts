@@ -448,11 +448,11 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
  * (codegraph-kernel/src/resolve/import_path.rs). Bash stays with the
  * TypeScript reference, where the fork implements shell sourcing rules, and
  * so do Crystal, whose two lookups `resolveRelativeImport` tries itself, and
- * Tcl, which the port does not know.
+ * Tcl and F#, which the port does not know.
  * An unknown string also stays there: `EXTENSION_RESOLUTION[language]` can
  * read `Object.prototype` for a name such as `constructor`.
  */
-const IMPORT_PATH_LANGUAGES: ReadonlySet<string> = new Set(LANGUAGES.filter((language) => language !== 'bash' && language !== 'crystal' && language !== 'tcl'));
+const IMPORT_PATH_LANGUAGES: ReadonlySet<string> = new Set(LANGUAGES.filter((language) => language !== 'bash' && language !== 'crystal' && language !== 'tcl' && language !== 'fsharp'));
 
 /**
  * The project file an import specifier written in `fromFile` names, or null:

@@ -15,6 +15,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### New Features
 
 - New `codegraph merge-check <ours> <theirs>` lists what merging two branches would break even when git merges them cleanly, such as one branch calling a function the other renames, or a client requesting a route the other renames, including calls in tests and in Python and other languages without a compiler check; it exits 1 when it finds any, or when git can't merge a file by itself.
+- CodeGraph now indexes **F#** (`.fs`, `.fsx`), so its namespaces, modules, functions, unions, records and classes with their members are searchable, and `codegraph_explore` can trace F# code.
+- A `.fs` file that reads as a GLSL shader or as Forth is left out, so those repositories index as before, and `"extensions": { ".fs": "fsharp" }` in `codegraph.json` treats every `.fs` file as F#.
+- In F#, calls through pipes, operators and qualified names, `inherit`, `interface ... with`, `open` and `#load` now link, so callers, impact and `codegraph_explore` follow F# code across files.
+- In F#, a name now links to what the F# compiler binds it to, following `open`s, the `.fsproj` compile order and `.fsi` signatures, so a same-named function elsewhere no longer draws its calls.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.

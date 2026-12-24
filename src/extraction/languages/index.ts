@@ -37,6 +37,7 @@ import { solidityExtractor } from './solidity';
 import { terraformExtractor } from './terraform';
 import { arktsExtractor } from './arkts';
 import { nixExtractor } from './nix';
+import { fsharpExtractor } from './fsharp';
 import { crystalExtractor } from './crystal';
 import { tclExtractor } from './tcl';
 
@@ -73,6 +74,7 @@ export const EXTRACTORS: Partial<Record<Language, LanguageExtractor>> = {
   terraform: terraformExtractor,
   arkts: arktsExtractor,
   nix: nixExtractor,
+  fsharp: fsharpExtractor,
   crystal: crystalExtractor,
   tcl: tclExtractor,
 };
