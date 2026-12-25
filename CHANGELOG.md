@@ -104,11 +104,21 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
+- Fixed a rare crash on Windows where indexing could stop partway with exit code 0xC0000409 and a `UV_HANDLE_CLOSING` assertion.
+- A CodeGraph server without the shared daemon (`CODEGRAPH_NO_DAEMON=1`) that your agent starts while `codegraph index` is running no longer exits: it says the index is being built, and serves the project as soon as that is done.
+- Fixed `codegraph init` and `codegraph index` failing with "database is locked", and leaving an incomplete or empty index, when your agent started or made a CodeGraph call, or another CodeGraph command checked the project, while the index was being built.
+- Fixed a fault where `codegraph index` or `codegraph init` could fail with "database is locked", and leave an incomplete index, when `codegraph sync` ran at the same time, for example from the git hooks after a commit.
+- `codegraph install`, `install --refresh` and `uninstall` no longer write into a VS Code, JetBrains or opencode config file that has a syntax error, such as a missing brace, where CodeGraph's server could end up in the wrong place: they leave the file as it is and name it, and an install still sets up your other agents and exits with code 1.
+- A VS Code, JetBrains or opencode config that is not a JSON object, such as an empty list, no longer stops `codegraph install` for every agent after it: that agent is skipped and its file named.
+- `codegraph uninstall` could leave an agent's JSON config with a stray comma, so that it no longer parsed, when CodeGraph was the only thing in it and a trailing comma followed; the comma is now removed too.
+- `codegraph install` no longer breaks a VS Code, JetBrains or opencode config that holds a byte order mark and only a comment.
+- `codegraph uninstall` now ends by naming the agents whose config it had to leave as it was, where it said CodeGraph was removed or had not been configured.
+- C and C++ files with Windows (CRLF) line endings no longer lose code below a line that ends in a `//` comment: the `#else` branch of a conditional in C++, and a C function whose return type is written as a macro; re-index such projects to pick it up.
+- Fixed `codegraph init` and `codegraph sync` failing with "EACCES: permission denied" (on Windows, "EPERM: operation not permitted") in a C or C++ project that has a `build`, `out`, `cmake-build-debug` or `cmake-build-release` folder you don't have permission to open.
 - Go: a method call through an embedded field written by its type's name, such as `e.Writer.Flush()` on a struct that embeds `*Writer`, now links the embedded type's method, as the same call through a named field already did (#3724).
 - TypeScript: a type written through an import type, `import("./m").T`, now links module `m`'s `T` however the import type is laid out, such as with a line break or comment right after the `.`, or its `import(` many lines above the name, where before it could link another type of the same name or, for a package outside the project, a project type of that name; and a generated declaration file with many import types on one line no longer indexes in time that grows with the square of the line. Re-index TypeScript projects to pick this up.
 - Python: a class defined inside a function, such as a schema a pytest test declares, is now what that function's own calls reach: creating it no longer links a class of the same name the module imports, and calls to a method it declares, on a local made from it or on a new instance (`MySchema().dump()`), link that method instead of another test's class of the same name (#3723).
 - In JavaScript and JSX, a template string with a `\u` or `\x` that has no hex digits after it, like LaTeX in ``String.raw`\usepackage{x}` ``, now parses, as it already did in TypeScript. Before, the file had a parse error there and the template's tag, such as `String.raw`, was not recorded as a call. Re-index JavaScript projects after upgrading.
-
 
 ## [1.6.7] - 2026-11-30
 
