@@ -39,6 +39,11 @@
 >   [known limits](docs/grammars/tree-sitter-haskell.md) list the rest (upstream
 >   [#3767](https://github.com/colbymchenry/codegraph/pull/3767) by beefyhalo, with the
 >   resolution redone on the fork).
+> - **An overloaded call no longer links to a version its arguments don't fit.** In C#, Kotlin, Scala,
+>   VB.NET and Solidity, when several overloads take that many arguments, the call links none of them
+>   instead of the wrong one, and a Kotlin trailing lambda counts as an argument (upstream
+>   [#3132](https://github.com/colbymchenry/codegraph/pull/3132) by maxmilian, with a fork fix for
+>   Kotlin type arguments that nest, such as `parse<List<String>>("a")`).
 > - **A member a CommonJS module doesn't export links nowhere.** `utils.missing()` on a
 >   `require('./utils')` that has no `missing` no longer links to an unrelated class's method of
 >   that name, while a module whose `module.exports` is an instance or class keeps its members
