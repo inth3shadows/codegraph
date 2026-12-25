@@ -19,6 +19,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `.fs` file that reads as a GLSL shader or as Forth is left out, so those repositories index as before, and `"extensions": { ".fs": "fsharp" }` in `codegraph.json` treats every `.fs` file as F#.
 - In F#, calls through pipes, operators and qualified names, `inherit`, `interface ... with`, `open` and `#load` now link, so callers, impact and `codegraph_explore` follow F# code across files.
 - In F#, a name now links to what the F# compiler binds it to, following `open`s, the `.fsproj` compile order and `.fsi` signatures, so a same-named function elsewhere no longer draws its calls.
+- `codegraph node` on a class, interface or other type now names what it extends and implements, and what extends or implements it, each with its file and line. (#1328)
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.
