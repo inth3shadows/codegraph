@@ -33,6 +33,12 @@
 >   [known limits](docs/grammars/tree-sitter-fsharp.md) say where. F# code links to C#, but not yet
 >   C# to F# (upstream [#3346](https://github.com/colbymchenry/codegraph/pull/3346) by
 >   somewhat-useful, with the resolution redone on the fork).
+> - **Haskell (`.hs`) is indexed.** A call links to the definition Haskell's scope rules pick, through
+>   local names, import lists and export lists, checked against GHC; a name the source leaves in
+>   doubt gets no edge. Code under `#if` can still link to the branch that isn't compiled; the
+>   [known limits](docs/grammars/tree-sitter-haskell.md) list the rest (upstream
+>   [#3767](https://github.com/colbymchenry/codegraph/pull/3767) by beefyhalo, with the
+>   resolution redone on the fork).
 > - **A member a CommonJS module doesn't export links nowhere.** `utils.missing()` on a
 >   `require('./utils')` that has no `missing` no longer links to an unrelated class's method of
 >   that name, while a module whose `module.exports` is an instance or class keeps its members
