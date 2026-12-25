@@ -88,10 +88,15 @@ function staticShellWord(node: SyntaxNode, source: string): string | null {
 /**
  * Shell text reduced to what tells the script-directory idioms apart: no
  * quotes, no `--` end-of-options markers, no output redirects to /dev/null,
- * no whitespace.
+ * no whitespace, and a `;` where a line ends a command.
  */
 function compactExpression(text: string): string {
   return text
+    // Commands on lines of their own read as `;` between them: `$(\n  cd "…"\n  pwd\n)`.
+    .replace(/\s*\n\s*/g, ';')
+    .replace(/;(?:\s*;)+/g, ';')
+    .replace(/(&&|\|\||\||\$\();/g, '$1')
+    .replace(/;\)/g, ')')
     .replace(/"/g, '')
     .replace(/(^|\s)--(?=\s)/g, '$1')
     .replace(/\s*(?:[12]|&)?>>?\s*\/dev\/null/g, '')
@@ -136,12 +141,17 @@ function topLevelValueAt(name: string, use: SyntaxNode, ctx: ExtractorContext): 
     if (root.type === 'function_definition') inFunction = true;
     root = root.parent;
   }
-  if (inFunction && (assignmentCounts(root, ctx).get(name) ?? 0) > 1) return null;
-  let last: SyntaxNode | null = null;
-  for (const assignment of root.descendantsOfType('variable_assignment', root.startPosition, use.startPosition)) {
-    if (!assignment || assignment.startIndex >= use.startIndex) continue;
-    if (assignmentName(assignment, ctx.source) === name) last = assignment;
+  const assignments = assignmentsByName(root, ctx).get(name);
+  if (!assignments || (inFunction && assignments.length > 1)) return null;
+  // The last one that starts before `use`; they are in source order.
+  let lo = 0;
+  let hi = assignments.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (assignments[mid]!.startIndex < use.startIndex) lo = mid + 1;
+    else hi = mid;
   }
+  const last = assignments[lo - 1];
   if (!last) return null;
   const statement = last.parent?.type === 'declaration_command' ? last.parent : last;
   if (statement.parent?.type !== 'program') return null;
@@ -151,19 +161,22 @@ function topLevelValueAt(name: string, use: SyntaxNode, ctx: ExtractorContext): 
 }
 
 // Keyed by the tree: web-tree-sitter hands out a new object for each walk to a node.
-const ASSIGNMENT_COUNTS = new WeakMap<object, Map<string, number>>();
+const ASSIGNMENTS = new WeakMap<object, Map<string, SyntaxNode[]>>();
 
-/** How many times the file assigns each name, anywhere in it; read once per file. */
-function assignmentCounts(root: SyntaxNode, ctx: ExtractorContext): Map<string, number> {
-  let counts = ASSIGNMENT_COUNTS.get(root.tree);
-  if (counts) return counts;
-  counts = new Map();
+/** The file's assignments to each name, anywhere in it, in source order; read once per file. */
+function assignmentsByName(root: SyntaxNode, ctx: ExtractorContext): Map<string, SyntaxNode[]> {
+  let byName = ASSIGNMENTS.get(root.tree);
+  if (byName) return byName;
+  byName = new Map();
   for (const assignment of root.descendantsOfType('variable_assignment')) {
     const name = assignment && assignmentName(assignment, ctx.source);
-    if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+    if (!name) continue;
+    const list = byName.get(name);
+    if (list) list.push(assignment);
+    else byName.set(name, [assignment]);
   }
-  ASSIGNMENT_COUNTS.set(root.tree, counts);
-  return counts;
+  ASSIGNMENTS.set(root.tree, byName);
+  return byName;
 }
 
 /** A script-directory expression, read directly or through a variable. */
