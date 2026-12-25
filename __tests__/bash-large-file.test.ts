@@ -65,6 +65,7 @@ describe('the script directory spelled over lines', () => {
     ['`cd …;` then pwd', `"$(cd ${D};\n  pwd)"`],
     ['`cd … &&` then pwd', `"$(cd ${D} &&\n  pwd -P\n)"`],
     ['all on a line inside', `"$(\n  cd ${D} && pwd\n)"`],
+    ['blank lines between them', `"$(\n\n  cd ${D}  \n\n \n  pwd\n\n)"`],
     ['cd with its output dropped', `"$(\n  cd ${D} >/dev/null 2>&1\n  pwd\n)"`],
   ])('%s', (_name, value) => {
     expect(filesOf(`DIR=${value}\nsource "$DIR/lib.sh"\n`).files).toContain('bin/lib.sh');
@@ -74,6 +75,12 @@ describe('the script directory spelled over lines', () => {
     ['another command between them', `"$(\n  cd ${D}\n  cd ..\n  pwd\n)"`],
     ['a command that prints first', `"$(\n  echo x\n  cd ${D}\n  pwd\n)"`],
     ['cd in the background', `"$(\n  cd ${D} &\n  pwd\n)"`],
+    ['a line break inside a quoted argument', `"$(cd ${D} "\npwd")"`],
+    ['a line break as an argument', `"$(cd ${D} "\n" pwd)"`],
+    ['a `;;` between them', `"$(cd ${D} ;; pwd)"`],
+    ['a `; ;` between them', `"$(cd ${D} ; ; pwd)"`],
+    ['a `;;` that ends a line', `"$(cd ${D} ;;\n  pwd)"`],
+    ['a `&& ;` between them', `"$(cd ${D} && ; pwd)"`],
   ])('not %s', (_name, value) => {
     expect(filesOf(`DIR=${value}\nsource "$DIR/lib.sh"\n`).files.filter((f) => f.includes('lib.sh'))).toEqual([]);
   });

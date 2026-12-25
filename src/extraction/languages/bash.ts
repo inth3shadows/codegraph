@@ -86,16 +86,40 @@ function staticShellWord(node: SyntaxNode, source: string): string | null {
 }
 
 /**
+ * Whether a line break in shell text falls inside double quotes, where it is
+ * part of a word and ends no command. `$(…)` starts afresh inside quotes, so
+ * the breaks in `"$(\n  cd "…"\n  pwd\n)"` are not quoted.
+ */
+function hasQuotedLineBreak(text: string): boolean {
+  const outer: boolean[] = [];
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') i++;
+    else if (c === '"') quoted = !quoted;
+    else if (c === '\n' && quoted) return true;
+    else if (c === '(' && (!quoted || text[i - 1] === '$')) {
+      outer.push(quoted);
+      quoted = false;
+    } else if (c === ')' && !quoted) quoted = outer.pop() ?? false;
+  }
+  return false;
+}
+
+/**
  * Shell text reduced to what tells the script-directory idioms apart: no
  * quotes, no `--` end-of-options markers, no output redirects to /dev/null,
- * no whitespace, and a `;` where a line ends a command.
+ * no whitespace, and a `;` where a line ends a command. Empty for text with a
+ * line break inside quotes, which none of the idioms has.
  */
 function compactExpression(text: string): string {
+  if (text.includes('\n') && hasQuotedLineBreak(text)) return '';
   return text
+    .replace(/[^\S\n]+/g, ' ')
     // Commands on lines of their own read as `;` between them: `$(\n  cd "…"\n  pwd\n)`.
-    .replace(/\s*\n\s*/g, ';')
-    .replace(/;(?:\s*;)+/g, ';')
-    .replace(/(&&|\|\||\||\$\();/g, '$1')
+    // Only a `;` the line break itself follows is that same one: `;;` stays an error.
+    .replace(/(&&|\|\||\||\$\() ?\n\s*/g, '$1')
+    .replace(/ ?;? ?\n\s*/g, ';')
     .replace(/;\)/g, ')')
     .replace(/"/g, '')
     .replace(/(^|\s)--(?=\s)/g, '$1')
