@@ -98,6 +98,10 @@
 > - **A Python class a function declares is what that function's calls reach.** `UserSchema()` in a
 >   test that declares `class UserSchema` builds that class, not the module's import, and a method it
 >   declares links the right test's class (fork fix for upstream #3723, PR #3805).
+> - **A Python import from a folder the file adds to `sys.path` links its module.** After
+>   `sys.path.insert(0, str(Path(__file__).parent / "scripts"))`, `import report as rp` finds
+>   `scripts/report.py` and `rp.load()` links to it; re-index Python projects that do this (fork fix
+>   for upstream #3855, PR #3895).
 > - **A Java `new Outer.Inner(...)` builds Outer's Inner.** It now links the `Inner` that `Outer`
 >   declares, not another class named `Inner` in the package, an import or another
 >   type (fork fix for upstream #3722, PR #3806).
