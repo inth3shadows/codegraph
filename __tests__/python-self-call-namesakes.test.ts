@@ -194,16 +194,18 @@ describe('a Python self.m() call among many namesakes (#3638)', () => {
   }, 60_000);
 });
 
-/** What upstream `f580bd44` (before the fix) links for the second test's project. */
+/** What upstream `f580bd44` (before the fix) links for the second test's project, and the two `super().init()` calls #3218 links. */
 const KEPT_SHAPES: string[] = [
   'Chained::run -> Own::init (b.py:2) 0.85',
   'Cls::make -> Cls::init (a.py:33) 0.9',
   'Inner::run::f -> Inner::init (a.py:40) 0.9',
   'Outer::Nested::go -> Outer::init (a.py:54) 0.4',
   'Over::run -> Over::init (a.py:26) 0.4',
+  'Own::both -> Base::init (a.py:4) 0.95',
   'Own::both -> Own::init (a.py:12) 0.9',
   'Own::run -> Own::init (a.py:12) 0.9',
   'Own::run -> Own::init (b.py:2) 0.9',
+  'Own::sup -> Base::init (a.py:4) 0.95',
   'Sub::run -> Base::init (a.py:4) 0.9',
   'free -> init (a.py:65) 0.4',
   'init::run -> init::init (a.py:48) 0.4',

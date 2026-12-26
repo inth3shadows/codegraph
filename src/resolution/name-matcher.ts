@@ -1149,6 +1149,29 @@ function pythonClassBodyBinds(name: string, ref: UnresolvedRef, innermost: Node,
 }
 
 /**
+ * Whether a class's own body gives `name` a value in some way other than a
+ * `def`: `run = helper`, an import, a nested class. An annotation alone
+ * (`run: Handler`) gives it none. A binding that can't be read as anything
+ * else counts. Kept per class and name.
+ */
+export function pythonClassAssigns(cls: Node, name: string, context: ResolutionContext): boolean {
+  return pythonNameScan(context, `classassigns\0${cls.id}\0${name}`, () => {
+    if (nodesNamed(context, cls.filePath, name).some((n) => n.name === name && n.kind !== 'method' && n.kind !== 'import' &&
+        n.qualifiedName === `${cls.qualifiedName}::${name}`)) return true;
+    const lines = pythonMemberLines(cls.filePath, context);
+    const statements = pythonStatementStarts(cls.filePath, context);
+    return pythonOwnLines(cls, cls.filePath, context).some((i) => i >= cls.startLine &&
+      pythonLineBindings(lines, i, statements, name).some((b) => b.kind !== 'assign' || b.value !== ''));
+  });
+}
+
+/** Whether a Python file star-imports a module, which can bind any name. Read once per file. */
+export function pythonStarImports(filePath: string, context: ResolutionContext): boolean {
+  return pythonNameScan(context, `starimports\0${filePath}`, () =>
+    pythonMemberLines(filePath, context).some((line) => /^\s*from\s+[\w.]+\s+import[\s(]*\*/.test(line)));
+}
+
+/**
  * The Python classes of `filePath` named `name` that are declared below its
  * top level (in a function or another class), from one map per file, so no
  * reference looks the file's nodes up itself. Undefined when there are none.
