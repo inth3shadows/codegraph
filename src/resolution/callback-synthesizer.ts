@@ -5511,9 +5511,11 @@ export async function synthesizeCallbackEdges(
   // Null/omitted → the sequential path, byte-identical to the pool path.
   // `beforePasses` gets the edges inserted ahead of the passes, for a pool whose
   // workers can't read them: a sync's, which stay in its SynthesisStage.
+  // `beforeRetries` runs when a pass failed on a worker, before it runs here.
   pool?: {
     runSynthPass(name: string): Promise<{ edges: Edge[]; ms: number }>;
     beforePasses?(edges: Edge[]): Promise<void>;
+    beforeRetries?(): Promise<void>;
     readonly size?: number;
   } | null,
   // WAL-valve writer backstop (WalCheckpointValve.backpressure), called at
@@ -5644,7 +5646,7 @@ export async function synthesizeCallbackEdges(
     else markPass(SYNTH_PASSES[i]!.name, 0);
   }
 
-  const graphNodes = queries.getNodeAndEdgeCount().nodes;
+  const graphNodes = queries.getNodeCount();
 
   // Files whose text could feed a pass (inputs that produce NO edges included,
   // e.g. an over-cap channel: deleting one may make the full pass viable). It
@@ -5673,6 +5675,7 @@ export async function synthesizeCallbackEdges(
 
   if (pool && gatedIn.length > 1) {
     await pool.beforePasses?.([...goMethodContains, ...goImpl]);
+    const retry: number[] = [];
     const runPooled = async (i: number): Promise<void> => {
       const pass = SYNTH_PASSES[i]!;
       try {
@@ -5690,8 +5693,8 @@ export async function synthesizeCallbackEdges(
           return;
         }
         // Worker-side failure (crash, OOM, unknown pass after a version
-        // mismatch): retry this one pass on the main thread.
-        await runPassOnMain(i);
+        // mismatch): retried on the main thread below.
+        retry.push(i);
       }
     };
     // One pass per worker at a time, heaviest first. Handing every pass out
@@ -5713,6 +5716,11 @@ export async function synthesizeCallbackEdges(
     whilePoolBusy?.();
     inputs = await collectInputs();
     await fanOut;
+    // One at a time, as without a pool, and only now: a dead worker fails every
+    // pass in flight at once, and several whole-graph passes together on this
+    // heap could end the process that one of them does not.
+    if (retry.length > 0) await pool.beforeRetries?.();
+    for (const i of retry.sort((a, b) => a - b)) await runPassOnMain(i);
   } else {
     for (const i of gatedIn) {
       await runPassOnMain(i);

@@ -30,9 +30,23 @@ const FILES: Record<string, string> = {
 const SCRIPT = `
 const fs = require('fs');
 const [dist, sabotage] = process.argv.slice(1);
+if (process.env.THREAD_LIMIT) {
+  const threads = require('worker_threads');
+  const Worker = threads.Worker;
+  let started = 0;
+  threads.Worker = class extends Worker {
+    constructor(file, ...rest) {
+      if (String(file).endsWith('resolver-worker.js') && ++started > 1) throw new Error('no more threads');
+      super(file, ...rest);
+    }
+  };
+}
 const { CodeGraph } = require(dist + '/index.js');
 const { ResolverPool } = require(dist + '/resolution/resolver-pool.js');
 const { SynthesisStage } = require(dist + '/db/synthesis-stage.js');
+const { SYNTH_PASSES } = require(dist + '/resolution/callback-synthesizer.js');
+const { ReferenceResolver } = require(dist + '/resolution/index.js');
+const { QueryBuilder } = require(dist + '/db/queries.js');
 const { DatabaseSync } = require('node:sqlite');
 const log = [];
 const tryCreate = ResolverPool.tryCreate.bind(ResolverPool);
@@ -49,6 +63,25 @@ ResolverPool.tryCreate = (...args) => {
 };
 const publish = SynthesisStage.prototype.publish;
 SynthesisStage.prototype.publish = function (...args) { log.push('publish'); return publish.apply(this, args); };
+// Passes run on this thread: whether any did, and how many at once.
+let running = 0, together = 0;
+for (const pass of SYNTH_PASSES) {
+  const run = pass.run;
+  pass.run = async (...args) => {
+    if (log.at(-1) !== 'main') log.push('main');
+    together = Math.max(together, ++running);
+    await new Promise((resolve) => setImmediate(resolve));
+    try { return await run(...args); } finally { running--; }
+  };
+}
+let refreshing = false, countedEdges = false;
+const refresh = ReferenceResolver.prototype.refreshSynthesis;
+ReferenceResolver.prototype.refreshSynthesis = async function (...args) {
+  refreshing = true;
+  try { return await refresh.apply(this, args); } finally { refreshing = false; }
+};
+const countBoth = QueryBuilder.prototype.getNodeAndEdgeCount;
+QueryBuilder.prototype.getNodeAndEdgeCount = function () { countedEdges ||= refreshing; return countBoth.call(this); };
 (async () => {
   const graph = await CodeGraph.open(process.cwd());
   fs.writeFileSync('web/bus.ts', fs.readFileSync('web/bus.ts', 'utf8').replace("bus.on('sent', onSent);\\n", ''));
@@ -56,16 +89,23 @@ SynthesisStage.prototype.publish = function (...args) { log.push('publish'); ret
   const started = Date.now();
   await graph.sync();
   const ms = Date.now() - started;
+  const again = [];
+  if (process.env.SYNC_TWICE) {
+    const first = log.length;
+    fs.appendFileSync('web/bus.ts', "export function onLate() {}\\nbus.on('paid', onLate);\\n");
+    await graph.sync();
+    again.push(...log.splice(first));
+  }
   graph.close();
   const db = new DatabaseSync('.codegraph/codegraph.db');
   const edges = db.prepare("select s.qualified_name || ' ' || e.kind || ' ' || t.qualified_name || ' ' || coalesce(e.line, '') || ' ' || coalesce(e.metadata, '') as edge from edges e join nodes s on s.id = e.source join nodes t on t.id = e.target order by 1").all().map((r) => r.edge);
   const pending = db.prepare("select value from project_metadata where key = 'synthesis_pending'").get()?.value;
-  process.stdout.write(JSON.stringify({ log, edges, pending, ms }));
+  process.stdout.write(JSON.stringify({ log, edges, pending, ms, again, together, countedEdges }));
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
 `;
 
-interface Run { log: string[]; edges: string[]; pending: string; ms: number }
+interface Run { log: string[]; edges: string[]; pending: string; ms: number; again: string[]; together: number; countedEdges: boolean }
 
 describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on workers', () => {
   let root: string;
@@ -102,7 +142,8 @@ describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on wor
 
   it('gives the edges the main thread gives, and has ended the workers before it stores them', () => {
     const alone = sync({});
-    expect(alone.log).toEqual(['publish']);
+    expect(alone.log).toEqual(['main', 'publish']);
+    expect(alone.countedEdges).toBe(false);
     // What each half of the overlay is for: Go dispatch needs the unstored edges, and must not read the stored ones.
     expect(alone.edges.some((e) => /^Store::Load calls Disk::Load .*interface-impl/.test(e))).toBe(true);
     expect(alone.edges.some((e) => /^Store::Save calls Tape::Save /.test(e))).toBe(false);
@@ -113,6 +154,23 @@ describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on wor
     expect(pooled.log).toEqual(['pool', 'pass', 'exit', 'exit', 'publish']);
     expect(pooled.edges).toEqual(alone.edges);
     expect(pooled.pending).toBe('0');
+    expect(pooled.countedEdges).toBe(false);
+  }, 60_000);
+
+  it('goes on with passes that are slow, as long as one finishes in time', () => {
+    const slow = "for (const { worker: w } of pool.workers) { const post = w.postMessage.bind(w); w.postMessage = (m) => m.type === 'synth' ? void setTimeout(() => post(m), 200) : post(m); } const later = setTimeout; globalThis.setTimeout = (fn, ms) => later(fn, ms === 600000 ? 2000 : ms);";
+    const pooled = sync(onWorkers, slow);
+    expect(pooled.ms).toBeGreaterThan(2500);
+    expect(pooled.log).toEqual(['pool', 'pass', 'exit', 'exit', 'publish']);
+  }, 60_000);
+
+  it('starts workers for each sync, but no more once they failed', () => {
+    expect(sync({ ...onWorkers, SYNC_TWICE: '1' }).again).toEqual(['pool', 'pass', 'exit', 'exit', 'publish']);
+    const dies = "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => m.type === 'synth' ? void w.terminate() : post(m);";
+    const failed = sync({ ...onWorkers, SYNC_TWICE: '1' }, dies);
+    expect(failed.log[0]).toBe('pool');
+    expect(failed.again).toEqual(['main', 'publish']);
+    expect(failed.edges.some((e) => /^pay calls onLate /.test(e))).toBe(true);
   }, 60_000);
 
   // [what goes wrong, how]
@@ -130,14 +188,24 @@ describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on wor
     expect(pooled.log.filter((e) => e === 'exit')).toHaveLength(2);
     expect(pooled.edges).toEqual(sync({}).edges);
     expect(pooled.pending).toBe('0');
+    // Here one pass at a time, once the workers' memory is free.
+    expect(pooled.together).toBe(1);
+    expect(pooled.log.slice(-4)).toEqual(['exit', 'exit', 'main', 'publish']);
     // A worker already gone is not waited for (5 s).
     expect(pooled.ms).toBeLessThan(5000);
   }, 60_000);
 
+  it('ends the workers it started when the system refuses another', () => {
+    const pooled = sync({ ...onWorkers, THREAD_LIMIT: '1', SYNC_TWICE: '1' });
+    expect(pooled.log).toEqual(['pool', 'exit', 'main', 'publish']);
+    expect(pooled.again).toEqual(['main', 'publish']);
+    expect(pooled.pending).toBe('0');
+  }, 60_000);
+
   it('starts no worker when the project is small or workers are turned off', () => {
-    expect(sync({ CODEGRAPH_SYNC_POOL_MIN_NODES: '' }).log).toEqual(['publish']);
-    expect(sync({ ...onWorkers, CODEGRAPH_RESOLVE_WORKERS: '0' }).log).toEqual(['publish']);
-    expect(sync({ ...onWorkers, CODEGRAPH_NO_PARALLEL_RESOLVE: '1' }).log).toEqual(['publish']);
+    expect(sync({ CODEGRAPH_SYNC_POOL_MIN_NODES: '' }).log).toEqual(['main', 'publish']);
+    expect(sync({ ...onWorkers, CODEGRAPH_RESOLVE_WORKERS: '0' }).log).toEqual(['main', 'publish']);
+    expect(sync({ ...onWorkers, CODEGRAPH_NO_PARALLEL_RESOLVE: '1' }).log).toEqual(['main', 'publish']);
   }, 60_000);
 });
 

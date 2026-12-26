@@ -142,7 +142,7 @@ export function resolveWorkersWorthStarting(projectedMs: number): number {
  */
 export const POOL_START_WAIT_MS = 30_000;
 
-/** Longest a sync's synthesis passes may take on workers before they are run on the main thread instead. */
+/** Longest a sync waits for the next of its synthesis passes to finish on a worker before it runs the rest itself. */
 export const STAGED_PASSES_LIMIT_MS = 600_000;
 
 /** Waits for a pool's start to settle, however it goes, for at most POOL_START_WAIT_MS. */
@@ -271,7 +271,18 @@ export class ResolverPool {
 
   private constructor(workerScript: string, dbPath: string, projectRoot: string, size: number, frameworks?: readonly string[]) {
     for (let i = 0; i < size; i++) {
-      const worker = new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } });
+      let worker: Worker;
+      try {
+        worker = new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } });
+      } catch (err) {
+        // The system refuses another thread. With none started there is no
+        // pool; otherwise it is one that failed to start, which its owner
+        // destroys: thrown away here, the workers started so far would keep the
+        // database and the process open.
+        if (i === 0) throw err;
+        this.fail(err instanceof Error ? err : new Error(String(err)));
+        break;
+      }
       const started = workerStarted(worker);
       let readyResolve!: () => void;
       let readyReject!: (e: Error) => void;
@@ -302,6 +313,7 @@ export class ResolverPool {
           pw.busy--;
           const waiter = this.synthWaiters.get(msg.id);
           this.synthWaiters.delete(msg.id);
+          this.stagedDeadline?.refresh();
           waiter?.resolve({ edges: msg.edges ?? [], ms: msg.ms ?? 0 });
         } else if (msg.type === 'recycled' && msg.id !== undefined) {
           const waiter = this.recycleWaiters.get(msg.id);
@@ -364,6 +376,11 @@ export class ResolverPool {
   /** Number of workers — how many passes the synthesis fan-out keeps in flight. */
   get size(): number {
     return this.workers.length;
+  }
+
+  /** Whether a worker is gone or stuck, and nothing more will run on this pool. */
+  get hasFailed(): boolean {
+    return this.failed !== null;
   }
 
   /** Whether this batch is worth fanning out. */
@@ -436,9 +453,9 @@ export class ResolverPool {
    * Have every worker read the edges as a sync's SynthesisStage has them (see
    * `createSynthesisOverlay`), `edges` being what the stage holds so far. Never
    * rejects: a worker that can't, or doesn't answer, fails the pool, and each
-   * pass is then retried on the main thread. So is one still running after
-   * STAGED_PASSES_LIMIT_MS: a pass that hangs in a worker is out of the
-   * liveness watchdog's sight, and would hold the sync's locks for good.
+   * pass is then retried on the main thread. So are the passes left when none
+   * has finished for STAGED_PASSES_LIMIT_MS: one that hangs in a worker is out
+   * of the liveness watchdog's sight, and would hold the sync's locks for good.
    */
   async stage(edges: Edge[]): Promise<void> {
     if (this.failed) return;
@@ -454,7 +471,7 @@ export class ResolverPool {
         this.stageWaiters.set(id, { resolve, reject });
         pw.worker.postMessage({ type: 'stage', id, edges });
       })));
-      this.stagedDeadline = limit(STAGED_PASSES_LIMIT_MS, 'did not finish the synthesis passes in time');
+      this.stagedDeadline = limit(STAGED_PASSES_LIMIT_MS, 'finished no synthesis pass in time');
     } catch {
       /* the pool has failed; runSynthPass says so */
     } finally {
@@ -507,6 +524,7 @@ export class ResolverPool {
    */
   async destroy(closeTimeoutMs = CLOSE_TIMEOUT_MS): Promise<void> {
     clearTimeout(this.stagedDeadline);
+    this.stagedDeadline = undefined; // a late result would start it again
     await Promise.all(
       this.workers.map(
         (pw) =>

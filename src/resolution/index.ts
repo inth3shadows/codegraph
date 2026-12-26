@@ -3658,6 +3658,9 @@ export class ReferenceResolver {
     return changed;
   }
 
+  /** Set when a sync's workers fail, for as long as this resolver lives: a machine where they can't run would pay for it on every edit. */
+  private syncWorkersFailed = false;
+
   /** Replace synthesis only after every base-resolution pass has finished. */
   async refreshSynthesis(
     dbPath: string,
@@ -3670,17 +3673,26 @@ export class ReferenceResolver {
     let pool: ResolverPool | null = null;
     try {
       fresh = new ReferenceResolver(this.projectRoot, stage.queries);
-      if (syncPassesWorthWorkers(stage.queries.getNodeAndEdgeCount().nodes)) {
+      if (!this.syncWorkersFailed && syncPassesWorthWorkers(stage.queries.getNodeCount())) {
         pool = ResolverPool.tryCreate(dbPath, this.projectRoot, this.getDetectedFrameworks());
       }
-      let ready = false;
-      if (pool) await poolStartSettled(pool.ready().then(() => { ready = true; }));
-      const workers = pool && ready ? pool : null;
+      if (pool) {
+        let ready = false;
+        await poolStartSettled(pool.ready().then(() => { ready = true; }));
+        if (!ready) {
+          this.syncWorkersFailed = true;
+          await pool.destroy();
+          pool = null;
+        }
+      }
+      const workers = pool;
       const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, workers && {
         size: workers.size,
         runSynthPass: (name) => workers.runSynthPass(name),
         beforePasses: (edges) => workers.stage(edges),
+        beforeRetries: () => workers.destroy(),
       }, backpressure);
+      if (pool?.hasFailed) this.syncWorkersFailed = true;
       // Gone before the edges are replaced: a reader would hold up the WAL.
       await pool?.destroy();
       pool = null;
