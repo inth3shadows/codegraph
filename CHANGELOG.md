@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- In Python, a call through `super()`, like `super().__init__()` or `super().save()`, now links to the method it runs, following the class's bases in Python's own order, so a base class shows the subclasses that call it, and a call that reaches a base from outside the project first stays unlinked.
 - When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.
 - If the session updating the index closes, another session on the same project can take over automatic updates.
 - Agent sessions that ask their first question at the same time no longer get a writer lock error when the shared background server is unavailable.
