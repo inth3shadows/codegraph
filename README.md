@@ -2,12 +2,28 @@
 > **This is a personal fork of [colbymchenry/codegraph](https://github.com/colbymchenry/codegraph).**
 > It exists to carry fixes for bugs that put wrong edges in the graph, found while using CodeGraph
 > as the ground truth for other tools. Wrong edges are worse than missing ones: a
-> fabricated call makes every tool built on the graph confidently wrong. The fixes it carries now:
+> fabricated call makes every tool built on the graph confidently wrong.
 >
-> - **Claude Code gets all of CodeGraph's guidance.** Claude Code cuts an MCP server's
->   instructions at 4,096 characters, so the rules for stale-index warnings and unindexed
->   projects never reached the agent; the guidance now fits, with those rules first
->   (upstream [#1529](https://github.com/colbymchenry/codegraph/pull/1529) by zyrill).
+> **How it differs from upstream** (checked 2026-12-26, when the fork held upstream `main` up to
+> [`7e146f14`](https://github.com/colbymchenry/codegraph/commit/7e146f14258673120bc8bbe4c52489c9c3fbb6c3), just after 1.6.7)
+>
+> | | Upstream | This fork |
+> |---|---|---|
+> | Languages | the list upstream documents | the same, plus Bash, Crystal, F#, Haskell and Tcl |
+> | Commands | the standard set | the same, plus `codegraph merge-check` |
+> | A call it can't place for sure | sometimes linked to a likely match | left without a link in more cases, so some links upstream shows are missing here on purpose |
+> | TypeScript and TSX parser | tree-sitter-typescript with small patches | [our own fork of it](https://github.com/inth3shadows/tree-sitter-typescript), checked against tsc |
+> | Index format | extraction version 31 | extraction version 37: `codegraph status` recommends a re-index of a project upstream indexed |
+> | Install | npm, or the install script | build from source; npm and the install script give you upstream's build |
+>
+> Everything else works as it does upstream, and upstream's `main` is merged in regularly. Each entry
+> below names the upstream issue or pull request it belongs to, where there is one. Unless the entry
+> says otherwise, that pull request is still open upstream.
+>
+> **What it carries**
+>
+> **Languages**
+>
 > - **Bash and shell scripts are indexed.** `.sh`, `.bash`, `.bats` and shebang scripts get their
 >   functions, variables and `source` edges, and a call links only to a function the shell would
 >   run there: one the script defines or sources, the last definition read winning, never a
@@ -39,6 +55,9 @@
 >   [known limits](docs/grammars/tree-sitter-haskell.md) list the rest (upstream
 >   [#3767](https://github.com/colbymchenry/codegraph/pull/3767) by beefyhalo, with the
 >   resolution redone on the fork).
+>
+> **Links that would be wrong or missing**
+>
 > - **An overloaded call no longer links to a version its arguments don't fit.** In C#, Kotlin, Scala,
 >   VB.NET and Solidity, when several overloads take that many arguments, the call links none of them
 >   instead of the wrong one, and a Kotlin trailing lambda counts as an argument (upstream
@@ -62,11 +81,6 @@
 > - **A member call on an imported const has the member's type.** `const parent = client.create()`
 >   with `client` a typed const imported from another file now takes the type `create` returns, so
 >   `parent.extend()` links the right method (fork fix for upstream #3572, PR #3616).
-> - **`this.m()` across many classes indexes in linear time.** A project where many classes declare
->   a method of the same name and call it through `this` no longer indexes in time that grows with the
->   square of the class count; the graph is unchanged (fork fix for upstream #3631, PR #3633).
-> - **Python `self.m()` across many classes indexes in linear time.** The same fix for Python's `self`
->   and `cls` calls, and for its `@overload` check (fork fix for upstream #3638, PR #3640).
 > - **A Python call through a parameter or local is not the imported function of that name.** `def run(helper): helper()`
 >   no longer links to the file's imported `helper`; `helper=helper` defaults still do (fork fix for upstream #3649; upstream PR #3652).
 > - **A Java call only a superclass's overload fits links that method.** `doc.text()` on a class
@@ -78,10 +92,6 @@
 > - **A static factory's result is the type its class nests.** In Java, `Option.builder("a").get()` now links
 >   `Option.Builder.get`, the type `Option` nests under the name its factory returns, instead of another class's
 >   nested `Builder` (fork fix for upstream #3729, PR #3746).
-> - **A long chain of calls no longer makes the index huge.** Each call in a chain was stored with the
->   text of the whole chain before it, so Drupal core ran out of memory; past 1,000 characters and 32
->   steps it is now stored with only its last steps. Re-index a project with such chains to shrink its
->   index (fork fix for upstream #3797, PR #3799).
 > - **A Go call through an embedded field named by its type links its method.** `e.Writer.Flush()` on
 >   a struct that embeds `*Writer` now links `Writer.Flush`, as the same call through a named field
 >   already did (fork fix for upstream #3724, PR #3804).
@@ -94,8 +104,6 @@
 > - **A `using` declaration is read like a `const`.** `using h = open(); h.close()` links the
 >   method of `h`'s type, a top-level `using` is indexed as a constant, and a `using` local shadows an
 >   import of the same name (fork fix for fork #42, PR #46).
-> - **A JavaScript template takes a bare `\u` or `\x`.** ``String.raw`\usepackage{x}` `` in a `.js` or
->   `.jsx` file parses as it does in TypeScript, so the tag is recorded as a call (fork fix for fork #23, PR #47; upstream #3807, PR #3808).
 > - **An import type links its own module.** `import("./m").A.B` links `m`'s `B` however it is laid out
 >   (a line break or comment after the `.`, a one-line `.d.ts`), and a large one-line `.d.ts` indexes in
 >   time proportional to its size; re-index TypeScript projects (fork fix for fork #42, PR #48).
@@ -104,6 +112,21 @@
 >   to an unrelated project `useForm` the file never imports. A name that could be a project alias
 >   still links: one a project folder or file shares, or one a bundler, Jest, Storybook or
 >   import-map config names (fork fix for fork #26; upstream #3369 covers installed packages only).
+>
+> **Speed and index size**
+>
+> - **`this.m()` across many classes indexes in linear time.** A project where many classes declare
+>   a method of the same name and call it through `this` no longer indexes in time that grows with the
+>   square of the class count; the graph is unchanged (fork fix for upstream #3631, PR #3633).
+> - **Python `self.m()` across many classes indexes in linear time.** The same fix for Python's `self`
+>   and `cls` calls, and for its `@overload` check (fork fix for upstream #3638, PR #3640).
+> - **A long chain of calls no longer makes the index huge.** Each call in a chain was stored with the
+>   text of the whole chain before it, so Drupal core ran out of memory; past 1,000 characters and 32
+>   steps it is now stored with only its last steps. Re-index a project with such chains to shrink its
+>   index (fork fix for upstream #3797, PR #3799).
+>
+> **Parsing**
+>
 > - **TypeScript parses the way tsc reads it.** The TypeScript and TSX grammars come from our
 >   own fork, [inth3shadows/tree-sitter-typescript](https://github.com/inth3shadows/tree-sitter-typescript)
 >   v0.25.2 (`tree-sitter-typescript-next` on crates.io and npm), which its CI checks against tsc.
@@ -116,10 +139,25 @@
 >   type `import("m").T` links that module's `T`, not a namesake. Re-index TypeScript projects after
 >   updating (upstream's grammar reads variance only, as #3520; see
 >   `docs/grammars/tree-sitter-typescript.md`).
+> - **A JavaScript template takes a bare `\u` or `\x`.** ``String.raw`\usepackage{x}` `` in a `.js` or
+>   `.jsx` file parses as it does in TypeScript, so the tag is recorded as a call (fork fix for fork #23, PR #47; upstream #3807, PR #3808).
+> - **A TSX file with a broken JSX attribute no longer stalls indexing.** One such as `<a {{b:>c:d(e f)`
+>   held a file up for about 90 seconds and then dropped it; it is now indexed like any other file with
+>   a syntax error (fork patch to the bundled parser, see `docs/grammars/web-tree-sitter-runtime.md`).
+>
+> **Commands and agents**
+>
 > - **`codegraph merge-check <ours> <theirs>` lists what a clean merge breaks.** It indexes the tree
 >   git's merge would produce and reports a call, import or request that either branch linked and the
 >   merge leaves unresolved or unlinked, such as a call to a function the other branch renamed or a
 >   request to a route it renamed; it exits 1 when it finds any (fork feature).
+> - **Claude Code gets all of CodeGraph's guidance.** Claude Code cuts an MCP server's
+>   instructions at 2,048 characters, so the rules for stale-index warnings and unindexed
+>   projects never reached the agent; the guidance now fits, with those rules first
+>   (upstream [#1529](https://github.com/colbymchenry/codegraph/pull/1529) by zyrill).
+> - **`codegraph implementations` counts each type once.** Past 400 subtypes, a type with several links
+>   to the one you asked about, such as a generic Rust struct that implements a trait for two type
+>   arguments, was counted once per link (fork fix for upstream #3872, PR #3875).
 >
 > Earlier fork fixes are now in upstream: TypeScript canvas contexts and `.tsx` lone guesses
 > (#3499, #3500, as upstream #3524, which links fewer project-augmented DOM calls than ours did),
@@ -142,7 +180,7 @@
 > dynamic-import boundaries, the stale-file banner and the schema-less `codegraph.db` fix.
 >
 > Not published to npm; build from source (`npm install && npm run build`). For everything
-> else, use upstream. The rest of this README is upstream's, unchanged.
+> else, use upstream. The rest of this README is upstream's, with the fork's languages added to its lists.
 >
 <div align="center">
 
