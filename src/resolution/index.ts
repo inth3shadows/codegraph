@@ -67,7 +67,7 @@ import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
 import { clearDeclaredDependencies } from './frameworks/package-deps';
-import { synthesizeCallbackEdges } from './callback-synthesizer';
+import { syncPassesWorthWorkers, synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
@@ -3667,12 +3667,27 @@ export class ReferenceResolver {
     this.clearCaches();
     const stage = new SynthesisStage(dbPath);
     let fresh: ReferenceResolver | undefined;
+    let pool: ResolverPool | null = null;
     try {
       fresh = new ReferenceResolver(this.projectRoot, stage.queries);
-      const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, null, backpressure);
+      if (syncPassesWorthWorkers(stage.queries.getNodeAndEdgeCount().nodes)) {
+        pool = ResolverPool.tryCreate(dbPath, this.projectRoot, this.getDetectedFrameworks());
+      }
+      let ready = false;
+      if (pool) await poolStartSettled(pool.ready().then(() => { ready = true; }));
+      const workers = pool && ready ? pool : null;
+      const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, workers && {
+        size: workers.size,
+        runSynthPass: (name) => workers.runSynthPass(name),
+        beforePasses: (edges) => workers.stage(edges),
+      }, backpressure);
+      // Gone before the edges are replaced: a reader would hold up the WAL.
+      await pool?.destroy();
+      pool = null;
       await stage.publish(backpressure);
       return count;
     } finally {
+      await pool?.destroy();
       fresh?.endKernelSession();
       stage.close();
       this.clearCaches();

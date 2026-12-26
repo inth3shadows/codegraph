@@ -14,6 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- After an edit, a sync of a large project is faster: the callback, event and interface links it rebuilds across the whole project are now worked out on several CPU cores at once, as a full index already does. It uses more memory while it runs; `CODEGRAPH_RESOLVE_WORKERS=0` turns it off, and Windows keeps the old way for now.
 - New `codegraph merge-check <ours> <theirs>` lists what merging two branches would break even when git merges them cleanly, such as one branch calling a function the other renames, or a client requesting a route the other renames, including calls in tests and in Python and other languages without a compiler check; it exits 1 when it finds any, or when git can't merge a file by itself.
 - CodeGraph now indexes **F#** (`.fs`, `.fsx`), so its namespaces, modules, functions, unions, records and classes with their members are searchable, and `codegraph_explore` can trace F# code.
 - A `.fs` file that reads as a GLSL shader or as Forth is left out, so those repositories index as before, and `"extensions": { ".fs": "fsharp" }` in `codegraph.json` treats every `.fs` file as F#.

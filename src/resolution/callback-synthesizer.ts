@@ -5477,6 +5477,31 @@ function manualMockNodeIds(ctx: ResolutionContext): Set<string> {
   }
   return ids;
 }
+
+/**
+ * Above this node count, a pass that OOM-killed its worker must NOT be
+ * retried on the main thread — the retry would OOM the whole process and
+ * take the index with it (the #1212 failure class). Below it, a worker
+ * failure is more likely a transient crash than a memory ceiling, and the
+ * main-thread retry keeps coverage. Skipping loses only that pass's
+ * synthesized edges; the index still completes.
+ */
+const MAIN_RETRY_MAX_NODES = 1_500_000;
+
+/**
+ * Whether a sync runs the passes on workers. Starting them costs about 0.3 s,
+ * which the passes earn back from about 13,000 nodes. By size, not by a
+ * measured time: load inflates that, and started pools in small projects on a
+ * busy machine (#2303). Not above MAIN_RETRY_MAX_NODES, where a dead worker's
+ * passes are skipped: a sync replaces every synthesized edge, so it would lose
+ * them. Not on Windows, where ending workers this often is untested (see
+ * worker-teardown.ts). CODEGRAPH_SYNC_POOL_MIN_NODES moves the lower bound.
+ */
+export function syncPassesWorthWorkers(nodes: number, platform: NodeJS.Platform = process.platform): boolean {
+  const set = Number.parseInt(process.env.CODEGRAPH_SYNC_POOL_MIN_NODES ?? '', 10);
+  return platform !== 'win32' && nodes >= (set >= 0 ? set : 20_000) && nodes <= MAIN_RETRY_MAX_NODES;
+}
+
 export async function synthesizeCallbackEdges(
   queries: QueryBuilder,
   ctx: ResolutionContext,
@@ -5484,7 +5509,13 @@ export async function synthesizeCallbackEdges(
   // A live resolver pool to fan the independent passes across (structural type
   // so this file never imports the pool — resolver-worker imports THIS file).
   // Null/omitted → the sequential path, byte-identical to the pool path.
-  pool?: { runSynthPass(name: string): Promise<{ edges: Edge[]; ms: number }>; readonly size?: number } | null,
+  // `beforePasses` gets the edges inserted ahead of the passes, for a pool whose
+  // workers can't read them: a sync's, which stay in its SynthesisStage.
+  pool?: {
+    runSynthPass(name: string): Promise<{ edges: Edge[]; ms: number }>;
+    beforePasses?(edges: Edge[]): Promise<void>;
+    readonly size?: number;
+  } | null,
   // WAL-valve writer backstop (WalCheckpointValve.backpressure), called at
   // pool-idle points in the edge-insert loops below — the passes themselves
   // only read; every write in this function happens with the pool idle.
@@ -5613,13 +5644,6 @@ export async function synthesizeCallbackEdges(
     else markPass(SYNTH_PASSES[i]!.name, 0);
   }
 
-  // Above this node count, a pass that OOM-killed its worker must NOT be
-  // retried on the main thread — the retry would OOM the whole process and
-  // take the index with it (the #1212 failure class). Below it, a worker
-  // failure is more likely a transient crash than a memory ceiling, and the
-  // main-thread retry keeps coverage. Skipping loses only that pass's
-  // synthesized edges; the index still completes.
-  const MAIN_RETRY_MAX_NODES = 1_500_000;
   const graphNodes = queries.getNodeAndEdgeCount().nodes;
 
   // Files whose text could feed a pass (inputs that produce NO edges included,
@@ -5648,6 +5672,7 @@ export async function synthesizeCallbackEdges(
   let inputs: string[] | null = null;
 
   if (pool && gatedIn.length > 1) {
+    await pool.beforePasses?.([...goMethodContains, ...goImpl]);
     const runPooled = async (i: number): Promise<void> => {
       const pass = SYNTH_PASSES[i]!;
       try {
