@@ -44,6 +44,13 @@ interface PoolWorker {
 /** How long destroy() waits for a worker to exit on 'close' before terminating it. */
 const CLOSE_TIMEOUT_MS = 5000;
 
+/**
+ * Longest `destroy` waits for a worker it terminates, its start included. One
+ * stuck in native code (a SQLite query, a read from a dead disk) ends only when
+ * that call returns, and the pool's owner may hold the index lock.
+ */
+const TERMINATE_LIMIT_MS = 20_000;
+
 const MIN_PARALLEL_BATCH = 1000;
 const CHUNK_SIZE = 500;
 
@@ -173,6 +180,7 @@ export class ResolverPool {
   private synthWaiters = new Map<number, { resolve: (r: SynthPassResult) => void; reject: (e: Error) => void }>();
   private recycleWaiters = new Map<number, () => void>();
   private stageWaiters = new Map<number, { resolve: () => void; reject: (e: Error) => void }>();
+  private destroying?: Promise<void>;
   private stagedDeadline: ReturnType<typeof setTimeout> | undefined;
   private failed: Error | null = null;
   /** Fail the workers still starting: a failure is a pool that will never be ready. */
@@ -378,11 +386,6 @@ export class ResolverPool {
     return this.workers.length;
   }
 
-  /** Whether a worker is gone or stuck, and nothing more will run on this pool. */
-  get hasFailed(): boolean {
-    return this.failed !== null;
-  }
-
   /** Whether this batch is worth fanning out. */
   static worthParallel(batchLength: number): boolean {
     return batchLength >= MIN_PARALLEL_BATCH;
@@ -522,7 +525,11 @@ export class ResolverPool {
    * but never while it is still starting up: a pool torn down soon after it
    * booted, on a busy machine, can have a worker still loading its modules.
    */
-  async destroy(closeTimeoutMs = CLOSE_TIMEOUT_MS): Promise<void> {
+  destroy(closeTimeoutMs = CLOSE_TIMEOUT_MS): Promise<void> {
+    return (this.destroying ??= this.endWorkers(closeTimeoutMs));
+  }
+
+  private async endWorkers(closeTimeoutMs: number): Promise<void> {
     clearTimeout(this.stagedDeadline);
     this.stagedDeadline = undefined; // a late result would start it again
     await Promise.all(
@@ -532,7 +539,11 @@ export class ResolverPool {
             // Already gone (a worker that died has no thread): its exit was then.
             if (pw.worker.threadId === -1) return resolve();
             const t = setTimeout(() => {
-              void terminateOnceStarted(pw.worker, pw.started).then(() => resolve());
+              const limit = setTimeout(resolve, TERMINATE_LIMIT_MS);
+              void terminateOnceStarted(pw.worker, pw.started).then(() => {
+                clearTimeout(limit);
+                resolve();
+              });
             }, closeTimeoutMs);
             pw.worker.once('exit', () => {
               clearTimeout(t);

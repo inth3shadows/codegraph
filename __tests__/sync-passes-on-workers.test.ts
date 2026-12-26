@@ -179,20 +179,32 @@ describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on wor
     ['dies before it staged them', "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => m.type === 'stage' ? void w.terminate() : post(m);"],
     ['never answers', "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => { if (m.type !== 'stage') post(m); }; const later = setTimeout; globalThis.setTimeout = (fn, ms) => later(fn, ms === 30000 ? 300 : ms);"],
     ['dies in a pass', "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => m.type === 'synth' ? void w.terminate() : post(m);"],
+    ['throws in a pass', "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => post(m.type === 'synth' ? { ...m, pass: 'gone' } : m);"],
     ['hangs in a pass', "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => { if (m.type !== 'synth') post(m); }; const later = setTimeout; globalThis.setTimeout = (fn, ms) => later(fn, ms === 600000 ? 300 : ms);"],
     ['never starts', "pool.ready = () => new Promise(() => {}); const later = setTimeout; globalThis.setTimeout = (fn, ms) => later(fn, ms === 30000 ? 300 : ms);"],
   ])('keeps every edge when a worker %s', (_what, sabotage) => {
-    const pooled = sync(onWorkers, sabotage);
+    const pooled = sync({ ...onWorkers, SYNC_TWICE: '1' }, sabotage);
     expect(pooled.log[0]).toBe('pool');
     expect(pooled.log.indexOf('publish')).toBe(pooled.log.length - 1);
     expect(pooled.log.filter((e) => e === 'exit')).toHaveLength(2);
-    expect(pooled.edges).toEqual(sync({}).edges);
+    expect(pooled.edges).toEqual(sync({ SYNC_TWICE: '1' }).edges);
     expect(pooled.pending).toBe('0');
     // Here one pass at a time, once the workers' memory is free.
     expect(pooled.together).toBe(1);
     expect(pooled.log.slice(-4)).toEqual(['exit', 'exit', 'main', 'publish']);
     // A worker already gone is not waited for (5 s).
     expect(pooled.ms).toBeLessThan(5000);
+    // The next sync of this process starts no workers.
+    expect(pooled.again).toEqual(['main', 'publish']);
+  }, 60_000);
+
+  it('goes on without a worker that is stuck and cannot be ended', () => {
+    const stuck = "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.unref(); w.terminate = () => new Promise(() => {}); w.postMessage = (m) => { if (m.type === 'stage') post(m); }; const later = setTimeout; globalThis.setTimeout = (fn, ms) => later(fn, { 600000: 500, 5000: 100, 20000: 100 }[ms] ?? ms);";
+    const pooled = sync({ ...onWorkers, SYNC_TWICE: '1' }, stuck);
+    expect(pooled.log).toEqual(['pool', 'pass', 'exit', 'main', 'publish']);
+    expect(pooled.again).toEqual(['main', 'publish']);
+    expect(pooled.edges).toEqual(sync({ SYNC_TWICE: '1' }).edges);
+    expect(pooled.pending).toBe('0');
   }, 60_000);
 
   it('ends the workers it started when the system refuses another', () => {

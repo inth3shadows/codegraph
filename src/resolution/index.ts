@@ -3690,9 +3690,11 @@ export class ReferenceResolver {
         size: workers.size,
         runSynthPass: (name) => workers.runSynthPass(name),
         beforePasses: (edges) => workers.stage(edges),
-        beforeRetries: () => workers.destroy(),
+        beforeRetries: () => {
+          this.syncWorkersFailed = true;
+          return workers.destroy();
+        },
       }, backpressure);
-      if (pool?.hasFailed) this.syncWorkersFailed = true;
       // Gone before the edges are replaced: a reader would hold up the WAL.
       await pool?.destroy();
       pool = null;
