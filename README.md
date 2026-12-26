@@ -155,6 +155,9 @@
 >   instructions at 2,048 characters, so the rules for stale-index warnings and unindexed
 >   projects never reached the agent; the guidance now fits, with those rules first
 >   (upstream [#1529](https://github.com/colbymchenry/codegraph/pull/1529) by zyrill).
+> - **`codegraph node` names a type's superclass and subclasses.** The answer for a class, interface,
+>   trait or module now has `Extends`, `Implements`, `Extended by` and `Implemented by` lines, each name with its
+>   file and line, up to 12 a line (fork feature for upstream #1328, PR #3889).
 > - **`codegraph implementations` counts each type once.** Past 400 subtypes, a type with several links
 >   to the one you asked about, such as a generic Rust struct that implements a trait for two type
 >   arguments, was counted once per link (fork fix for upstream #3872, PR #3875).
