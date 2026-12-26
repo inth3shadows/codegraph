@@ -134,6 +134,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a Ruby file no longer slows sharply as more classes in it use mixins.
 - Swift files with Windows (CRLF) line endings no longer lose the type around a regex literal written over several lines (`#/` … `/#`) and the members below it; re-index such projects to pick them up.
 - With the native engine turned off or not available, a COBOL file with a very long run of blanks before an `END-EXEC` no longer holds up indexing for seconds.
+- In Python, a call through `super()`, like `super().__init__()` or `super().save()`, now links to the method it runs, following the class's bases in Python's own order, so a base class shows the subclasses that call it, and a call that reaches a base from outside the project first stays unlinked. Thanks @nilotpal-n7. (#3218)
 - Python: a module imported from a folder the file itself adds to `sys.path` (`sys.path.insert(0, str(Path(__file__).parent / "scripts"))`, then `import report as rp`) is now found, so calls into it are linked and its functions show their callers. (#3855)
 
 ## [1.6.7] - 2026-11-30

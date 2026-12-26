@@ -102,6 +102,11 @@
 >   `sys.path.insert(0, str(Path(__file__).parent / "scripts"))`, `import report as rp` finds
 >   `scripts/report.py` and `rp.load()` links to it; re-index Python projects that do this (fork fix
 >   for upstream #3855, PR #3895).
+> - **A Python `super()` call links the method it runs.** `super().save()` now links to the first
+>   class in Python's own order that defines `save`. It links nothing when a class from outside the
+>   project, or one that sets the name without a `def`, comes first (upstream
+>   [#3218](https://github.com/colbymchenry/codegraph/pull/3218) by nilotpal-n7, with fork fixes for
+>   `super(Other, self)` over several lines, parents that share an outside class, and deep hierarchies).
 > - **A Java `new Outer.Inner(...)` builds Outer's Inner.** It now links the `Inner` that `Outer`
 >   declares, not another class named `Inner` in the package, an import or another
 >   type (fork fix for upstream #3722, PR #3806).
