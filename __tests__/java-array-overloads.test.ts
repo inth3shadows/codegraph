@@ -18,10 +18,13 @@ const OVERLOADS = [
   'deep(int[] x)', 'deep(Object[] x)', 'deep(Object x)',
   '<T> gen(T[] x)', 'gen(Object x)',
   'rest(long[] x)', 'rest(Object... x)',
-  'kind(Cat[] x)', 'kind(Animal[] x)',
+  'kind(Cat[] x)', 'kind(Animal[] x)', 'kind(Object[] x)', 'kind(Object x)',
+  'built(String x)', 'built(int[] x)', 'built(int[][] x)',
+  '<T extends Number> bound(T[] x)', 'bound(Object x)',
+  '<T> near(T[] x)', 'near(Animal[] x)',
 ];
 const holder = (name: string, overloads: string[]): string =>
-  `package a;\n\npublic class ${name} {\n${overloads.map((o) => `    public static ${o.startsWith('<T>') ? `<T> void ${o.slice(4)}` : `void ${o}`} {}`).join('\n')}\n}\n`;
+  `package a;\n\npublic class ${name} {\n${overloads.map((o) => `    public static ${o.replace(/^(<.*?> )?/, '$1void ')} {}`).join('\n')}\n}\n`;
 
 /** The call, and the parameter types of the overload it runs. */
 const CALLS: Array<[string, string]> = [
@@ -42,7 +45,20 @@ const CALLS: Array<[string, string]> = [
   ['gen(ss)', 'T[]'],
   ['rest(is)', 'Object...'],
   ['rest(ls)', 'long[]'],
+  // The nearest array that takes it, before an `Object[]`, before an `Object`.
   ['kind(ds)', 'Animal[]'],
+  ['kind(ss)', 'Object[]'],
+  ['kind(is)', 'Object'],
+  ['near(ds)', 'Animal[]'],
+  ['near(ss)', 'T[]'],
+  // Every dimension of an array made in the call counts.
+  ['built(new int[2])', 'int[]'],
+  ['built(new int[] {1, 2})', 'int[]'],
+  ['built(new int[2][3])', 'int[][]'],
+  ['built(new int[2][])', 'int[][]'],
+  ['built(new int[][] {{1}})', 'int[][]'],
+  // A `T extends Number` is no `String`.
+  ['bound(ss)', 'Object'],
 ];
 const user = (cls: string): string =>
   `package a;\n\npublic class Use${cls} {\n    void run(int[] is, long[] ls, String[] ss, Object[] os, int[][] grid, Dog[] ds, Integer[] boxed) {\n${CALLS.map(([call]) => `        ${cls}.${call};`).join('\n')}\n    }\n}\n`;
@@ -56,6 +72,8 @@ const FILES: Record<string, string> = {
   'src/a/Up.java': holder('Up', [...OVERLOADS].reverse()),
   'src/a/UseDown.java': user('Down'),
   'src/a/UseUp.java': user('Up'),
+  'src/a/Joiner.java': 'package a;\n\npublic class Joiner<T> {\n    void join(Iterable<T> x) {}\n    void join(T... x) {}\n    static void joined(Joiner<String> j, String[] ss) { j.join(ss); }\n}\n',
+  'src/a/Sums.java': `package a;\n\npublic class Sums {\n    static void sum(Number[] x) {}\n    static void sum(Object[] x) {}\n    static void total(Integer[] boxed) { Sums.sum(boxed); }\n}\n`,
 };
 
 describe('a Java call with an array argument', () => {
@@ -88,6 +106,17 @@ describe('a Java call with an array argument', () => {
 
   it('reaches the overload Java picks, with the widest declared first', () => {
     expect(linked('Down').map((c) => c.join(' -> '))).toEqual(CALLS.map((c) => c.join(' -> ')));
+  });
+
+  it("takes an array for the varargs of the class's own type parameter", () => {
+    const joined = cg.getNodesByKind('method').find((n) => n.name === 'joined')!;
+    expect(cg.getOutgoingEdges(joined.id).filter((e) => e.kind === 'calls').map((e) => cg.getNode(e.target)!.signature)).toEqual(['void (T... x)']);
+  });
+
+  // Whether an `Integer` is a `Number` isn't known here, so nothing says `Object[]` is the one.
+  it('leaves the first declared when a library type may fit a closer array', () => {
+    const total = cg.getNodesByKind('method').find((n) => n.name === 'total')!;
+    expect(cg.getOutgoingEdges(total.id).filter((e) => e.kind === 'calls').map((e) => cg.getNode(e.target)!.signature)).toEqual(['void (Number[] x)']);
   });
 
   it('reaches the same ones with the widest declared last', () => {

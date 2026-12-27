@@ -17875,6 +17875,8 @@ interface JavaParameter {
   /** Its type as declared, type arguments and all. */
   written: string;
   varargs: boolean;
+  /** What the varargs array of a plain type parameter (`T...`) takes. */
+  array?: string;
 }
 
 const JAVA_PRIMITIVE_TYPES: ReadonlySet<string> = new Set(['boolean', 'byte', 'char', 'short', 'int', 'long', 'float', 'double']);
@@ -17923,6 +17925,48 @@ function javaParameters(signature: string | undefined): JavaParameter[] | null {
   return params;
 }
 
+/** The type parameters written from the `<` that ends `head`'s match in `lines`, each with whether it has no bound. */
+function javaTypeParametersAt(lines: readonly string[], n: Node, head: RegExp): Map<string, boolean> {
+  const text = stripCommentsForRegex(lines.slice(n.startLine - 1, n.startLine + 11).join('\n').slice(n.startColumn), 'java');
+  const open = head.exec(text);
+  const found = new Map<string, boolean>();
+  if (!open) return found;
+  let depth = 1;
+  let end = open[0].length;
+  for (; end < text.length && depth > 0; end++) depth += text[end] === '<' ? 1 : text[end] === '>' ? -1 : 0;
+  let list = text.slice(open[0].length, end - 1);
+  for (let prev = ''; prev !== list;) list = (prev = list).replace(/<[^<>]*>/g, '');
+  for (const written of list.split(',')) {
+    const m = /^\s*(?:@[\w.]+\s+)*([A-Za-z_$][\w$]*)\s*(\S?)/.exec(written);
+    if (m) found.set(m[1]!, m[2] === '');
+  }
+  return found;
+}
+
+/** Up to a method's or a type's `<`, past its annotations and modifiers. */
+const JAVA_MODIFIERS = /^\s*(?:(?:@[\w.]+(?:\([^()]*\))?|public|protected|private|static|final|abstract|default|synchronized|native|strictfp|sealed|non-sealed)\s*)*/.source;
+const JAVA_METHOD_TYPE_PARAMETERS = new RegExp(`${JAVA_MODIFIERS}<`);
+const JAVA_CLASS_TYPE_PARAMETERS = new RegExp(`${JAVA_MODIFIERS}(?:class|interface|record)\\s+[\\w$]+\\s*<`);
+
+/**
+ * Whether `name`, in the parameters of Java method `n`, is a type parameter
+ * without a bound: `T` in `<T, N extends Number> void f(T[] x)`, or in a method
+ * of `class Joiner<T>`. The nearest declaration of the name decides.
+ */
+function isJavaUnboundedTypeParameter(name: string, n: Node, context: ResolutionContext): boolean {
+  const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
+  const own = javaTypeParametersAt(lines, n, JAVA_METHOD_TYPE_PARAMETERS).get(name);
+  if (own !== undefined) return own;
+  for (let cut = n.qualifiedName.lastIndexOf('::'); cut > 0; cut = n.qualifiedName.lastIndexOf('::', cut - 1)) {
+    const owner = context.getNodesByQualifiedName(n.qualifiedName.slice(0, cut))
+      .find((o) => o.filePath === n.filePath && JAVA_TYPE_KINDS_VISIBLE.has(o.kind));
+    if (!owner) return false;
+    const around = javaTypeParametersAt(lines, owner, JAVA_CLASS_TYPE_PARAMETERS).get(name);
+    if (around !== undefined) return around;
+  }
+  return false;
+}
+
 /** Per context: a Java overload's id → its parameters; null when they can't be read. */
 const JAVA_PARAMETERS = new WeakMap<ResolutionContext, Map<string, JavaParameter[] | null>>();
 
@@ -17932,6 +17976,13 @@ function javaOverloadParameters(n: Node, context: ResolutionContext): JavaParame
   let params = memo.get(n.id);
   if (params === undefined) {
     params = n.language === 'java' ? javaParameters(n.signature) : null;
+    // `T[]` takes what `Object[]` does when `T` is a type parameter without a bound.
+    for (const p of params ?? []) {
+      const variable = /^([A-Z][A-Z0-9]{0,2})(\[\])?$/.exec(p.type);
+      if (!variable || !!variable[2] === p.varargs || !isJavaUnboundedTypeParameter(variable[1]!, n, context)) continue;
+      if (p.varargs) p.array = 'Object[]';
+      else p.type = 'Object[]';
+    }
     memo.set(n.id, params);
   }
   return params;
@@ -18100,6 +18151,20 @@ function javaCalledType(arg: string, ref: UnresolvedRef, context: ResolutionCont
   return returned && overloads.every((n) => n.returnType === returned) ? javaBareType(returned) : null;
 }
 
+/** The type of `new T` with `rest` after it: `[2][3]`, `[][] { … }`; null when it goes on (`[] { … }[0]`). */
+function javaBuiltArrayType(type: string, rest: string): string | null {
+  let i = 0;
+  let dims = '';
+  while (rest[i] === '[') {
+    let depth = 0;
+    do depth += rest[i] === '[' ? 1 : rest[i] === ']' ? -1 : 0; while (++i < rest.length && depth > 0);
+    if (depth > 0) return null;
+    dims += '[]';
+    while (/\s/.test(rest[i] ?? '')) i++;
+  }
+  return i === rest.length || /^\{[\s\S]*\}$/.test(rest.slice(i)) ? type + dims : null;
+}
+
 /**
  * The static type of a Java argument, where its text alone says: a literal, a
  * cast, a `new`, `this`, a local, a parameter or a field, an element of one, or
@@ -18120,7 +18185,7 @@ function javaArgumentType(arg: string, ref: UnresolvedRef, context: ResolutionCo
   // (Only when nothing follows it: `new Foo().bar()` is what `bar` returns.)
   const built = /^new\s+([\w$.]+)\s*(?:<[^()]*>)?\s*(\(|\[)/.exec(arg);
   if (built) {
-    if (built[2] === '[') return `${javaBareType(built[1]!)}[]`;
+    if (built[2] === '[') return javaBuiltArrayType(javaBareType(built[1]!), arg.slice(built[0].length - 1));
     const end = javaClosingParen(arg, built[0].length - 1);
     return end >= 0 && /^\s*(?:\{[\s\S]*\})?$/.test(arg.slice(end + 1)) ? javaBareType(built[1]!) : null;
   }
@@ -18163,18 +18228,20 @@ function javaFunctionFit(arg: string, param: string, context: ResolutionContext)
 
 /**
  * How an array of `arg` fits a parameter that is an array of another type,
- * `param`: 1.25 when its elements are references that fit, more than the 1 of
- * `Object`, which takes any array but is the wider type; -1 when either holds
- * primitives, which convert only to themselves (commons-lang's
- * `isSameLength(ints, longs)` is no `isSameLength(int[], int[])`).
+ * `param`. -1 when either holds primitives, which convert only to themselves:
+ * commons-lang's `isSameLength(ints, longs)` is no `isSameLength(int[], int[])`.
+ * Of the arrays that take it, one of a named supertype is closer than an
+ * `Object[]`, and that than a plain `Object`, which scores 1.
  */
 function javaArrayFit(arg: string, param: string, context: ResolutionContext): number {
   if (JAVA_PRIMITIVE_TYPES.has(arg) || JAVA_PRIMITIVE_TYPES.has(param)) return -1;
-  // `T[]`, of a type parameter, takes any array of references.
-  if (/^[A-Z]$/.test(param) && jvmTypeDecls(param, context).length === 0) return 1.25;
+  if (param === 'Object') return JAVA_OBJECT_ARRAY_FIT;
   const fit = javaArgumentFit(arg, param, context);
   return fit > 0 ? 1.25 : fit;
 }
+
+/** What an array of references scores for an `Object[]` parameter. */
+const JAVA_OBJECT_ARRAY_FIT = 1.1;
 
 /**
  * How a Java argument of static type `arg` fits a parameter of type `param`:
@@ -18231,6 +18298,15 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
   }
   if (counted.length < 2) return counted.length === 1 ? [counted[0]!.n] : null;
   const types = args.map((a) => javaArgumentType(a, ref, context));
+  const fitOf = (params: JavaParameter[], i: number): number => {
+    const type = types[i]!;
+    const param = params[Math.min(i, params.length - 1)]!;
+    return i < params.length - 1 || !param.varargs ? javaArgumentFit(type, param.type, context)
+      : Math.max(javaArgumentFit(type, param.array ?? `${param.type}[]`, context), Math.min(1, javaArgumentFit(type, param.type, context)));
+  };
+  // An array that can't be told (`Number[]`, for an `Integer[]`) may be the closer
+  // one beside an `Object[]`, so it counts as much.
+  const objects = types.map((type, i) => !!type?.endsWith('[]') && counted.some(({ params }) => fitOf(params, i) === JAVA_OBJECT_ARRAY_FIT));
   let best = -1;
   let fitting: Node[] = [];
   for (const { n, params } of counted) {
@@ -18239,11 +18315,9 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
     for (let i = 0; i < args.length && score >= 0; i++) {
       const type = types[i];
       if (type === null || type === undefined) continue;
-      const param = params[Math.min(i, params.length - 1)]!;
-      const whole = i < params.length - 1 || !param.varargs;
-      const fit = whole ? javaArgumentFit(type, param.type, context)
-        : Math.max(javaArgumentFit(type, `${param.type}[]`, context), Math.min(1, javaArgumentFit(type, param.type, context)));
-      score = fit < 0 ? -1 : score + fit;
+      const fit = fitOf(params, i);
+      const arrays = params[Math.min(i, params.length - 1)]!.type.endsWith('[]');
+      score = fit < 0 ? -1 : score + (fit === 0 && arrays && objects[i] ? JAVA_OBJECT_ARRAY_FIT : fit);
     }
     if (score < 0) continue;
     // Java tries a call without variable arity first, if it can make that call:
