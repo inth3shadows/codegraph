@@ -23,6 +23,10 @@ const OVERLOADS = [
   '<T extends Number> bound(T[] x)', 'bound(Object x)',
   '<T> near(T[] x)', 'near(Animal[] x)',
   'invoke(Object... x)', 'invoke(Object[] x, Class<?>[] y)',
+  'grid(Animal[][] x)', 'grid(Object[][] x)', 'longs(Long[] x)', 'longs(Object[] x)',
+  '<T> any(T x)', 'any(CharSequence[]... x)', 'whole(Object... x)', 'whole(Object x)',
+  'both(Class<?> x, Class<?> y, boolean z)', 'both(Class<?>[] x, Class<?>[] y, boolean z)',
+  '<T extends Number> bounded(T[] x)', 'bounded(Object... x)', 'files(java.io.File[] x)', 'files(Object... x)',
 ];
 const holder = (name: string, overloads: string[]): string =>
   `package a;\n\npublic class ${name} {\n${overloads.map((o) => `    public static ${o.replace(/^(<.*?> )?/, '$1void ')} {}`).join('\n')}\n}\n`;
@@ -60,11 +64,26 @@ const CALLS: Array<[string, string]> = [
   ['built(new int[][] {{1}})', 'int[][]'],
   // A `T extends Number` is no `String`.
   ['bound(ss)', 'Object'],
-  // Nor is a `String[]` a `Class<?>[]`.
+  ['bound(boxed)', 'T[]'],
+  // Nor is a `String[]`, or a `Dog[]`, a `Class<?>[]`.
+  ['invoke(ds, ds)', 'Object...'],
+  // At any depth.
+  ['grid(dogs)', 'Animal[][]'],
+  ['longs(boxed)', 'Object[]'],
+  // A `T` is an `Object`; an array may be passed for a varargs parameter's own.
+  ['any(ss)', 'T'],
+  ['any(is)', 'T'],
+  ['whole(ss)', 'Object...'],
+  // Two parameters whose types hold a `<…>` each.
+  ['both(from, to, true)', 'Class<?>[],Class<?>[],boolean'],
+  // A library's array it can't be shown to be, beside an `Object...`.
+  ['bounded(ss)', 'Object...'],
+  ['files(ds)', 'Object...'],
+  ['longs(new Long[2].clone())', 'Long[]'],
   ['invoke(ss, ss)', 'Object...'],
 ];
 const user = (cls: string): string =>
-  `package a;\n\npublic class Use${cls} {\n    void run(int[] is, long[] ls, String[] ss, Object[] os, int[][] grid, Dog[] ds, Integer[] boxed) {\n${CALLS.map(([call]) => `        ${cls}.${call};`).join('\n')}\n    }\n}\n`;
+  `package a;\n\npublic class Use${cls} {\n    void run(int[] is, long[] ls, String[] ss, Object[] os, int[][] grid, Dog[] ds, Dog[][] dogs, Integer[] boxed, Class<?>[] from, Class<?>[] to) {\n${CALLS.map(([call]) => `        ${cls}.${call};`).join('\n')}\n    }\n}\n`;
 
 const FILES: Record<string, string> = {
   'src/a/Animal.java': 'package a;\n\npublic class Animal {\n}\n',
@@ -116,11 +135,12 @@ describe('a Java call with an array argument', () => {
     expect(cg.getOutgoingEdges(joined.id).filter((e) => e.kind === 'calls').map((e) => cg.getNode(e.target)!.signature)).toEqual(['void (T... x)']);
   });
 
-  // Whether an `Integer` is a `Number` isn't known here, so nothing says `Object[]` is the one.
-  it('leaves the first declared when a library type may fit a closer array', () => {
+  it('knows an `Integer` for a `Number`', () => {
     const total = cg.getNodesByKind('method').find((n) => n.name === 'total')!;
     expect(cg.getOutgoingEdges(total.id).filter((e) => e.kind === 'calls').map((e) => cg.getNode(e.target)!.signature)).toEqual(['void (Number[] x)']);
   });
+
+;
 
   it('reaches the same ones with the widest declared last', () => {
     expect(linked('Up').map((c) => c.join(' -> '))).toEqual(CALLS.map((c) => c.join(' -> ')));

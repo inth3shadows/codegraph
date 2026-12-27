@@ -17929,9 +17929,9 @@ interface JavaParameter {
   type: string;
   /** Its type as declared, type arguments and all. */
   written: string;
+  /** The type parameter it is declared with, dimensions and all, where `type` is what that erases to. */
+  variable?: string;
   varargs: boolean;
-  /** What the varargs array of a plain type parameter (`T...`) takes. */
-  array?: string;
 }
 
 const JAVA_PRIMITIVE_TYPES: ReadonlySet<string> = new Set(['boolean', 'byte', 'char', 'short', 'int', 'long', 'float', 'double']);
@@ -17980,11 +17980,14 @@ function javaParameters(signature: string | undefined): JavaParameter[] | null {
   return params;
 }
 
-/** The type parameters written from the `<` that ends `head`'s match in `lines`, each with whether it has no bound. */
-function javaTypeParametersAt(lines: readonly string[], n: Node, head: RegExp): Map<string, boolean> {
-  const text = stripCommentsForRegex(lines.slice(n.startLine - 1, n.startLine + 11).join('\n').slice(n.startColumn), 'java');
+/** The type parameters written from the `<` that ends `head`'s match in Java node `n`'s text, each with its erasure: its first bound, or `Object`. */
+function javaTypeParametersAt(lines: readonly string[], n: Node, head: RegExp): Map<string, string> {
+  let text = stripCommentsForRegex(lines.slice(n.startLine - 1, n.startLine + 11).join('\n').slice(n.startColumn), 'java');
+  // Every `(…)`, an annotation's arguments among them, goes: none is part of the list.
+  text = text.replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, '');
+  for (let prev = ''; prev !== text;) text = (prev = text).replace(/\([^()]*\)/g, ' ');
   const open = head.exec(text);
-  const found = new Map<string, boolean>();
+  const found = new Map<string, string>();
   if (!open) return found;
   let depth = 1;
   let end = open[0].length;
@@ -17992,34 +17995,28 @@ function javaTypeParametersAt(lines: readonly string[], n: Node, head: RegExp): 
   let list = text.slice(open[0].length, end - 1);
   for (let prev = ''; prev !== list;) list = (prev = list).replace(/<[^<>]*>/g, '');
   for (const written of list.split(',')) {
-    const m = /^\s*(?:@[\w.]+\s+)*([A-Za-z_$][\w$]*)\s*(\S?)/.exec(written);
-    if (m) found.set(m[1]!, m[2] === '');
+    const m = /^\s*(?:@[\w.]+\s+)*([A-Za-z_$][\w$]*)(?:\s+extends\s+([\w$.]+))?/.exec(written);
+    if (m) found.set(m[1]!, m[2] ? javaBareType(m[2]) : 'Object');
   }
   return found;
 }
 
-/** Up to a method's or a type's `<`, past its annotations and modifiers. */
-const JAVA_MODIFIERS = /^\s*(?:(?:@[\w.]+(?:\([^()]*\))?|public|protected|private|static|final|abstract|default|synchronized|native|strictfp|sealed|non-sealed)\s*)*/.source;
+/** Up to a method's `<`, past its annotations and modifiers. */
+const JAVA_MODIFIERS = /^\s*(?:(?:@[\w.]+|public|protected|private|static|final|abstract|default|synchronized|native|strictfp|sealed|non-sealed)\s*)*/.source;
 const JAVA_METHOD_TYPE_PARAMETERS = new RegExp(`${JAVA_MODIFIERS}<`);
-const JAVA_CLASS_TYPE_PARAMETERS = new RegExp(`${JAVA_MODIFIERS}(?:class|interface|record)\\s+[\\w$]+\\s*<`);
 
 /**
- * Whether `name`, in the parameters of Java method `n`, is a type parameter
- * without a bound: `T` in `<T, N extends Number> void f(T[] x)`, or in a method
- * of `class Joiner<T>`. The nearest declaration of the name decides.
+ * What the type parameter `name` of Java method `n` itself erases to: `Object`
+ * for the `T` of `<T, N extends Number> void f(T[] x, N y)`, and `Number` for
+ * the `N`. Undefined for any other name, a class's own `T` too: the receiver
+ * says what that is (`Joiner<String>`), and it isn't read here.
  */
-function isJavaUnboundedTypeParameter(name: string, n: Node, context: ResolutionContext): boolean {
+function javaErasure(name: string, n: Node, context: ResolutionContext): string | undefined {
   const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
-  const own = javaTypeParametersAt(lines, n, JAVA_METHOD_TYPE_PARAMETERS).get(name);
-  if (own !== undefined) return own;
-  for (let cut = n.qualifiedName.lastIndexOf('::'); cut > 0; cut = n.qualifiedName.lastIndexOf('::', cut - 1)) {
-    const owner = context.getNodesByQualifiedName(n.qualifiedName.slice(0, cut))
-      .find((o) => o.filePath === n.filePath && JAVA_TYPE_KINDS_VISIBLE.has(o.kind));
-    if (!owner) return false;
-    const around = javaTypeParametersAt(lines, owner, JAVA_CLASS_TYPE_PARAMETERS).get(name);
-    if (around !== undefined) return around;
-  }
-  return false;
+  const own = javaTypeParametersAt(lines, n, JAVA_METHOD_TYPE_PARAMETERS);
+  let bound = own.get(name);
+  for (let hops = 0; bound !== undefined && own.has(bound) && hops < 8; hops++) bound = own.get(bound); // `<A, B extends A>`
+  return bound !== undefined && /^[A-Z][A-Z0-9]{0,2}$/.test(bound) ? undefined : bound;
 }
 
 /** Per context: a Java overload's id → its parameters; null when they can't be read. */
@@ -18031,12 +18028,14 @@ function javaOverloadParameters(n: Node, context: ResolutionContext): JavaParame
   let params = memo.get(n.id);
   if (params === undefined) {
     params = n.language === 'java' ? javaParameters(n.signature) : null;
-    // `T[]` takes what `Object[]` does when `T` is a type parameter without a bound.
+    // A type parameter takes what it erases to: `T[]` what an `Object[]` does.
     for (const p of params ?? []) {
-      const variable = /^([A-Z][A-Z0-9]{0,2})(\[\])?$/.exec(p.type);
-      if (!variable || !!variable[2] === p.varargs || !isJavaUnboundedTypeParameter(variable[1]!, n, context)) continue;
-      if (p.varargs) p.array = 'Object[]';
-      else p.type = 'Object[]';
+      const variable = /^([A-Z][A-Z0-9]{0,2})((?:\[\])*)$/.exec(p.type);
+      const erased = variable && javaErasure(variable[1]!, n, context);
+      if (erased) {
+        p.variable = p.type;
+        p.type = erased + variable[2]!;
+      }
     }
     memo.set(n.id, params);
   }
@@ -18110,12 +18109,16 @@ function javaLambdaParameterType(name: string, ref: UnresolvedRef, context: Reso
   return null;
 }
 
+/** `<…>`, up to four deep. */
+const JAVA_TYPE_ARGUMENTS = [1, 2, 3].reduce((inner) => `<(?:[^<>;=(){}]|${inner})*>`, '<[^<>;=(){}]*>');
+
 /** The type a Java local or parameter is declared with, in the method around `ref`: the nearest declaration above it, `var` as written. */
 function javaLocalDeclaredType(name: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
   const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/) ?? [];
   const start = enclosingScopeStartLine(ref, context);
   // (Its array markers may follow the name: rocksdb's `final byte key1[] = …`. And a `T... names` is an array here.)
-  const declared = new RegExp(`((?:[A-Za-z_$][\\w$]*\\.)*[A-Za-z_$][\\w$]*(?:\\s*<[^;=(){}]*>)?(?:\\s*\\[\\s*\\])*)(\\s*\\.\\.\\.)?\\s+${escapeRegExp(name)}((?:\\s*\\[\\s*\\])*)\\s*(?:[=;,):]|$)`);
+  // Its type arguments end with it: `Class<?>[] a, Class<?>[] b` are two.
+  const declared = new RegExp(`((?:[A-Za-z_$][\\w$]*\\.)*[A-Za-z_$][\\w$]*(?:\\s*${JAVA_TYPE_ARGUMENTS})?(?:\\s*\\[\\s*\\])*)(\\s*\\.\\.\\.)?\\s+${escapeRegExp(name)}((?:\\s*\\[\\s*\\])*)\\s*(?:[=;,):]|$)`);
   for (let i = Math.min(ref.line, lines.length) - 1; i >= start - 1; i--) {
     const line = lines[i];
     if (line === undefined || !line.includes(name) || /^\s*(?:\/\/|\*|\/\*)/.test(line)) continue;
@@ -18206,7 +18209,7 @@ function javaCalledType(arg: string, ref: UnresolvedRef, context: ResolutionCont
   return returned && overloads.every((n) => n.returnType === returned) ? javaBareType(returned) : null;
 }
 
-/** The type of `new T` with `rest` after it: `[2][3]`, `[][] { … }`; null when it goes on (`[] { … }[0]`). */
+/** The type of `new T` with `rest` after it: `[2][3]`, `[][] { … }`, `[2].clone()`; null when it goes on (`[] { … }[0]`). */
 function javaBuiltArrayType(type: string, rest: string): string | null {
   let i = 0;
   let dims = '';
@@ -18217,7 +18220,7 @@ function javaBuiltArrayType(type: string, rest: string): string | null {
     dims += '[]';
     while (/\s/.test(rest[i] ?? '')) i++;
   }
-  return i === rest.length || /^\{[\s\S]*\}$/.test(rest.slice(i)) ? type + dims : null;
+  return /^(?:\{[\s\S]*\})?\s*(?:\.\s*clone\s*\(\s*\))?$/.test(rest.slice(i)) ? type + dims : null;
 }
 
 /**
@@ -18292,11 +18295,42 @@ function javaArrayFit(arg: string, param: string, context: ResolutionContext): n
   if (JAVA_PRIMITIVE_TYPES.has(arg) || JAVA_PRIMITIVE_TYPES.has(param)) return -1;
   if (param === 'Object') return JAVA_OBJECT_ARRAY_FIT;
   const fit = javaArgumentFit(arg, param, context);
-  return fit > 0 ? 1.25 : fit;
+  if (fit <= 0) return fit === 0 && JAVA_FINAL_TYPES.has(param) ? -1 : fit;
+  // `Dog[][]` is nearer an `Animal[][]` than an `Object[][]`, and that than an `Object[]`.
+  return isJavaObjectArrayFit(fit) ? (fit + JAVA_NEAR_ARRAY_FIT) / 2 : JAVA_NEAR_ARRAY_FIT;
 }
 
 /** What an array of references scores for an `Object[]` parameter. */
 const JAVA_OBJECT_ARRAY_FIT = 1.1;
+/** What one scores for an array of a named supertype. */
+const JAVA_NEAR_ARRAY_FIT = 1.25;
+const isJavaObjectArrayFit = (fit: number): boolean => fit >= JAVA_OBJECT_ARRAY_FIT && fit < JAVA_NEAR_ARRAY_FIT;
+
+/** Whether `up` is a supertype of the primitive wrapper `boxed`: an `Integer` is a `Number`, a `Boolean` isn't. */
+function isJavaBoxedSupertype(boxed: string, up: string): boolean {
+  if (up === 'Number') return JAVA_FINAL_TYPES.has(boxed) && !['String', 'Class', 'Boolean', 'Character'].includes(boxed);
+  return (up === 'Comparable' || up === 'Serializable' || up === 'Constable') && JAVA_FINAL_TYPES.has(boxed) && boxed !== 'String' && boxed !== 'Class';
+}
+
+/** JDK classes nothing extends, and whose supertypes are known. */
+const JAVA_FINAL_TYPES: ReadonlySet<string> = new Set(['String', 'Class', ...Object.values(JAVA_BOXED)]);
+
+/**
+ * Whether an array of `arg` may be one of `param` for all that can be told:
+ * `param` is a type parameter, or both leave room for a supertype of a library
+ * the project doesn't hold. An `Integer` may be a `Number`, never a `Class`; a
+ * project's `Dog` is one only if something it extends isn't the project's.
+ */
+function mayBeJavaArrayOf(arg: string, param: string, context: ResolutionContext): boolean {
+  const element = (type: string): string => type.replace(/(?:\[\])+$/, '');
+  const of = element(arg);
+  const to = element(param);
+  if (/^[A-Z][A-Z0-9]{0,2}$/.test(to)) return true;
+  if (JAVA_FINAL_TYPES.has(to) || of === 'String') return false;
+  if (JAVA_FINAL_TYPES.has(of)) return isJavaBoxedSupertype(of, to);
+  const isProjects = (name: string): boolean => jvmTypeDecls(name, context).some((n) => n.language === 'java');
+  return !isProjects(of) || jvmTypeDecls(of, context).some((d) => [...javaAncestorNames(d.qualifiedName, context)].some((up) => !isProjects(up)));
+}
 
 /**
  * How a Java argument of static type `arg` fits a parameter of type `param`:
@@ -18309,6 +18343,8 @@ function javaArgumentFit(arg: string, param: string, context: ResolutionContext)
   if (arg === param) return 2;
   if (arg.endsWith('[]') && param.endsWith('[]')) return javaArrayFit(arg.slice(0, -2), param.slice(0, -2), context);
   const typeVariable = /^[A-Z][A-Z0-9]{0,2}(?:\[\])*$/;
+  // (No type parameter: a `Dog` is no `T[]`.)
+  if (param.endsWith('[]') && !arg.endsWith('[]') && !typeVariable.test(arg) && !arg.startsWith(JAVA_FUNCTION_VALUE)) return -1;
   if (typeVariable.test(arg) || typeVariable.test(param)) return 0;
   if (arg.startsWith(JAVA_FUNCTION_VALUE)) return javaFunctionFit(arg, param, context);
   const projectType = (name: string): Node[] => jvmTypeDecls(name.replace(/(?:\[\])+$/, ''), context).filter((n) => n.language === 'java');
@@ -18324,7 +18360,9 @@ function javaArgumentFit(arg: string, param: string, context: ResolutionContext)
     const unboxed = Object.keys(JAVA_BOXED).find((p) => JAVA_BOXED[p] === arg);
     return unboxed !== undefined && (unboxed === param || JAVA_WIDENED[unboxed]?.includes(param)) ? 1 : -1;
   }
-  if (param === 'Object') return 1;
+  if (param === 'Object' || isJavaBoxedSupertype(arg, param)) return 1;
+  // An array is an `Object`, a `Serializable` and a `Cloneable`, and nothing else.
+  if (arg.endsWith('[]') && (JAVA_FINAL_TYPES.has(param) || param === 'Number' || param === 'Comparable' || param === 'CharSequence')) return -1;
   if (arg.endsWith('[]') !== param.endsWith('[]')) return param === 'Serializable' || param === 'Cloneable' ? 1 : param.endsWith('[]') ? -1 : refused(param);
   if (arg === 'String') return JAVA_STRING_SUPERTYPES.has(param) ? 1 : valueRefused(param);
   const bare = param.replace(/(?:\[\])+$/, '');
@@ -18353,16 +18391,28 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
   }
   if (counted.length < 2) return counted.length === 1 ? [counted[0]!.n] : null;
   const types = args.map((a) => javaArgumentType(a, ref, context));
+  // An array may be passed for a varargs parameter's own.
+  const wholeArray = (params: JavaParameter[], i: number): number =>
+    args.length === params.length && types[i]?.endsWith('[]') ? javaArgumentFit(types[i]!, `${params[i]!.type}[]`, context) : -1;
   const fitOf = (params: JavaParameter[], i: number): number => {
     const type = types[i]!;
     const param = params[Math.min(i, params.length - 1)]!;
-    return i < params.length - 1 || !param.varargs ? javaArgumentFit(type, param.type, context)
-      : Math.max(javaArgumentFit(type, param.array ?? `${param.type}[]`, context), Math.min(1, javaArgumentFit(type, param.type, context)));
+    // One generic method calling another with its own `T`.
+    if (type !== null && type === param.variable) return 2;
+    if (i < params.length - 1 || !param.varargs) {
+      // What takes type arguments is no type parameter, and no array is an `Iterable<T>`.
+      if (type?.endsWith('[]') && !param.type.endsWith('[]') && param.written.includes('<')) return -1;
+      const fit = javaArgumentFit(type, param.type, context);
+      // A plain `T` takes any value within its bound, which says nothing for it.
+      // (An array it does take, where few other types do.)
+      return param.variable && !param.variable.endsWith(']') && !type?.endsWith('[]') ? Math.min(0, fit) : fit;
+    }
+    // Nor does a `T...`, of one value.
+    return Math.max(wholeArray(params, i), Math.min(param.variable && !param.variable.endsWith(']') ? 0 : 1, javaArgumentFit(type, param.type, context)));
   };
   // An array that can't be told (`Number[]`, for an `Integer[]`) may be the closer
-  // one beside an `Object[]`, so it counts as much. A `String[]` is told: what a
-  // String extends is known, so only a type parameter is left open.
-  const objects = types.map((type, i) => !!type?.endsWith('[]') && counted.some(({ params }) => fitOf(params, i) === JAVA_OBJECT_ARRAY_FIT));
+  // one beside an `Object[]`, so it counts as much.
+  const objects = types.map((type, i) => (type?.endsWith('[]') ? Math.max(0, ...counted.map(({ params }) => fitOf(params, i)).filter(isJavaObjectArrayFit)) : 0));
   let best = -1;
   let fitting: Node[] = [];
   for (const { n, params } of counted) {
@@ -18373,13 +18423,13 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
       if (type === null || type === undefined) continue;
       const fit = fitOf(params, i);
       const array = params[Math.min(i, params.length - 1)]!.type;
-      const open = array.endsWith('[]') && (type !== 'String[]' || /^[A-Z][A-Z0-9]{0,2}\[\]$/.test(array));
-      score = fit < 0 ? -1 : score + (fit === 0 && open && objects[i] ? JAVA_OBJECT_ARRAY_FIT : fit);
+      const open = objects[i]! > 0 && array.endsWith('[]') && mayBeJavaArrayOf(type, array, context);
+      score = fit < 0 ? -1 : score + (fit === 0 && open ? objects[i]! : fit);
     }
     if (score < 0) continue;
     // Java tries a call without variable arity first, if it can make that call:
     // an argument that can't be read says nothing of that.
-    const rank = last?.varargs && types.every((type) => type) ? score - 0.5 : score;
+    const rank = last?.varargs && types.every((type) => type) && wholeArray(params, args.length - 1) <= 0 ? score - 0.5 : score;
     if (rank > best) {
       best = rank;
       fitting = [n];
@@ -24808,7 +24858,7 @@ export function matchDottedCallChain(
   // calls `Builder` (#3729).
   const nested = ref.language === 'java' ? javaFactoryNestedReturnType(factoryClass, factoryMethod, context) : undefined;
   if (nested) return resolveMethodOnType(nested.qualifiedName, method, ref, context, 0.85, 'instance-method');
-  const written = ref.language === 'java' ? javaFactoryReturnType(factoryClass, factoryMethod, ref, context) : undefined;
+  const written = ref.language === 'java' ? javaFactoryReturnType(factoryClass, factoryMethod, ret, ref, context) : undefined;
   return resolveMethodOnType(ret, method, ref, context, 0.85, 'instance-method',
     written ? javaTypeFqn(written) : importedFqnOf(ret, ref, context, true));
 }
@@ -24820,7 +24870,7 @@ export function matchDottedCallChain(
  * `FailableFunction.identity()` beside a nested `Functions.FailableFunction`.
  * Undefined when that isn't settled, or the factories don't all mean one type.
  */
-function javaFactoryReturnType(factoryClass: string, factoryMethod: string, ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
+function javaFactoryReturnType(factoryClass: string, factoryMethod: string, ret: string, ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
   const owner = javaClassInScope(factoryClass, ref.filePath, context);
   const want = `${factoryClass}::${factoryMethod}`;
   let found: Node | undefined;
@@ -24828,8 +24878,9 @@ function javaFactoryReturnType(factoryClass: string, factoryMethod: string, ref:
     if (factory.kind !== 'method' || factory.language !== 'java' || !factory.returnType) continue;
     if (owner ? factory.qualifiedName !== `${owner.qualifiedName}::${factoryMethod}`
       : factory.qualifiedName !== want && !factory.qualifiedName.endsWith(`::${want}`)) continue;
-    const ret = factory.returnType.trim();
-    const type = /^[A-Z][\w$]*$/.test(ret) ? javaClassInScope(ret, factory.filePath, context) : undefined;
+    if (factory.returnType.trim() !== ret) continue;
+    // Written `p.m.Matcher` or `Outer.Matcher`, it isn't what the simple name means there.
+    const type = /^[A-Z][\w$]*$/.test(ret) && /^[\w$.]*/.exec(factory.signature ?? ret)![0] === ret ? javaClassInScope(ret, factory.filePath, context) : undefined;
     if (!type || (found && found.id !== type.id)) return undefined;
     found = type;
   }
@@ -25410,9 +25461,10 @@ type JavaTypeRef = {
  * type of another package); or when a project class declares no nested type
  * of the written name (`MyLayout.LayoutParams`, inherited from a library
  * class). A short all-caps name (`T`, `VH`) is taken for a type parameter,
- * whose bound may be a project type, and left alone.
+ * whose bound may be a project type, and left alone. With `elsewhere`, another
+ * file writes the name (javaClassInScope).
  */
-function javaTypeRef(written: string, filePath: string, context: ResolutionContext): JavaTypeRef | null {
+function javaTypeRef(written: string, filePath: string, context: ResolutionContext, elsewhere = false): JavaTypeRef | null {
   const chainStart = written.indexOf('::');
   const head = chainStart < 0 ? written : written.slice(0, chainStart);
   const lastDot = head.lastIndexOf('.');
@@ -25428,7 +25480,7 @@ function javaTypeRef(written: string, filePath: string, context: ResolutionConte
   // A class the file's own package or an on-demand import supplies, which the
   // import mappings don't list (#3291).
   if (pins.length === 0 && /^[A-Z][\w$]*$/.test(outer)) {
-    const scoped = javaClassInScope(outer, filePath, context);
+    const scoped = javaClassInScope(outer, filePath, context, elsewhere);
     if (scoped) pins.push(javaTypeFqn(scoped));
   }
   if (pins.length === 0) {
@@ -26935,6 +26987,13 @@ function inferMemberReceiverType(receiver: string, ref: UnresolvedRef, context: 
   // the calling method shadows the field, and the local inference that ran
   // first cannot type those.
   return fn && bindsNameItself(fn, name, context) ? null : found;
+}
+
+/** Whether a Java type around the call declares the member `receiver` itself, rather than inherit it from another file's. */
+function isJavaMemberDeclaredAround(receiver: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const name = receiver.replace(/^this\./, '');
+  return context.getNodesInFile(ref.filePath).some((n) => MEMBER_CLASS_KINDS.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line &&
+    classMemberType(n, name, context) !== null);
 }
 
 const MEMBER_SHADOWS = new WeakMap<ResolutionContext, Map<string, boolean>>();
@@ -31096,6 +31155,8 @@ function matchMethodCallOn(
   let localInferred = false;
   // Java: what javaReceiverDeclaredType read for the receiver, once it ran.
   let javaDeclared: ReturnType<typeof javaReceiverDeclaredType> | undefined;
+    // Java: the receiver is a field another file declares, so its type is that file's name.
+    let javaInherited = false;
   // A declaration read for the receiver, so its name names no class (Strategy 2).
   let declaredReceiver = false;
   // A Python receiver that names a `def` where the call reads it: the name is
@@ -31264,6 +31325,7 @@ function matchMethodCallOn(
     if (!inferredType && MEMBER_TYPED_LANGUAGES.has(ref.language) && dotMatch &&
         (ref.language !== 'java' || (javaDeclared = javaReceiverDeclaredType(objectOrClass!, ref, context)) === null)) {
       inferredType = nmTimedT('mc-member', ref, () => inferMemberReceiverType(objectOrClass!, ref, context));
+      javaInherited = !!inferredType && ref.language === 'java' && !isJavaMemberDeclaredAround(objectOrClass!, ref, context);
       // A field of a built-in type (`string _name`, `int count`) has no project method.
       if (inferredType && /^[a-z]/.test(inferredType)) return null;
     }
@@ -31400,7 +31462,7 @@ function matchMethodCallOn(
       // has none of the project's methods — neither a same-named nested
       // project type's (`Iterator<T> it` beside `UByteArray.Iterator`) nor
       // whatever the name-only strategies below would bind the call to.
-      const type = javaTypeRef(inferredType, ref.filePath, context);
+      const type = javaTypeRef(inferredType, ref.filePath, context, javaInherited);
       if (!type) return null;
       const typedMatch = nmTimedT('mc-rmot', ref, () => resolveOnJavaType(type, methodName!, ref, context));
       if (typedMatch) return typedMatch;
