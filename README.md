@@ -110,7 +110,8 @@
 > - **A sync of a large project is about a third faster.** The project-wide links a sync rebuilds
 >   (callbacks, events, interfaces) are worked out on up to 4 CPU cores, from 20,000 symbols, with the
 >   same links as before. It uses up to about 1 GB more memory while it runs;
->   `CODEGRAPH_RESOLVE_WORKERS=0` turns it off, for a full index too. Not on Windows (fork change).
+>   `CODEGRAPH_RESOLVE_WORKERS=0` turns it off, for a full index too. Not on Windows (fork fix for
+>   upstream #3902, PR #3905).
 > - **A Java `new Outer.Inner(...)` builds Outer's Inner.** It now links the `Inner` that `Outer`
 >   declares, not another class named `Inner` in the package, an import or another
 >   type (fork fix for upstream #3722, PR #3806).
