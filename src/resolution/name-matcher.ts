@@ -18140,13 +18140,30 @@ function javaFunctionFit(arg: string, param: string, context: ResolutionContext)
 }
 
 /**
+ * How an array of `arg` fits a parameter that is an array of another type,
+ * `param`: 1.25 when its elements are references that fit, more than the 1 of
+ * `Object`, which takes any array but is the wider type; -1 when either holds
+ * primitives, which convert only to themselves (commons-lang's
+ * `isSameLength(ints, longs)` is no `isSameLength(int[], int[])`).
+ */
+function javaArrayFit(arg: string, param: string, context: ResolutionContext): number {
+  if (JAVA_PRIMITIVE_TYPES.has(arg) || JAVA_PRIMITIVE_TYPES.has(param)) return -1;
+  // `T[]`, of a type parameter, takes any array of references.
+  if (/^[A-Z]$/.test(param) && jvmTypeDecls(param, context).length === 0) return 1.25;
+  const fit = javaArgumentFit(arg, param, context);
+  return fit > 0 ? 1.25 : fit;
+}
+
+/**
  * How a Java argument of static type `arg` fits a parameter of type `param`:
  * 2 the same type, 1.5 by widening, which Java tries before boxing, 1 by boxing
  * or a supertype, 0 when it can't be told (a type parameter, one library type
- * against another), -1 when the compiler would refuse it.
+ * against another), -1 when the compiler would refuse it. An array fits another
+ * array type as javaArrayFit says.
  */
 function javaArgumentFit(arg: string, param: string, context: ResolutionContext): number {
   if (arg === param) return 2;
+  if (arg.endsWith('[]') && param.endsWith('[]')) return javaArrayFit(arg.slice(0, -2), param.slice(0, -2), context);
   const typeVariable = /^[A-Z][A-Z0-9]{0,2}(?:\[\])*$/;
   if (typeVariable.test(arg) || typeVariable.test(param)) return 0;
   if (arg.startsWith(JAVA_FUNCTION_VALUE)) return javaFunctionFit(arg, param, context);
