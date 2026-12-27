@@ -17,22 +17,39 @@ const caller = (pkg: string, cls: string, name: string, imports = '', body = '',
   `package ${pkg};\n\n${imports}\npublic class ${cls}${header} {\n${body}    static void ${name}(final Matcher m) { m.hit(new char[0], 1); }\n}\n`;
 
 const FILES: Record<string, string> = {
-  'src/p/m/Matcher.java': 'package p.m;\n\npublic interface Matcher {\n    default void hit(char[] s, int at) {}\n}\n',
+  'src/p/m/Matcher.java': 'package p.m;\n\npublic interface Matcher {\n    default void hit(char[] s, int at) {}\n    static void make() {}\n}\n',
   'src/p/Old.java': `package p;
 
 public class Old {
     public static class Matcher extends Old {
+        public static void make() {}
         public void hit(char[] s, int at) {}
     }
     public void hit(char[] s, int at) {}
 }
 `,
+  'src/p/Outer.java': 'package p;\n\npublic interface Outer {\n    class Matcher {\n        public void hit(char[] s, int at) {}\n    }\n}\n',
+  'src/p/Factory.java': 'package p;\n\nimport p.Old.Matcher;\n\npublic class Factory {\n    public Matcher held = new Matcher();\n    public static Matcher make() { return new Matcher(); }\n}\n',
   'src/p/m/Use.java': caller('p.m', 'Use', 'samePackage'),
   // A class of the file that implements the type doesn't inherit its name.
   'src/p/m/UseBeside.java': caller('p.m', 'UseBeside', 'besideAnImplementer', '', '    static class Impl implements Matcher {}\n'),
+  // A class of the file another one extends is not followed again.
+  'src/p/m/Family.java': caller('p.m', 'Family', 'family', '', '    static class Leaf extends Family {}\n', ' implements Matcher'),
   'src/p/other/ByImport.java': caller('p.other', 'ByImport', 'imported', 'import p.m.Matcher;\n'),
   'src/p/other/ByStar.java': caller('p.other', 'ByStar', 'onDemand', 'import p.m.*;\n'),
   'src/p/m/Inherits.java': caller('p.m', 'Inherits', 'inherited', 'import p.Old;\n', '', ' extends Old'),
+  // A supertype written `Old.Matcher` still leads to `Old`, which nests it.
+  'src/p/m/InheritsItself.java': caller('p.m', 'InheritsItself', 'throughItself', 'import p.Old;\n', '', ' extends Old.Matcher'),
+  'src/p/m/Anon.java': 'package p.m;\n\nimport p.Old;\n\npublic class Anon {\n    Object made = new Old() {\n        void anonymous(Matcher m) { m.hit(new char[0], 1); }\n    };\n}\n',
+  'src/p/m/En.java': 'package p.m;\n\nimport p.Outer;\n\npublic enum En implements Outer {\n    A;\n    static void inEnum(Matcher m) { m.hit(new char[0], 1); }\n}\n',
+  'src/p/m/OneLine.java': 'package p.m;\n\npublic class OneLine { static class In extends p.Old { static void oneLine(Matcher m) { m.hit(new char[0], 1); } } }\n',
+  'src/p/Sub.java': 'package p;\n\npublic class Sub extends Old {\n}\n',
+  'src/p/m/ByStatic.java': 'package p.m;\n\nimport static p.Sub.Matcher;\n\npublic class ByStatic {\n    static void staticImport() { Matcher.make(); }\n}\n',
+  // Six levels up.
+  ...Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [`src/p/Deep${n}.java`, `package p;\n\npublic class Deep${n} extends ${n === 1 ? 'Old' : `Deep${n - 1}`} {\n}\n`])),
+  'src/p/m/FarDown.java': caller('p.m', 'FarDown', 'farDown', 'import p.Deep6;\n', '', ' extends Deep6'),
+  // Names another file writes are that file's.
+  'src/p/m/Makes.java': 'package p.m;\n\nimport p.Factory;\n\npublic class Makes extends Factory {\n    static void factoryResult() { Factory.make().hit(new char[0], 1); }\n    void inheritedField() { held.hit(new char[0], 1); }\n}\n',
   'src/p/m/Nests.java': caller('p.m', 'Nests', 'ownNested', '', '    static class Matcher {\n        void hit(char[] s, int at) {}\n    }\n'),
   'src/p/m/NestedImport.java': caller('p.m', 'NestedImport', 'nestedImported', 'import p.Old.Matcher;\n'),
   // The file's own package comes before an on-demand import.
@@ -64,12 +81,22 @@ describe('a Java type that shares its name with a nested class elsewhere', () =>
       .filter((n) => n.name === 'hit').map((n) => n.qualifiedName);
   };
 
-  it.each(['samePackage', 'besideAnImplementer', 'imported', 'onDemand', 'packageOverOnDemand'])('is the top-level type: %s', (name) => {
+  it.each(['samePackage', 'besideAnImplementer', 'family', 'imported', 'onDemand', 'packageOverOnDemand'])('is the top-level type: %s', (name) => {
     expect(hits(name)).toEqual(['p.m::Matcher::hit']);
   });
 
-  it.each(['inherited', 'nestedImported', 'nestedOnDemand'])('is the nested class the file has in reach: %s', (name) => {
+  it.each(['inherited', 'throughItself', 'anonymous', 'oneLine', 'farDown', 'factoryResult', 'inheritedField', 'nestedImported', 'nestedOnDemand'])('is the nested class the file has in reach: %s', (name) => {
     expect(hits(name)).toEqual(['p::Old::Matcher::hit']);
+  });
+
+  it('is the nested class a static import names through a class that inherits it', () => {
+    const from = cg.getNodesByKind('method').find((n) => n.name === 'staticImport')!;
+    expect(cg.getOutgoingEdges(from.id).filter((e) => e.kind === 'calls').map((e) => cg.getNode(e.target)!.qualifiedName)).toEqual(['p::Old::Matcher::make']);
+  });
+
+  // Which of the two nested ones an enum inherits isn't told, only that it is no top-level one.
+  it('is not the top-level type where an enum inherits a nested one', () => {
+    expect(hits('inEnum')).not.toContain('p.m::Matcher::hit');
   });
 
   it('is the nested class the file declares', () => {

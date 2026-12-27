@@ -4755,12 +4755,21 @@ function isPhpClassVisible(candidate: Node, ref: UnresolvedRef, context: Resolut
 }
 
 const JAVA_TYPE_KINDS_VISIBLE: ReadonlySet<string> = new Set(['class', 'interface', 'enum', 'record', 'annotation']);
-const JAVA_FILE_SCOPES = new WeakMap<ResolutionContext, Map<string, { pkg: string; single: Set<string>; demand: Set<string>; singleByName: Map<string, string[]> }>>();
+type JavaFileScope = {
+  pkg: string;
+  single: Set<string>;
+  demand: Set<string>;
+  singleByName: Map<string, string[]>;
+  /** The capitalized names the file writes outside its imports: alone, and after a dot (`Outer.Inner`). */
+  bare: Set<string>;
+  dotted: Set<string>;
+};
+const JAVA_FILE_SCOPES = new WeakMap<ResolutionContext, Map<string, JavaFileScope>>();
 const JAVA_ANCESTORS = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
 /** A Java file's package, its single-type imports and its on-demand (`.*`) imports, static ones included. */
 /** A Java file's package and imports; `singleByName` keys its single-type imports by their last name. */
-function javaFileScope(file: string, context: ResolutionContext): { pkg: string; single: Set<string>; demand: Set<string>; singleByName: Map<string, string[]> } {
+function javaFileScope(file: string, context: ResolutionContext): JavaFileScope {
   let memo = JAVA_FILE_SCOPES.get(context);
   if (!memo) JAVA_FILE_SCOPES.set(context, (memo = new Map()));
   const hit = memo.get(file);
@@ -4777,7 +4786,10 @@ function javaFileScope(file: string, context: ResolutionContext): { pkg: string;
     if (named) named.push(fqn);
     else singleByName.set(last, [fqn]);
   }
-  const scope = { pkg, single, demand, singleByName };
+  const bare = new Set<string>();
+  const dotted = new Set<string>();
+  for (const m of text.replace(/^\s*import\b[^;]*;/gm, '').matchAll(/(\.\s*)?\b([A-Z][\w$]*)/g)) (m[1] ? dotted : bare).add(m[2]!);
+  const scope = { pkg, single, demand, singleByName, bare, dotted };
   memo.set(file, scope);
   return scope;
 }
@@ -5048,19 +5060,58 @@ function isJavaTypeVisible(candidate: Node, ref: UnresolvedRef, context: Resolut
 /**
  * Whether Java file `filePath` may mean the nested type `n` by its simple name,
  * whatever else has the name: it declares `n`, imports it by name, or one of its
- * classes inherits it from `n`'s owner. Any other nested type is written
+ * types inherits it from `n`'s owner. Any other nested type is written
  * `Outer.Inner`, unless `import p.Outer.*` supplies it: commons-text's private
  * `StrMatcher.StringMatcher` says nothing of what `StringMatcher` is in the
- * files beside the interface of the name.
+ * files beside the interface of the name. A name the file doesn't write is one
+ * read in another file (an inherited field's type), which this can't judge.
  */
 function isJavaNestedNameInReach(n: Node, filePath: string, context: ResolutionContext): boolean {
   if (n.filePath === filePath) return true;
   const here = javaFileScope(filePath, context);
-  const ownerQn = n.qualifiedName.slice(0, n.qualifiedName.lastIndexOf('::'));
-  if (here.single.has(javaTypeFqn(n))) return true;
-  // (`class Mine implements Matcher` is no way to inherit a `Matcher`.)
-  const ancestors = javaFileAncestors(filePath, context, n.name);
-  return ancestors.size > 0 && context.getNodesByQualifiedName(ownerQn).some((o) => ancestors.has(o.id));
+  if (!here.bare.has(n.name) || here.single.has(javaTypeFqn(n))) return true;
+  const inherited = javaInheritedOwners(filePath, n.name, context);
+  return inherited.size > 0 && context.getNodesByQualifiedName(n.qualifiedName.slice(0, n.qualifiedName.lastIndexOf('::'))).some((o) => inherited.has(o.id));
+}
+
+/** Per context: a Java file, and the name in question → javaInheritedOwners. */
+const JAVA_INHERITED_OWNERS = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
+
+/**
+ * The Java types that the types of `filePath` extend or implement at any level,
+ * enums and anonymous classes among them, whose nested types those name without
+ * a qualifier. A supertype written `name` itself, as in `class Mine implements
+ * Matcher`, is no way to inherit a `Matcher`: it is followed to a nested type
+ * only where its file imports that one or writes `Outer.Matcher`.
+ */
+function javaInheritedOwners(filePath: string, name: string, context: ResolutionContext): Set<string> {
+  let memo = JAVA_INHERITED_OWNERS.get(context);
+  if (!memo) JAVA_INHERITED_OWNERS.set(context, (memo = new Map()));
+  const key = `${filePath}\0${name}`;
+  const hit = memo.get(key);
+  if (hit) return hit;
+  const types = (ns: Node[]): Node[] => ns.filter((n) => n.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(n.kind));
+  const seen = new Set<string>();
+  const queue = types(context.getNodesInFile(filePath));
+  for (const n of queue) seen.add(n.id);
+  for (let i = 0; i < queue.length; i++) {
+    const cls = queue[i]!;
+    const anon = /^<([A-Za-z_$][\w$]*)\$anon@\d+>$/.exec(cls.name)?.[1];
+    for (const sup of anon ? [anon, ...declaredSupertypes(cls, context)] : declaredSupertypes(cls, context)) {
+      let decls = types(context.getNodesByName(sup));
+      if (sup === name) {
+        const scope = javaFileScope(cls.filePath, context);
+        if (!scope.dotted.has(name)) decls = decls.filter((n) => scope.single.has(javaTypeFqn(n)));
+      }
+      for (const decl of decls) {
+        if (seen.has(decl.id)) continue;
+        seen.add(decl.id);
+        queue.push(decl);
+      }
+    }
+  }
+  memo.set(key, seen);
+  return seen;
 }
 
 /**
@@ -5071,14 +5122,16 @@ function isJavaNestedNameInReach(n: Node, filePath: string, context: ResolutionC
  * rejects such a name as ambiguous. Undefined when this decides nothing — no
  * project class of the name is in reach that way, a nested type the file may
  * mean by it has the name (isJavaTypeVisible's to judge), or one step holds two
- * classes of one fully qualified name (copies in two modules).
+ * classes of one fully qualified name (copies in two modules). With `elsewhere`
+ * the name was read in another file (a factory's return type), where a nested
+ * type may be what it means.
  */
-function javaClassInScope(name: string, filePath: string, context: ResolutionContext): Node | null | undefined {
+function javaClassInScope(name: string, filePath: string, context: ResolutionContext, elsewhere = false): Node | null | undefined {
   const named = context.getNodesByName(name).filter((n) => n.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(n.kind));
   if (named.length === 0) return undefined;
   const pkgOf = (n: Node): string => javaFileScope(n.filePath, context).pkg;
   const nested = new Set(named.filter((n) => n.qualifiedName !== (pkgOf(n) ? `${pkgOf(n)}::${name}` : name)));
-  if ([...nested].some((n) => isJavaNestedNameInReach(n, filePath, context))) return undefined;
+  if (nested.size > 0 && (elsewhere || [...nested].some((n) => isJavaNestedNameInReach(n, filePath, context)))) return undefined;
   const all = named.filter((n) => !nested.has(n));
   if (all.length === 0) return undefined;
   const one = (found: Node[]): Node | undefined => (found.length === 1 ? found[0] : undefined);
@@ -5087,6 +5140,8 @@ function javaClassInScope(name: string, filePath: string, context: ResolutionCon
   const here = javaFileScope(filePath, context);
   const imported = all.filter((n) => here.single.has(pkgOf(n) ? `${pkgOf(n)}.${name}` : name));
   if (imported.length > 0) return one(imported);
+  // `import static o.Sub.X` of an `X` that `Sub` inherits names no type by its own path.
+  if (nested.size > 0 && here.singleByName.has(name)) return undefined;
   const local = all.filter((n) => pkgOf(n) === here.pkg);
   if (local.length > 0) return one(local);
   if ([...nested].some((n) => here.demand.has(n.qualifiedName.slice(0, n.qualifiedName.lastIndexOf('::')).replace(/::/g, '.')))) return undefined;
@@ -24751,7 +24806,32 @@ export function matchDottedCallChain(
   // calls `Builder` (#3729).
   const nested = ref.language === 'java' ? javaFactoryNestedReturnType(factoryClass, factoryMethod, context) : undefined;
   if (nested) return resolveMethodOnType(nested.qualifiedName, method, ref, context, 0.85, 'instance-method');
-  return resolveMethodOnType(ret, method, ref, context, 0.85, 'instance-method', importedFqnOf(ret, ref, context));
+  const written = ref.language === 'java' ? javaFactoryReturnType(factoryClass, factoryMethod, ref, context) : undefined;
+  return resolveMethodOnType(ret, method, ref, context, 0.85, 'instance-method',
+    written ? javaTypeFqn(written) : importedFqnOf(ret, ref, context, true));
+}
+
+/**
+ * The project's Java type that the return type of `<factoryClass>.<factoryMethod>`
+ * means in the file that declares it. When the calling file says which class
+ * `factoryClass` is, only that one's methods count: commons-lang has a
+ * `FailableFunction.identity()` beside a nested `Functions.FailableFunction`.
+ * Undefined when that isn't settled, or the factories don't all mean one type.
+ */
+function javaFactoryReturnType(factoryClass: string, factoryMethod: string, ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
+  const owner = javaClassInScope(factoryClass, ref.filePath, context);
+  const want = `${factoryClass}::${factoryMethod}`;
+  let found: Node | undefined;
+  for (const factory of context.getNodesByName(factoryMethod)) {
+    if (factory.kind !== 'method' || factory.language !== 'java' || !factory.returnType) continue;
+    if (owner ? factory.qualifiedName !== `${owner.qualifiedName}::${factoryMethod}`
+      : factory.qualifiedName !== want && !factory.qualifiedName.endsWith(`::${want}`)) continue;
+    const ret = factory.returnType.trim();
+    const type = /^[A-Z][\w$]*$/.test(ret) ? javaClassInScope(ret, factory.filePath, context) : undefined;
+    if (!type || (found && found.id !== type.id)) return undefined;
+    found = type;
+  }
+  return found;
 }
 
 /**
@@ -24791,6 +24871,8 @@ function importedFqnOf(
   typeName: string,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  /** The name is written in another file, as a factory's return type is. */
+  elsewhere = false,
 ): string | undefined {
   const imports = context.getImportMappings(ref.filePath, ref.language);
   const imported = imports.find((i) => i.localName === typeName)?.source;
@@ -24798,7 +24880,7 @@ function importedFqnOf(
   // A Java class the file names without importing it by name: its own
   // package's, or the one its on-demand imports supply (#3291), which the
   // import mappings don't list.
-  const scoped = javaClassInScope(typeName, ref.filePath, context);
+  const scoped = javaClassInScope(typeName, ref.filePath, context, elsewhere);
   return scoped ? javaTypeFqn(scoped) : undefined;
 }
 
@@ -25279,16 +25361,11 @@ function isJavaTypeNameable(decl: Node, filePath: string, context: ResolutionCon
 /** Per-context memo: Java file → ids of the classes its classes extend or implement. */
 const JAVA_FILE_ANCESTORS = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
-/**
- * The Java classes and interfaces the classes of `filePath` extend or implement,
- * up to five levels up; without those they reach only by writing `except` in
- * their own headers, when it is given.
- */
-function javaFileAncestors(filePath: string, context: ResolutionContext, except = ''): Set<string> {
+/** The Java classes and interfaces the classes of `filePath` extend or implement, up to five levels up. */
+function javaFileAncestors(filePath: string, context: ResolutionContext): Set<string> {
   let memo = JAVA_FILE_ANCESTORS.get(context);
   if (!memo) JAVA_FILE_ANCESTORS.set(context, (memo = new Map()));
-  const key = except ? `${filePath}\0${except}` : filePath;
-  const hit = memo.get(key);
+  const hit = memo.get(filePath);
   if (hit) return hit;
   const classes = context.getNodesInFile(filePath).filter((n) => n.language === 'java' && isMethodOwnerKind(n));
   const seen = new Set<string>(classes.map((c) => c.id));
@@ -25298,7 +25375,6 @@ function javaFileAncestors(filePath: string, context: ResolutionContext, except 
     const next: Node[] = [];
     for (const cls of frontier) {
       for (const sup of declaredSupertypes(cls, context)) {
-        if (depth === 0 && sup === except) continue;
         for (const decl of context.getNodesByName(sup)) {
           if (decl.language !== 'java' || !isMethodOwnerKind(decl) || seen.has(decl.id)) continue;
           seen.add(decl.id);
@@ -25309,7 +25385,7 @@ function javaFileAncestors(filePath: string, context: ResolutionContext, except 
     }
     frontier = next;
   }
-  memo.set(key, ancestors);
+  memo.set(filePath, ancestors);
   return ancestors;
 }
 
@@ -26422,6 +26498,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   SOLIDITY_SUPERS.delete(context);
   DECLARED_SUPERS.delete(context);
   JAVA_FILE_ANCESTORS.delete(context);
+  JAVA_INHERITED_OWNERS.delete(context);
   INHERITED_METHODS.delete(context);
   FILE_METHODS.delete(context);
   SUPERTYPE_WALKS.delete(context);
@@ -27556,7 +27633,9 @@ function classHeadSupertypes(cls: Node, context: ResolutionContext): string[] {
   const lines = context.getFileLines?.(cls.filePath) ?? context.readFile(cls.filePath)?.split(/\r?\n/) ?? [];
   let depth = 0;
   let head = '';
-  for (const ch of lines.slice(cls.startLine - 1, cls.startLine + 8).join(' ').replace(/\/\/[^\n]*|\/\*.*?\*\//g, ' ')) {
+  // `class A { static class B extends C {`: a Java class's head starts where the class does.
+  const text = lines.slice(cls.startLine - 1, cls.startLine + 8).join(' ').slice(cls.language === 'java' ? cls.startColumn : 0);
+  for (const ch of text.replace(/\/\/[^\n]*|\/\*.*?\*\//g, ' ')) {
     if (ch === '{' && depth === 0) break;
     if (ch === '<' || ch === '(') depth++;
     else if (ch === '>' || ch === ')') depth = Math.max(0, depth - 1);
