@@ -83,6 +83,9 @@
 >   `parent.extend()` links the right method (fork fix for upstream #3572, PR #3616).
 > - **A Python call through a parameter or local is not the imported function of that name.** `def run(helper): helper()`
 >   no longer links to the file's imported `helper`; `helper=helper` defaults still do (fork fix for upstream #3649; upstream PR #3652).
+> - **Java overloads follow array arguments, calls after `new` and nested namesakes.** An `int[]` no
+>   longer matches a `long[]` parameter, `new Builder().append(a, b)` picks its overload by its arguments,
+>   and a nested class elsewhere no longer takes the calls of a same-named type (fork #54).
 > - **A Java call only a superclass's overload fits links that method.** `doc.text()` on a class
 >   that declares only `text(String)` and inherits `text()` now links the inherited `text()`, not the
 >   class's own; any doubt leaves the call where it was (fork fix for upstream #3721, PR #3743).
