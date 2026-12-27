@@ -22,6 +22,7 @@ const OVERLOADS = [
   'built(String x)', 'built(int[] x)', 'built(int[][] x)',
   '<T extends Number> bound(T[] x)', 'bound(Object x)',
   '<T> near(T[] x)', 'near(Animal[] x)',
+  'invoke(Object... x)', 'invoke(Object[] x, Class<?>[] y)',
 ];
 const holder = (name: string, overloads: string[]): string =>
   `package a;\n\npublic class ${name} {\n${overloads.map((o) => `    public static ${o.replace(/^(<.*?> )?/, '$1void ')} {}`).join('\n')}\n}\n`;
@@ -59,6 +60,8 @@ const CALLS: Array<[string, string]> = [
   ['built(new int[][] {{1}})', 'int[][]'],
   // A `T extends Number` is no `String`.
   ['bound(ss)', 'Object'],
+  // Nor is a `String[]` a `Class<?>[]`.
+  ['invoke(ss, ss)', 'Object...'],
 ];
 const user = (cls: string): string =>
   `package a;\n\npublic class Use${cls} {\n    void run(int[] is, long[] ls, String[] ss, Object[] os, int[][] grid, Dog[] ds, Integer[] boxed) {\n${CALLS.map(([call]) => `        ${cls}.${call};`).join('\n')}\n    }\n}\n`;

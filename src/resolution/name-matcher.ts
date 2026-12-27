@@ -18360,7 +18360,8 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
       : Math.max(javaArgumentFit(type, param.array ?? `${param.type}[]`, context), Math.min(1, javaArgumentFit(type, param.type, context)));
   };
   // An array that can't be told (`Number[]`, for an `Integer[]`) may be the closer
-  // one beside an `Object[]`, so it counts as much.
+  // one beside an `Object[]`, so it counts as much. A `String[]` is told: what a
+  // String extends is known, so only a type parameter is left open.
   const objects = types.map((type, i) => !!type?.endsWith('[]') && counted.some(({ params }) => fitOf(params, i) === JAVA_OBJECT_ARRAY_FIT));
   let best = -1;
   let fitting: Node[] = [];
@@ -18371,8 +18372,9 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
       const type = types[i];
       if (type === null || type === undefined) continue;
       const fit = fitOf(params, i);
-      const arrays = params[Math.min(i, params.length - 1)]!.type.endsWith('[]');
-      score = fit < 0 ? -1 : score + (fit === 0 && arrays && objects[i] ? JAVA_OBJECT_ARRAY_FIT : fit);
+      const array = params[Math.min(i, params.length - 1)]!.type;
+      const open = array.endsWith('[]') && (type !== 'String[]' || /^[A-Z][A-Z0-9]{0,2}\[\]$/.test(array));
+      score = fit < 0 ? -1 : score + (fit === 0 && open && objects[i] ? JAVA_OBJECT_ARRAY_FIT : fit);
     }
     if (score < 0) continue;
     // Java tries a call without variable arity first, if it can make that call:
