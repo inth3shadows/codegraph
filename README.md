@@ -107,6 +107,10 @@
 >   project, or one that sets the name without a `def`, comes first (upstream
 >   [#3218](https://github.com/colbymchenry/codegraph/pull/3218) by nilotpal-n7, with fork fixes for
 >   `super(Other, self)` over several lines, parents that share an outside class, and deep hierarchies).
+> - **A sync of a large project is about a third faster.** The project-wide links a sync rebuilds
+>   (callbacks, events, interfaces) are worked out on up to 4 CPU cores, from 20,000 symbols, with the
+>   same links as before. It uses up to about 1 GB more memory while it runs;
+>   `CODEGRAPH_RESOLVE_WORKERS=0` turns it off, for a full index too. Not on Windows (fork change).
 > - **A Java `new Outer.Inner(...)` builds Outer's Inner.** It now links the `Inner` that `Outer`
 >   declares, not another class named `Inner` in the package, an import or another
 >   type (fork fix for upstream #3722, PR #3806).
