@@ -22,6 +22,9 @@ const CALLS: Array<[string, string]> = [
   ['new Build().add(s)', 'String'],
   ['new Build().add(a)', 'int'],
   ['new More().add(\'x\', \'y\')', 'char,char'],
+  // An `ArrayList` isn't known to be a `Collection` here, so nothing says to leave the overload found.
+  ['new Take().take(list)', 'Collection<String>'],
+  ['new Take().take(new ArrayList<String>())', 'Collection<String>'],
   // The inner call's arguments are its own.
   ['new Build().add(new Build().add(a, b))', 'String | int,int'],
 ];
@@ -39,11 +42,14 @@ public class Build {
     public String add(int x) { return null; }
 }
 `,
+  'src/a/Take.java': 'package a;\n\nimport java.util.Collection;\n\npublic class Take {\n    public String take(Collection<String> x) { return null; }\n    public String take(Object x) { return null; }\n}\n',
   'src/a/More.java': 'package a;\n\npublic class More extends Build {\n    public String add(char x, char y) { return null; }\n}\n',
   'src/a/Use.java': `package a;
 
+import java.util.ArrayList;
+
 public class Use {
-    void run(int a, int b, String s, Object o, int[] is, long[] ls) {
+    void run(int a, int b, String s, Object o, int[] is, long[] ls, ArrayList<String> list) {
 ${CALLS.map(([call]) => `        ${call};`).join('\n')}
         new Build()
                 .add(o, o);

@@ -2852,7 +2852,7 @@ export class ReferenceResolver {
       // Java picks among the overloads of the class it builds by the arguments,
       // as for any other call: `new Builder().append(a, b)` is not the first
       // `append` Builder declares.
-      if (match && ref.language === 'java' && NEW_RECEIVER_SHAPE.test(ref.referenceName)) match = retargetSelfOverload(match, ref, this.context);
+      if (match && ref.language === 'java' && NEW_RECEIVER_SHAPE.test(ref.referenceName)) match = retargetSelfOverload(match, ref, this.context, true);
       if (match) resolved.push(match);
       await maybeYield();
     }

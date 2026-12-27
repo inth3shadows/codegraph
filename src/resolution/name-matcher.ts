@@ -4813,12 +4813,29 @@ function javaReceiverClassVisible(candidate: Node, ref: UnresolvedRef, context: 
   return here.single.has(`${pkg}.${top}`) || here.demand.has(pkg);
 }
 
+/** How many lines of a Java type are read for its head, which its annotations open. */
+const JAVA_HEAD_LINES = 40;
+
 /** The simple names a Java type's own header extends or implements. */
 function javaHeaderSupertypes(decl: Node, context: ResolutionContext): string[] {
   const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
+  // Up to the body's `{`, without what `(…)` holds: `@SuppressWarnings({"a", "b"})`, a record's components.
   let header = '';
-  for (let i = decl.startLine - 1; i < Math.min(lines.length, decl.startLine + 6) && !header.includes('{'); i++) header += `${lines[i] ?? ''} `;
-  const list = /\b(?:extends|implements)\b([^{]*)/.exec(header.split('{')[0]!)?.[1] ?? '';
+  let depth = 0;
+  for (let i = decl.startLine - 1, end = Math.min(lines.length, i + JAVA_HEAD_LINES), open = false; i < end && !open; i++) {
+    const line = (lines[i] ?? '').slice(i === decl.startLine - 1 ? decl.startColumn : 0).replace(/"(?:\\.|[^"\\])*"|\/\/.*|\/\*.*?\*\//g, ' ');
+    for (const ch of line) {
+      if (ch === '{' && depth === 0) {
+        open = true;
+        break;
+      }
+      if (ch === '(') depth++;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (depth === 0) header += ch;
+    }
+    header += ' ';
+  }
+  const list = /\b(?:extends|implements)\b(.*)/.exec(header.replace(/<[^<>]*(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>[^<>]*)*>/g, ''))?.[1] ?? '';
   const names: string[] = [];
   for (const m of list.replace(/<[^<>]*(?:<[^<>]*>[^<>]*)*>/g, '').matchAll(/([A-Za-z_]\w*)\s*(?=,|$|\bimplements\b|\s*$)/g)) {
     if (m[1] !== 'implements' && m[1] !== 'extends') names.push(m[1]!);
@@ -18016,7 +18033,7 @@ function javaErasure(name: string, n: Node, context: ResolutionContext): string 
   const own = javaTypeParametersAt(lines, n, JAVA_METHOD_TYPE_PARAMETERS);
   let bound = own.get(name);
   for (let hops = 0; bound !== undefined && own.has(bound) && hops < 8; hops++) bound = own.get(bound); // `<A, B extends A>`
-  return bound !== undefined && /^[A-Z][A-Z0-9]{0,2}$/.test(bound) ? undefined : bound;
+  return bound !== undefined && (own.has(bound) || /^[A-Z][A-Z0-9]{0,2}$/.test(bound)) ? undefined : bound;
 }
 
 /** Per context: a Java overload's id → its parameters; null when they can't be read. */
@@ -18030,7 +18047,7 @@ function javaOverloadParameters(n: Node, context: ResolutionContext): JavaParame
     params = n.language === 'java' ? javaParameters(n.signature) : null;
     // A type parameter takes what it erases to: `T[]` what an `Object[]` does.
     for (const p of params ?? []) {
-      const variable = /^([A-Z][A-Z0-9]{0,2})((?:\[\])*)$/.exec(p.type);
+      const variable = /^([A-Za-z_$][\w$]*)((?:\[\])*)$/.exec(p.type);
       const erased = variable && javaErasure(variable[1]!, n, context);
       if (erased) {
         p.variable = p.type;
@@ -18294,6 +18311,7 @@ function javaFunctionFit(arg: string, param: string, context: ResolutionContext)
 function javaArrayFit(arg: string, param: string, context: ResolutionContext): number {
   if (JAVA_PRIMITIVE_TYPES.has(arg) || JAVA_PRIMITIVE_TYPES.has(param)) return -1;
   if (param === 'Object') return JAVA_OBJECT_ARRAY_FIT;
+  if (isJavaKnownSupertype(arg, param, context)) return JAVA_NEAR_ARRAY_FIT;
   const fit = javaArgumentFit(arg, param, context);
   if (fit <= 0) return fit === 0 && JAVA_FINAL_TYPES.has(param) ? -1 : fit;
   // `Dog[][]` is nearer an `Animal[][]` than an `Object[][]`, and that than an `Object[]`.
@@ -18311,22 +18329,22 @@ const JAVA_CLASS_SUPERTYPES: ReadonlySet<string> = new Set(['Type', 'GenericDecl
 /** What every enum is, though its header doesn't say. */
 const JAVA_ENUM_SUPERTYPES: ReadonlySet<string> = new Set(['Enum', 'Comparable', 'Serializable', 'Constable']);
 
-/** Whether `up` is a supertype of `type`, a `Class` or a primitive's wrapper: an `Integer` is a `Number`, a `Boolean` isn't. */
-function isJavaKnownSupertype(type: string, up: string): boolean {
-  if (type === 'String' || !JAVA_FINAL_TYPES.has(type)) return false;
+/** Whether `up` is a supertype no header names of `type`, an enum, a `Class` or a primitive's wrapper: an `Integer` is a `Number`, a `Boolean` isn't. */
+function isJavaKnownSupertype(type: string, up: string, context: ResolutionContext): boolean {
   if (type === 'Class') return JAVA_CLASS_SUPERTYPES.has(up);
-  if (up === 'Number') return type !== 'Boolean' && type !== 'Character';
-  return up === 'Comparable' || up === 'Serializable' || up === 'Constable';
+  if (JAVA_FINAL_TYPES.has(type) && type !== 'String') {
+    return up === 'Comparable' || up === 'Serializable' || up === 'Constable' || (up === 'Number' && type !== 'Boolean' && type !== 'Character');
+  }
+  return JAVA_ENUM_SUPERTYPES.has(up) && jvmTypeDecls(type, context).some((d) => d.language === 'java' && d.kind === 'enum');
 }
 
 /** JDK classes nothing extends, and whose supertypes are known. */
 const JAVA_FINAL_TYPES: ReadonlySet<string> = new Set(['String', 'Class', ...Object.values(JAVA_BOXED)]);
 
 /**
- * Whether an array of `arg` may be one of `param` for all that can be told:
- * `param` is a type parameter, or both leave room for a supertype of a library
- * the project doesn't hold. An `Integer` may be a `Number`, never a `Class`; a
- * project's `Dog` is one only if something it extends isn't the project's.
+ * Whether an array of `arg`, not known to be one of `param`, may be one for all
+ * that can be told. Not where what `arg` is, is known (a `String`, an `Integer`)
+ * and `param` is a type of the JDK, nor for a JDK type nothing extends.
  */
 function mayBeJavaArrayOf(arg: string, param: string, context: ResolutionContext): boolean {
   const element = (type: string): string => type.replace(/(?:\[\])+$/, '');
@@ -18334,7 +18352,7 @@ function mayBeJavaArrayOf(arg: string, param: string, context: ResolutionContext
   const to = element(param);
   if (/^[A-Z][A-Z0-9]{0,2}$/.test(to)) return true;
   if (JAVA_FINAL_TYPES.has(to) || of === 'String') return false;
-  if (JAVA_FINAL_TYPES.has(of)) return isJavaKnownSupertype(of, to);
+  if (JAVA_FINAL_TYPES.has(of)) return isJavaKnownSupertype(of, to, context);
   if (to === 'Record') return true; // Nor does a record's header say so.
   const isProjects = (name: string): boolean => jvmTypeDecls(name, context).some((n) => n.language === 'java');
   return !isProjects(of) || jvmTypeDecls(of, context).some((d) => [...javaAncestorNames(d.qualifiedName, context)].some((up) => !isProjects(up)));
@@ -18368,13 +18386,13 @@ function javaArgumentFit(arg: string, param: string, context: ResolutionContext)
     const unboxed = Object.keys(JAVA_BOXED).find((p) => JAVA_BOXED[p] === arg);
     return unboxed !== undefined && (unboxed === param || JAVA_WIDENED[unboxed]?.includes(param)) ? 1 : -1;
   }
-  if (param === 'Object' || isJavaKnownSupertype(arg, param)) return 1;
+  if (param === 'Object') return 1;
   // An array is an `Object`, a `Serializable` and a `Cloneable`, and nothing else.
   if (arg.endsWith('[]') && (JAVA_FINAL_TYPES.has(param) || param === 'Number' || param === 'Comparable' || param === 'CharSequence')) return -1;
   if (arg.endsWith('[]') !== param.endsWith('[]')) return param === 'Serializable' || param === 'Cloneable' ? 1 : param.endsWith('[]') ? -1 : refused(param);
   if (arg === 'String') return JAVA_STRING_SUPERTYPES.has(param) ? 1 : valueRefused(param);
   const bare = param.replace(/(?:\[\])+$/, '');
-  if (projectType(arg).some((d) => javaAncestorNames(d.qualifiedName, context).has(bare) || (d.kind === 'enum' && JAVA_ENUM_SUPERTYPES.has(bare)))) return 1;
+  if (projectType(arg).some((d) => javaAncestorNames(d.qualifiedName, context).has(bare))) return 1;
   return refused(param);
 }
 
@@ -18385,9 +18403,10 @@ function javaArgumentFit(arg: string, param: string, context: ResolutionContext)
  * read (a Kotlin overload's isn't Java's) or none fits. jsoup's
  * `super.before(node)`, with `node` a `Node`, is `before(Node)`, and rocksdb's
  * `it.seek(k2)`, with `k2` a `ByteBuffer`, is `seek(ByteBuffer)`: not the first
- * declared.
+ * declared. `found` stays the one while no argument rules it out and one can't be
+ * told: an `ArrayList` may well be the `Collection` it takes, before an `Object`.
  */
-function javaOverloadsFitting(overloads: Node[], written: string, ref: UnresolvedRef, context: ResolutionContext): Node[] | null {
+function javaOverloadsFitting(overloads: Node[], written: string, ref: UnresolvedRef, context: ResolutionContext, found?: string): Node[] | null {
   const args = written.trim() === '' ? [] : splitCppTopLevel(written);
   const counted: Array<{ n: Node; params: JavaParameter[] }> = [];
   for (const n of overloads) {
@@ -18415,19 +18434,23 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
       const fit = javaArgumentFit(type, param.type, context);
       // A plain `T` takes any value within its bound, which says nothing for it.
       // (An array it does take, where few other types do.)
-      return param.variable && !param.variable.endsWith(']') && !type?.endsWith('[]') ? Math.min(0, fit) : fit;
+      return param.variable && !param.variable.endsWith(']') ? Math.min(type?.endsWith('[]') ? 0.75 : 0, fit) : fit;
     }
     // Nor does a `T...`, of one value.
     return Math.max(wholeArray(params, i), Math.min(param.variable && !param.variable.endsWith(']') ? 0 : 1, javaArgumentFit(type, param.type, context)));
   };
-  // An array that can't be told (`Number[]`, for an `Integer[]`) may be the closer
-  // one beside an `Object[]`, so it counts as much.
-  const objects = types.map((type, i) => (type?.endsWith('[]') ? Math.max(0, ...counted.map(({ params }) => fitOf(params, i)).filter(isJavaObjectArrayFit)) : 0));
+  // An array that can't be told (`InputStream[]`, for a `FileInputStream[]`) may be
+  // the closer one beside an `Object[]`, so it counts as much. Beside an
+  // `Object...` it is no likelier than any other.
+  const objects = types.map((type, i) => (type?.endsWith('[]') ? Math.max(0, ...counted
+    .filter(({ params }) => !params[params.length - 1]!.varargs || params[params.length - 1]!.variable)
+    .map(({ params }) => fitOf(params, i)).filter(isJavaObjectArrayFit)) : 0));
   let best = -1;
   let fitting: Node[] = [];
   for (const { n, params } of counted) {
     const last = params[params.length - 1];
     let score = 0;
+    let untold = false;
     for (let i = 0; i < args.length && score >= 0; i++) {
       const type = types[i];
       if (type === null || type === undefined) continue;
@@ -18435,8 +18458,10 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
       const array = params[Math.min(i, params.length - 1)]!.type;
       const open = objects[i]! > 0 && array.endsWith('[]') && mayBeJavaArrayOf(type, array, context);
       score = fit < 0 ? -1 : score + (fit === 0 && open ? objects[i]! : fit);
+      if (fit === 0) untold = true;
     }
     if (score < 0) continue;
+    if (untold && n.id === found) return [n];
     // Java tries a call without variable arity first, if it can make that call:
     // an argument that can't be read says nothing of that.
     const rank = last?.varargs && types.every((type) => type) && wholeArray(params, args.length - 1) < 0 ? score - 0.5 : score;
@@ -26965,6 +26990,11 @@ const MEMBER_TYPE_NON_TYPES: ReadonlySet<string> = new Set([
  * TraceJsonWriter went to TraceJsonWriter's own `WriteValue` by name.
  */
 function inferMemberReceiverType(receiver: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
+  return inferMemberReceiver(receiver, ref, context)?.type ?? null;
+}
+
+/** inferMemberReceiverType's answer, with the file whose text names the type. */
+function inferMemberReceiver(receiver: string, ref: UnresolvedRef, context: ResolutionContext): { type: string; file: string } | null {
   const name = receiver.replace(/^(?:this|self)\./, '');
   if (!/^[A-Za-z_]\w*$/.test(name)) return null;
   // The class and the function around each line, read once for the file.
@@ -26999,14 +27029,9 @@ function inferMemberReceiverType(receiver: string, ref: UnresolvedRef, context: 
   return fn && bindsNameItself(fn, name, context) ? null : found;
 }
 
-/** Whether a type of the calling file declares the member `receiver`, so its type is a name that file writes. */
-function isJavaMemberDeclaredInFile(receiver: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  const name = receiver.replace(/^this\./, '');
-  return context.getNodesInFile(ref.filePath).some((n) => MEMBER_CLASS_KINDS.has(n.kind) && classMemberType(n, name, context) !== null);
-}
-
 const MEMBER_SHADOWS = new WeakMap<ResolutionContext, Map<string, boolean>>();
-const MEMBER_WALKS = new WeakMap<ResolutionContext, Map<string, string | null>>();
+/** … → the type, and the file whose text names it. */
+const MEMBER_WALKS = new WeakMap<ResolutionContext, Map<string, { type: string; file: string } | null>>();
 
 /** Whether a C# / Java / Kotlin function body binds `name` itself — a `var`/`val`, an `out` or loop variable, a lambda parameter. */
 function bindsNameItself(fn: Node, name: string, context: ResolutionContext): boolean {
@@ -27030,12 +27055,12 @@ function bindsNameItself(fn: Node, name: string, context: ResolutionContext): bo
  * class carrying what its type parameters stand for in the class the walk
  * came from (`: IntegrationTest<DatabaseInitializer>`).
  */
-function memberTypeThroughHierarchy(cls: Node, name: string, context: ResolutionContext): string | null {
+function memberTypeThroughHierarchy(cls: Node, name: string, context: ResolutionContext): { type: string; file: string } | null {
   let memo = MEMBER_WALKS.get(context);
   if (!memo) MEMBER_WALKS.set(context, (memo = new Map()));
   const key = `${cls.id}|${name}`;
   if (memo.has(key)) return memo.get(key)!;
-  let result: string | null = null;
+  let result: { type: string; file: string } | null = null;
   // At most eight classes are visited, each the first time it is reached.
   // So a class already queued or visited is not queued again (its first
   // entry is the one visited), nothing is queued once the classes waiting
@@ -27045,9 +27070,9 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
   // reading the head of each.
   const seen = new Set<string>();
   const queued = new Set<string>([cls.id]);
-  const queue: Array<{ type: Node; given: string[] | null }> = [{ type: cls, given: null }];
+  const queue: Array<{ type: Node; given: string[] | null; by: string }> = [{ type: cls, given: null, by: cls.filePath }];
   while (queue.length > 0 && seen.size < 8) {
-    const { type, given: passed } = queue.shift()!;
+    const { type, given: passed, by } = queue.shift()!;
     if (seen.has(type.id)) continue;
     seen.add(type.id);
     queued.delete(type.id);
@@ -27057,7 +27082,7 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
     const found = classMemberType(type, name, context);
     if (found) {
       if (type === cls) {
-        result = found;
+        result = { type: found, file: type.filePath };
         break;
       }
       // A member typed by the declaring class's own type parameter
@@ -27065,11 +27090,11 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
       // gave it, else its bound — with neither, only `object`'s members.
       const given = args.get(found);
       if (given) {
-        result = given;
+        result = { type: given, file: by };
         break;
       }
       const bound = typeParameterBoundIn(found, [type], context);
-      result = bound === undefined ? found : bound ?? 'object';
+      result = { type: bound === undefined ? found : bound ?? 'object', file: type.filePath };
       break;
     }
     for (const sup of classHeadSupertypes(type, context)) {
@@ -27080,7 +27105,7 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
         if (decl.language !== type.language || !MEMBER_CLASS_KINDS.has(decl.kind)) continue;
         if (seen.has(decl.id) || queued.has(decl.id)) continue;
         queued.add(decl.id);
-        queue.push({ type: decl, given });
+        queue.push({ type: decl, given, by: args.size > 0 ? by : type.filePath });
       }
     }
   }
@@ -27704,7 +27729,7 @@ function classHeadSupertypes(cls: Node, context: ResolutionContext): string[] {
   let depth = 0;
   let head = '';
   // `class A { static class B extends C {`: a Java class's head starts where the class does.
-  const text = lines.slice(cls.startLine - 1, cls.startLine + 8).join(' ').slice(cls.language === 'java' ? cls.startColumn : 0);
+  const text = lines.slice(cls.startLine - 1, cls.startLine + (cls.language === 'java' ? JAVA_HEAD_LINES : 8)).join(' ').slice(cls.language === 'java' ? cls.startColumn : 0);
   for (const ch of text.replace(/\/\/[^\n]*|\/\*.*?\*\//g, ' ')) {
     if (ch === '{' && depth === 0) break;
     if (ch === '<' || ch === '(') depth++;
@@ -31333,8 +31358,9 @@ function matchMethodCallOn(
     // the member reader still types a field the class inherits.
     if (!inferredType && MEMBER_TYPED_LANGUAGES.has(ref.language) && dotMatch &&
         (ref.language !== 'java' || (javaDeclared = javaReceiverDeclaredType(objectOrClass!, ref, context)) === null)) {
-      inferredType = nmTimedT('mc-member', ref, () => inferMemberReceiverType(objectOrClass!, ref, context));
-      javaInherited = !!inferredType && ref.language === 'java' && !isJavaMemberDeclaredInFile(objectOrClass!, ref, context);
+      const member = nmTimedT('mc-member', ref, () => inferMemberReceiver(objectOrClass!, ref, context));
+      inferredType = member?.type ?? null;
+      javaInherited = !!member && ref.language === 'java' && member.file !== ref.filePath;
       // A field of a built-in type (`string _name`, `int count`) has no project method.
       if (inferredType && /^[a-z]/.test(inferredType)) return null;
     }
@@ -40600,7 +40626,8 @@ type Arity = { min: number; max: number } | null;
 /** Per context: node id → its same-owner overloads with their arities (null: none). */
 const OVERLOAD_SETS = new WeakMap<ResolutionContext, Map<string, { name: string; own: Arity; siblings: Array<{ id: string; arity: Arity }> } | null>>();
 
-export function retargetSelfOverload(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+/** With `keep`, Java's stays on the overload found unless the arguments rule it out or say another. */
+export function retargetSelfOverload(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext, keep = false): ResolvedRef | null {
   if (ref.referenceKind !== 'calls' || !OVERLOADING_LANGUAGES.has(ref.language)) return result;
   // C++ overload sets (templates, SFINAE tags, a `data()` on any container) are
   // only trusted for a method's call to itself.
@@ -40634,7 +40661,7 @@ export function retargetSelfOverload(result: ResolvedRef, ref: UnresolvedRef, co
   // Java picks by the arguments' types as well as their count.
   if (ref.language === 'java') {
     const overloads = [result.targetNodeId, ...set.siblings.map((sib) => sib.id)].flatMap((id) => context.getNodeById?.(id) ?? []);
-    const fitting = javaOverloadsFitting(overloads, args, ref, context);
+    const fitting = javaOverloadsFitting(overloads, args, ref, context, keep ? result.targetNodeId : undefined);
     if (fitting?.some((n) => n.id === result.targetNodeId)) return result;
     if (fitting) {
       // A private overload of another file can't be the call, but when the arguments

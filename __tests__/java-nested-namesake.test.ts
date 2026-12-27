@@ -54,6 +54,11 @@ public class Old {
   'src/p/m/HoldsAndWrites.java': 'package p.m;\n\nimport p.Factory;\n\npublic class HoldsAndWrites extends Factory {\n    void own(Matcher m) {}\n    void fieldBesideOwnName() { held.hit(new char[0], 1); }\n}\n',
   // Not where the class it is inherited from is the same file's.
   'src/p/m/SameFile.java': 'package p.m;\n\nclass SameFileBase {\n    Matcher kept;\n}\n\npublic class SameFile extends SameFileBase {\n    void fieldOfThisFile() { kept.hit(new char[0], 1); }\n}\n',
+  // Its superclass's file names the type, whatever another class of this file declares.
+  'src/p/HasField.java': 'package p;\n\nimport p.Old.Matcher;\n\npublic class HasField {\n    protected Matcher held;\n}\n',
+  'src/p/m/Unrelated.java': 'package p.m;\n\npublic class Unrelated extends p.HasField {\n    void besideUnrelated() { held.hit(new char[0], 1); }\n}\n\nclass OtherOfTheFile {\n    Matcher held;\n}\n',
+  // A head that annotations push far down.
+  'src/p/m/LongHead.java': `package p.m;\n\n@SuppressWarnings({\n${Array.from({ length: 12 }, (_, i) => `    "w${i}",`).join('\n')}\n})\npublic class LongHead extends p.Old {\n    void longHead() { Matcher m = new Matcher(); m.hit(new char[0], 1); }\n}\n`,
   // Two methods of one name, each with its own result.
   'src/p/m/Either.java': 'package p.m;\n\npublic class Either {\n    static Matcher of(String s) { return null; }\n    static java.util.List<Matcher> of(String a, String b) { return null; }\n}\n',
   'src/p/m/UseEither.java': 'package p.m;\n\npublic class UseEither {\n    static void overloadedFactory() { Either.of("x").hit(new char[0], 1); }\n}\n',
@@ -92,7 +97,7 @@ describe('a Java type that shares its name with a nested class elsewhere', () =>
     expect(hits(name)).toEqual(['p.m::Matcher::hit']);
   });
 
-  it.each(['inherited', 'throughItself', 'anonymous', 'oneLine', 'farDown', 'factoryResult', 'inheritedField', 'fieldBesideOwnName', 'nestedImported', 'nestedOnDemand'])('is the nested class the file has in reach: %s', (name) => {
+  it.each(['inherited', 'throughItself', 'anonymous', 'oneLine', 'farDown', 'factoryResult', 'inheritedField', 'fieldBesideOwnName', 'nestedImported', 'nestedOnDemand', 'besideUnrelated', 'longHead'])('is the nested class the file has in reach: %s', (name) => {
     expect(hits(name)).toEqual(['p::Old::Matcher::hit']);
   });
 

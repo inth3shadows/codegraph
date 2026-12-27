@@ -25,6 +25,7 @@ const OVERLOADS = [
   'invoke(Object... x)', 'invoke(Object[] x, Class<?>[] y)',
   'grid(Animal[][] x)', 'grid(Object[][] x)', 'longs(Long[] x)', 'longs(Object[] x)',
   '<T> any(T x)', 'any(CharSequence[]... x)', 'whole(Object... x)', 'whole(Object x)',
+  'priced(Comparable<?>[] x)', 'priced(Object[] x)',
   '<E extends Enum<E>> enums(E[] x)', 'enums(Object[] x)', 'typed(java.lang.reflect.Type[] x)', 'typed(Object[] x)',
   '<T extends @Deprecated Number> sum(T[] x)', 'sum(Object x)',
   'both(Class<?> x, Class<?> y, boolean z)', 'both(Class<?>[] x, Class<?>[] y, boolean z)',
@@ -79,6 +80,8 @@ const CALLS: Array<[string, string]> = [
   // What an enum and a `Class` are, though no header says so.
   ['enums(colors)', 'E[]'],
   ['typed(from)', 'java.lang.reflect.Type[]'],
+  // An annotation's `{` doesn't open the class.
+  ['priced(coins)', 'Comparable<?>[]'],
   // A bound behind an annotation is still a bound.
   ['sum(ss)', 'Object'],
   // Two parameters whose types hold a `<…>` each.
@@ -90,10 +93,11 @@ const CALLS: Array<[string, string]> = [
   ['invoke(ss, ss)', 'Object...'],
 ];
 const user = (cls: string): string =>
-  `package a;\n\npublic class Use${cls} {\n    void run(int[] is, long[] ls, String[] ss, Object[] os, int[][] grid, Dog[] ds, Dog[][] dogs, Integer[] boxed, Color[] colors, Class<?>[] from, Class<?>[] to) {\n${CALLS.map(([call]) => `        ${cls}.${call};`).join('\n')}\n    }\n}\n`;
+  `package a;\n\npublic class Use${cls} {\n    void run(int[] is, long[] ls, String[] ss, Object[] os, int[][] grid, Dog[] ds, Dog[][] dogs, Integer[] boxed, Color[] colors, Coin[] coins, Class<?>[] from, Class<?>[] to) {\n${CALLS.map(([call]) => `        ${cls}.${call};`).join('\n')}\n    }\n}\n`;
 
 const FILES: Record<string, string> = {
   'src/a/Animal.java': 'package a;\n\npublic class Animal {\n}\n',
+  'src/a/Coin.java': 'package a;\n\n@SuppressWarnings({"a", "b"})\npublic class Coin implements Comparable<Coin> {\n    public int compareTo(Coin o) { return 0; }\n}\n',
   'src/a/Color.java': 'package a;\n\npublic enum Color {\n    RED\n}\n',
   'src/a/Cat.java': 'package a;\n\npublic class Cat extends Animal {\n}\n',
   'src/a/Dog.java': 'package a;\n\npublic class Dog extends Animal {\n}\n',
