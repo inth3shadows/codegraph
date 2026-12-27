@@ -5046,20 +5046,41 @@ function isJavaTypeVisible(candidate: Node, ref: UnresolvedRef, context: Resolut
 }
 
 /**
+ * Whether Java file `filePath` may mean the nested type `n` by its simple name,
+ * whatever else has the name: it declares `n`, imports it by name, or one of its
+ * classes inherits it from `n`'s owner. Any other nested type is written
+ * `Outer.Inner`, unless `import p.Outer.*` supplies it: commons-text's private
+ * `StrMatcher.StringMatcher` says nothing of what `StringMatcher` is in the
+ * files beside the interface of the name.
+ */
+function isJavaNestedNameInReach(n: Node, filePath: string, context: ResolutionContext): boolean {
+  if (n.filePath === filePath) return true;
+  const here = javaFileScope(filePath, context);
+  const ownerQn = n.qualifiedName.slice(0, n.qualifiedName.lastIndexOf('::'));
+  if (here.single.has(javaTypeFqn(n))) return true;
+  // (`class Mine implements Matcher` is no way to inherit a `Matcher`.)
+  const ancestors = javaFileAncestors(filePath, context, n.name);
+  return ancestors.size > 0 && context.getNodesByQualifiedName(ownerQn).some((o) => ancestors.has(o.id));
+}
+
+/**
  * The project's Java class a simple type name means in `filePath`, the way
  * javac looks it up: a top-level type the file declares, a single-type import,
  * the file's own package, then the packages its on-demand (`.*`) imports name
  * (#2976, #3291). Null when two on-demand packages each supply one: javac
  * rejects such a name as ambiguous. Undefined when this decides nothing — no
- * project class of the name is in reach that way, a nested type has the name
- * (isJavaTypeVisible's to judge), or one step holds two classes of one
- * fully qualified name (copies in two modules).
+ * project class of the name is in reach that way, a nested type the file may
+ * mean by it has the name (isJavaTypeVisible's to judge), or one step holds two
+ * classes of one fully qualified name (copies in two modules).
  */
 function javaClassInScope(name: string, filePath: string, context: ResolutionContext): Node | null | undefined {
-  const all = context.getNodesByName(name).filter((n) => n.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(n.kind));
-  if (all.length === 0) return undefined;
+  const named = context.getNodesByName(name).filter((n) => n.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(n.kind));
+  if (named.length === 0) return undefined;
   const pkgOf = (n: Node): string => javaFileScope(n.filePath, context).pkg;
-  if (all.some((n) => n.qualifiedName !== (pkgOf(n) ? `${pkgOf(n)}::${name}` : name))) return undefined;
+  const nested = new Set(named.filter((n) => n.qualifiedName !== (pkgOf(n) ? `${pkgOf(n)}::${name}` : name)));
+  if ([...nested].some((n) => isJavaNestedNameInReach(n, filePath, context))) return undefined;
+  const all = named.filter((n) => !nested.has(n));
+  if (all.length === 0) return undefined;
   const one = (found: Node[]): Node | undefined => (found.length === 1 ? found[0] : undefined);
   const own = all.filter((n) => n.filePath === filePath);
   if (own.length > 0) return one(own);
@@ -5068,6 +5089,7 @@ function javaClassInScope(name: string, filePath: string, context: ResolutionCon
   if (imported.length > 0) return one(imported);
   const local = all.filter((n) => pkgOf(n) === here.pkg);
   if (local.length > 0) return one(local);
+  if ([...nested].some((n) => here.demand.has(n.qualifiedName.slice(0, n.qualifiedName.lastIndexOf('::')).replace(/::/g, '.')))) return undefined;
   const onDemand = all.filter((n) => here.demand.has(pkgOf(n)));
   if (onDemand.length === 0) return undefined;
   return new Set(onDemand.map(pkgOf)).size > 1 ? null : one(onDemand);
@@ -25183,11 +25205,16 @@ function isJavaTypeNameable(decl: Node, filePath: string, context: ResolutionCon
 /** Per-context memo: Java file → ids of the classes its classes extend or implement. */
 const JAVA_FILE_ANCESTORS = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
-/** The Java classes and interfaces the classes of `filePath` extend or implement, up to five levels up. */
-function javaFileAncestors(filePath: string, context: ResolutionContext): Set<string> {
+/**
+ * The Java classes and interfaces the classes of `filePath` extend or implement,
+ * up to five levels up; without those they reach only by writing `except` in
+ * their own headers, when it is given.
+ */
+function javaFileAncestors(filePath: string, context: ResolutionContext, except = ''): Set<string> {
   let memo = JAVA_FILE_ANCESTORS.get(context);
   if (!memo) JAVA_FILE_ANCESTORS.set(context, (memo = new Map()));
-  const hit = memo.get(filePath);
+  const key = except ? `${filePath}\0${except}` : filePath;
+  const hit = memo.get(key);
   if (hit) return hit;
   const classes = context.getNodesInFile(filePath).filter((n) => n.language === 'java' && isMethodOwnerKind(n));
   const seen = new Set<string>(classes.map((c) => c.id));
@@ -25197,6 +25224,7 @@ function javaFileAncestors(filePath: string, context: ResolutionContext): Set<st
     const next: Node[] = [];
     for (const cls of frontier) {
       for (const sup of declaredSupertypes(cls, context)) {
+        if (depth === 0 && sup === except) continue;
         for (const decl of context.getNodesByName(sup)) {
           if (decl.language !== 'java' || !isMethodOwnerKind(decl) || seen.has(decl.id)) continue;
           seen.add(decl.id);
@@ -25207,7 +25235,7 @@ function javaFileAncestors(filePath: string, context: ResolutionContext): Set<st
     }
     frontier = next;
   }
-  memo.set(filePath, ancestors);
+  memo.set(key, ancestors);
   return ancestors;
 }
 
