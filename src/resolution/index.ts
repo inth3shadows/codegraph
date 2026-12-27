@@ -82,7 +82,7 @@ import { createHash } from 'crypto';
 import { aliasConfigFields, loadProjectAliases, type AliasMap } from './path-aliases';
 import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule } from './go-module';
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
-import { logDebug } from '../errors';
+import { logDebug, logWarn } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
 import { lexicalPathWithinRoot } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
@@ -3661,6 +3661,13 @@ export class ReferenceResolver {
   /** Set when a sync's workers fail, for as long as this resolver lives: a machine where they can't run would pay for it on every edit. */
   private syncWorkersFailed = false;
 
+  private stopSyncWorkers(reason: unknown): void {
+    this.syncWorkersFailed = true;
+    logWarn('Worker threads failed during a sync. Syncs of a large project are slower until this process restarts; no links are lost.', {
+      reason: reason instanceof Error ? reason.message : String(reason),
+    });
+  }
+
   /** Replace synthesis only after every base-resolution pass has finished. */
   async refreshSynthesis(
     dbPath: string,
@@ -3680,7 +3687,7 @@ export class ReferenceResolver {
         let ready = false;
         await poolStartSettled(pool.ready().then(() => { ready = true; }));
         if (!ready) {
-          this.syncWorkersFailed = true;
+          this.stopSyncWorkers('they did not start');
           await pool.destroy();
           pool = null;
         }
@@ -3690,8 +3697,8 @@ export class ReferenceResolver {
         size: workers.size,
         runSynthPass: (name) => workers.runSynthPass(name),
         beforePasses: (edges) => workers.stage(edges),
-        beforeRetries: () => {
-          this.syncWorkersFailed = true;
+        beforeRetries: (reason) => {
+          this.stopSyncWorkers(reason);
           return workers.destroy();
         },
       }, backpressure);

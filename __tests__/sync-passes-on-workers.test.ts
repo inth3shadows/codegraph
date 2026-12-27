@@ -82,6 +82,8 @@ ReferenceResolver.prototype.refreshSynthesis = async function (...args) {
 };
 const countBoth = QueryBuilder.prototype.getNodeAndEdgeCount;
 QueryBuilder.prototype.getNodeAndEdgeCount = function () { countedEdges ||= refreshing; return countBoth.call(this); };
+const warned = [];
+console.warn = (message, context) => warned.push(message + ' ' + context.reason);
 (async () => {
   const graph = await CodeGraph.open(process.cwd());
   fs.writeFileSync('web/bus.ts', fs.readFileSync('web/bus.ts', 'utf8').replace("bus.on('sent', onSent);\\n", ''));
@@ -100,12 +102,12 @@ QueryBuilder.prototype.getNodeAndEdgeCount = function () { countedEdges ||= refr
   const db = new DatabaseSync('.codegraph/codegraph.db');
   const edges = db.prepare("select s.qualified_name || ' ' || e.kind || ' ' || t.qualified_name || ' ' || coalesce(e.line, '') || ' ' || coalesce(e.metadata, '') as edge from edges e join nodes s on s.id = e.source join nodes t on t.id = e.target order by 1").all().map((r) => r.edge);
   const pending = db.prepare("select value from project_metadata where key = 'synthesis_pending'").get()?.value;
-  process.stdout.write(JSON.stringify({ log, edges, pending, ms, again, together, countedEdges }));
+  process.stdout.write(JSON.stringify({ log, edges, pending, ms, again, together, countedEdges, warned }));
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
 `;
 
-interface Run { log: string[]; edges: string[]; pending: string; ms: number; again: string[]; together: number; countedEdges: boolean }
+interface Run { log: string[]; edges: string[]; pending: string; ms: number; again: string[]; together: number; countedEdges: boolean; warned: string[] }
 
 describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on workers', () => {
   let root: string;
@@ -155,6 +157,7 @@ describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on wor
     expect(pooled.edges).toEqual(alone.edges);
     expect(pooled.pending).toBe('0');
     expect(pooled.countedEdges).toBe(false);
+    expect(pooled.warned).toEqual([]);
   }, 60_000);
 
   it('goes on with passes that are slow, as long as one finishes in time', () => {
@@ -194,8 +197,10 @@ describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on wor
     expect(pooled.log.slice(-4)).toEqual(['exit', 'exit', 'main', 'publish']);
     // A worker already gone is not waited for (5 s).
     expect(pooled.ms).toBeLessThan(5000);
-    // The next sync of this process starts no workers.
+    // The next sync of this process starts no workers, and the log says so, once.
     expect(pooled.again).toEqual(['main', 'publish']);
+    expect(pooled.warned).toHaveLength(1);
+    expect(pooled.warned[0]).toMatch(/^\[CodeGraph\] Worker threads failed during a sync\..* \S/);
   }, 60_000);
 
   it('goes on without a worker that is stuck and cannot be ended', () => {

@@ -5515,7 +5515,7 @@ export async function synthesizeCallbackEdges(
   pool?: {
     runSynthPass(name: string): Promise<{ edges: Edge[]; ms: number }>;
     beforePasses?(edges: Edge[]): Promise<void>;
-    beforeRetries?(): Promise<void>;
+    beforeRetries?(reason: unknown): Promise<void>;
     readonly size?: number;
   } | null,
   // WAL-valve writer backstop (WalCheckpointValve.backpressure), called at
@@ -5676,6 +5676,7 @@ export async function synthesizeCallbackEdges(
   if (pool && gatedIn.length > 1) {
     await pool.beforePasses?.([...goMethodContains, ...goImpl]);
     const retry: number[] = [];
+    let failure: unknown;
     const runPooled = async (i: number): Promise<void> => {
       const pass = SYNTH_PASSES[i]!;
       try {
@@ -5695,6 +5696,7 @@ export async function synthesizeCallbackEdges(
         // Worker-side failure (crash, OOM, unknown pass after a version
         // mismatch): retried on the main thread below.
         retry.push(i);
+        failure ??= err;
       }
     };
     // One pass per worker at a time, heaviest first. Handing every pass out
@@ -5719,7 +5721,7 @@ export async function synthesizeCallbackEdges(
     // One at a time, as without a pool, and only now: a dead worker fails every
     // pass in flight at once, and several whole-graph passes together on this
     // heap could end the process that one of them does not.
-    if (retry.length > 0) await pool.beforeRetries?.();
+    if (retry.length > 0) await pool.beforeRetries?.(failure);
     for (const i of retry.sort((a, b) => a - b)) await runPassOnMain(i);
   } else {
     for (const i of gatedIn) {
