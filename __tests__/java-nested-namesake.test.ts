@@ -59,6 +59,10 @@ public class Old {
   'src/p/m/Unrelated.java': 'package p.m;\n\npublic class Unrelated extends p.HasField {\n    void besideUnrelated() { held.hit(new char[0], 1); }\n}\n\nclass OtherOfTheFile {\n    Matcher held;\n}\n',
   // A head that annotations push far down.
   'src/p/m/LongHead.java': `package p.m;\n\n@SuppressWarnings({\n${Array.from({ length: 12 }, (_, i) => `    "w${i}",`).join('\n')}\n})\npublic class LongHead extends p.Old {\n    void longHead() { Matcher m = new Matcher(); m.hit(new char[0], 1); }\n}\n`,
+  // A comment or a literal in the head isn't the head.
+  'src/p/m/Noted.java': 'package p.m;\n\n@SuppressWarnings("see (1 // {") // the cast is safe\npublic class Noted // note\n    extends p.Old {\n    void notedHead() { Matcher m = new Matcher(); m.hit(new char[0], 1); }\n}\n',
+  'src/p/m/Sealed.java': 'package p.m;\n\npublic sealed class Sealed extends p.Old permits Unsealed {\n    void sealedHead() { Matcher m = new Matcher(); m.hit(new char[0], 1); }\n}\n',
+  'src/p/m/Unsealed.java': 'package p.m;\n\nfinal class Unsealed extends Sealed {\n}\n',
   // Two methods of one name, each with its own result.
   'src/p/m/Either.java': 'package p.m;\n\npublic class Either {\n    static Matcher of(String s) { return null; }\n    static java.util.List<Matcher> of(String a, String b) { return null; }\n}\n',
   'src/p/m/UseEither.java': 'package p.m;\n\npublic class UseEither {\n    static void overloadedFactory() { Either.of("x").hit(new char[0], 1); }\n}\n',
@@ -97,7 +101,7 @@ describe('a Java type that shares its name with a nested class elsewhere', () =>
     expect(hits(name)).toEqual(['p.m::Matcher::hit']);
   });
 
-  it.each(['inherited', 'throughItself', 'anonymous', 'oneLine', 'farDown', 'factoryResult', 'inheritedField', 'fieldBesideOwnName', 'nestedImported', 'nestedOnDemand', 'besideUnrelated', 'longHead'])('is the nested class the file has in reach: %s', (name) => {
+  it.each(['inherited', 'throughItself', 'anonymous', 'oneLine', 'farDown', 'factoryResult', 'inheritedField', 'fieldBesideOwnName', 'nestedImported', 'nestedOnDemand', 'besideUnrelated', 'longHead', 'notedHead', 'sealedHead'])('is the nested class the file has in reach: %s', (name) => {
     expect(hits(name)).toEqual(['p::Old::Matcher::hit']);
   });
 

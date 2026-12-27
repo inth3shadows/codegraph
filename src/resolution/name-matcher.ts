@@ -4816,25 +4816,29 @@ function javaReceiverClassVisible(candidate: Node, ref: UnresolvedRef, context: 
 /** How many lines of a Java type are read for its head, which its annotations open. */
 const JAVA_HEAD_LINES = 40;
 
+/**
+ * A Java type's head, from its annotations to its body's `{`, without comments,
+ * literals, what `(…)` holds (`@SuppressWarnings({"a", "b"})`, a record's
+ * components) or what a sealed type `permits`.
+ */
+function javaTypeHead(decl: Node, context: ResolutionContext): string {
+  const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
+  const text = lines.slice(decl.startLine - 1, decl.startLine - 1 + JAVA_HEAD_LINES).join('\n').slice(decl.startColumn)
+    .replace(/"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])+'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, ' ');
+  let head = '';
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === '{' && depth === 0) break;
+    if (ch === '(') depth++;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (depth === 0) head += ch === '\n' ? ' ' : ch;
+  }
+  return head.replace(/\bpermits\s+[\w$][\s\S]*$/, '');
+}
+
 /** The simple names a Java type's own header extends or implements. */
 function javaHeaderSupertypes(decl: Node, context: ResolutionContext): string[] {
-  const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
-  // Up to the body's `{`, without what `(…)` holds: `@SuppressWarnings({"a", "b"})`, a record's components.
-  let header = '';
-  let depth = 0;
-  for (let i = decl.startLine - 1, end = Math.min(lines.length, i + JAVA_HEAD_LINES), open = false; i < end && !open; i++) {
-    const line = (lines[i] ?? '').slice(i === decl.startLine - 1 ? decl.startColumn : 0).replace(/"(?:\\.|[^"\\])*"|\/\/.*|\/\*.*?\*\//g, ' ');
-    for (const ch of line) {
-      if (ch === '{' && depth === 0) {
-        open = true;
-        break;
-      }
-      if (ch === '(') depth++;
-      else if (ch === ')') depth = Math.max(0, depth - 1);
-      else if (depth === 0) header += ch;
-    }
-    header += ' ';
-  }
+  const header = javaTypeHead(decl, context);
   const list = /\b(?:extends|implements)\b(.*)/.exec(header.replace(/<[^<>]*(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>[^<>]*)*>/g, ''))?.[1] ?? '';
   const names: string[] = [];
   for (const m of list.replace(/<[^<>]*(?:<[^<>]*>[^<>]*)*>/g, '').matchAll(/([A-Za-z_]\w*)\s*(?=,|$|\bimplements\b|\s*$)/g)) {
@@ -18393,6 +18397,8 @@ function javaArgumentFit(arg: string, param: string, context: ResolutionContext)
   if (arg === 'String') return JAVA_STRING_SUPERTYPES.has(param) ? 1 : valueRefused(param);
   const bare = param.replace(/(?:\[\])+$/, '');
   if (projectType(arg).some((d) => javaAncestorNames(d.qualifiedName, context).has(bare))) return 1;
+  // What a Kotlin or Scala class extends isn't read here.
+  if (jvmTypeDecls(arg, context).some((d) => d.language !== 'java')) return 0;
   return refused(param);
 }
 
@@ -18404,7 +18410,8 @@ function javaArgumentFit(arg: string, param: string, context: ResolutionContext)
  * `super.before(node)`, with `node` a `Node`, is `before(Node)`, and rocksdb's
  * `it.seek(k2)`, with `k2` a `ByteBuffer`, is `seek(ByteBuffer)`: not the first
  * declared. `found` stays the one while no argument rules it out and one can't be
- * told: an `ArrayList` may well be the `Collection` it takes, before an `Object`.
+ * told, unless another takes that one's very type: an `ArrayList` may well be the
+ * `Collection` it takes, before an `Object`.
  */
 function javaOverloadsFitting(overloads: Node[], written: string, ref: UnresolvedRef, context: ResolutionContext, found?: string): Node[] | null {
   const args = written.trim() === '' ? [] : splitCppTopLevel(written);
@@ -18447,10 +18454,12 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
     .map(({ params }) => fitOf(params, i)).filter(isJavaObjectArrayFit)) : 0));
   let best = -1;
   let fitting: Node[] = [];
+  let kept: { n: Node; untold: number[] } | null = null;
+  const exact = (params: JavaParameter[], i: number): boolean => types[i] === params[Math.min(i, params.length - 1)]!.type;
   for (const { n, params } of counted) {
     const last = params[params.length - 1];
     let score = 0;
-    let untold = false;
+    const untold: number[] = [];
     for (let i = 0; i < args.length && score >= 0; i++) {
       const type = types[i];
       if (type === null || type === undefined) continue;
@@ -18458,10 +18467,10 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
       const array = params[Math.min(i, params.length - 1)]!.type;
       const open = objects[i]! > 0 && array.endsWith('[]') && mayBeJavaArrayOf(type, array, context);
       score = fit < 0 ? -1 : score + (fit === 0 && open ? objects[i]! : fit);
-      if (fit === 0) untold = true;
+      if (fit === 0) untold.push(i);
     }
     if (score < 0) continue;
-    if (untold && n.id === found) return [n];
+    if (untold.length > 0 && n.id === found) kept = { n, untold };
     // Java tries a call without variable arity first, if it can make that call:
     // an argument that can't be read says nothing of that.
     const rank = last?.varargs && types.every((type) => type) && wholeArray(params, args.length - 1) < 0 ? score - 0.5 : score;
@@ -18470,6 +18479,12 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
       fitting = [n];
     } else if (rank === best) fitting.push(n);
   }
+  // The one found stays, unless another takes the very type of all it leaves open.
+  const beaten = kept !== null && fitting.some((n) => {
+    const params = counted.find((c) => c.n === n)!.params;
+    return kept!.untold.every((i) => exact(params, i));
+  });
+  if (kept !== null && !beaten) return [kept.n];
   return fitting.length > 0 ? fitting : null;
 }
 
@@ -27728,9 +27743,9 @@ function classHeadSupertypes(cls: Node, context: ResolutionContext): string[] {
   const lines = context.getFileLines?.(cls.filePath) ?? context.readFile(cls.filePath)?.split(/\r?\n/) ?? [];
   let depth = 0;
   let head = '';
-  // `class A { static class B extends C {`: a Java class's head starts where the class does.
-  const text = lines.slice(cls.startLine - 1, cls.startLine + (cls.language === 'java' ? JAVA_HEAD_LINES : 8)).join(' ').slice(cls.language === 'java' ? cls.startColumn : 0);
-  for (const ch of text.replace(/\/\/[^\n]*|\/\*.*?\*\//g, ' ')) {
+  const text = cls.language === 'java' ? javaTypeHead(cls, context)
+    : lines.slice(cls.startLine - 1, cls.startLine + 8).join(' ').replace(/\/\/[^\n]*|\/\*.*?\*\//g, ' ');
+  for (const ch of text) {
     if (ch === '{' && depth === 0) break;
     if (ch === '<' || ch === '(') depth++;
     else if (ch === '>' || ch === ')') depth = Math.max(0, depth - 1);

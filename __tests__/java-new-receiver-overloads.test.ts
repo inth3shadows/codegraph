@@ -25,6 +25,11 @@ const CALLS: Array<[string, string]> = [
   // An `ArrayList` isn't known to be a `Collection` here, so nothing says to leave the overload found.
   ['new Take().take(list)', 'Collection<String>'],
   ['new Take().take(new ArrayList<String>())', 'Collection<String>'],
+  // But another that takes its very type is the one, whatever is declared first.
+  ['new Take().put(s)', 'String'],
+  ['new Take().put(is)', 'int[]'],
+  // A sealed type's supertypes come before what it permits.
+  ['new Take().node(leaf)', 'Node'],
   // The inner call's arguments are its own.
   ['new Build().add(new Build().add(a, b))', 'String | int,int'],
 ];
@@ -42,14 +47,16 @@ public class Build {
     public String add(int x) { return null; }
 }
 `,
-  'src/a/Take.java': 'package a;\n\nimport java.util.Collection;\n\npublic class Take {\n    public String take(Collection<String> x) { return null; }\n    public String take(Object x) { return null; }\n}\n',
+  'src/a/Take.java': 'package a;\n\nimport java.util.Collection;\n\npublic class Take {\n    public String take(Collection<String> x) { return null; }\n    public String take(Object x) { return null; }\n    public String put(java.io.File x) { return null; }\n    public String put(String x) { return null; }\n    public String put(int[] x) { return null; }\n    public String node(Node x) { return null; }\n    public String node(Object x) { return null; }\n}\n',
+  'src/a/Node.java': 'package a;\n\npublic interface Node {\n}\n',
+  'src/a/Leaf.java': 'package a;\n\npublic sealed interface Leaf extends Node permits Leaf.One {\n    final class One implements Leaf {\n    }\n}\n',
   'src/a/More.java': 'package a;\n\npublic class More extends Build {\n    public String add(char x, char y) { return null; }\n}\n',
   'src/a/Use.java': `package a;
 
 import java.util.ArrayList;
 
 public class Use {
-    void run(int a, int b, String s, Object o, int[] is, long[] ls, ArrayList<String> list) {
+    void run(int a, int b, String s, Object o, int[] is, long[] ls, ArrayList<String> list, Leaf leaf) {
 ${CALLS.map(([call]) => `        ${call};`).join('\n')}
         new Build()
                 .add(o, o);
