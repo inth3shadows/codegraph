@@ -277,6 +277,38 @@ describe('a large file indexes in the time its size asks for', () => {
     expect(callersOf(module)).toEqual(['before']);
   });
 
+  it('a TypeScript file of calls on typed parameters, among many small symbols: each on the member its type has or inherits', async () => {
+    const head = [
+      'export class Root { close(): void {} }',
+      'export class Middle extends Root { add(x: unknown): void {} }',
+      'export class Helper extends Middle { done(): void {} }',
+      'export interface Base { fire: () => void }',
+      'export interface Hooks extends Base { size: number }',
+      '',
+    ].join('\n');
+    const { text, count } = fill(1.2 * MB, (i) => [
+      `export function f${i}(h: Helper, k: Hooks): void {`,
+      '  h.add(1);',
+      '  h.done();',
+      '  h.close();',
+      '  k.fire();',
+      '}',
+      `export const a${i} = 1, b${i} = 2, c${i} = 3, d${i} = 4;`,
+      '',
+    ].join('\n'), head);
+    // The same names, on a class no parameter here has.
+    const other = 'export class Other { add(x: unknown): void {} close(): void {} done(): void {} fire(): void {} }\n';
+    expect(await index({ 'src/big.ts': text, 'src/other.ts': other })).toBeLessThan(ALLOWED_MS);
+    const calls = (file: string, member: string): number => {
+      const found = inFile(file, 'method').filter((n) => n.qualifiedName === member);
+      expect(found, member).toHaveLength(1);
+      return cg!.getIncomingEdges(found[0]!.id).filter((e) => e.kind === 'calls').length;
+    };
+    for (const member of ['Helper::done', 'Middle::add', 'Root::close']) expect(calls('src/big.ts', member), member).toBe(count);
+    // `fire` is a property that holds a function: a call through it is no other class's method.
+    for (const name of ['add', 'close', 'done', 'fire']) expect(calls('src/other.ts', `Other::${name}`), name).toBe(0);
+  });
+
   it('a script minified to one line: every function, each at its UTF-16 column', async () => {
     // What stands before the functions is wider in bytes than in UTF-16 units.
     const head = 'var s="é😀日本";function h(x){return x}';
