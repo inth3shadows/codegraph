@@ -52,6 +52,8 @@ public class Old {
   'src/p/m/Makes.java': 'package p.m;\n\nimport p.Factory;\n\npublic class Makes extends Factory {\n    static void factoryResult() { Factory.make().hit(new char[0], 1); }\n    void inheritedField() { held.hit(new char[0], 1); }\n}\n',
   // So is an inherited field's, in a file that writes the name for its own.
   'src/p/m/HoldsAndWrites.java': 'package p.m;\n\nimport p.Factory;\n\npublic class HoldsAndWrites extends Factory {\n    void own(Matcher m) {}\n    void fieldBesideOwnName() { held.hit(new char[0], 1); }\n}\n',
+  // Not where the class it is inherited from is the same file's.
+  'src/p/m/SameFile.java': 'package p.m;\n\nclass SameFileBase {\n    Matcher kept;\n}\n\npublic class SameFile extends SameFileBase {\n    void fieldOfThisFile() { kept.hit(new char[0], 1); }\n}\n',
   // Two methods of one name, each with its own result.
   'src/p/m/Either.java': 'package p.m;\n\npublic class Either {\n    static Matcher of(String s) { return null; }\n    static java.util.List<Matcher> of(String a, String b) { return null; }\n}\n',
   'src/p/m/UseEither.java': 'package p.m;\n\npublic class UseEither {\n    static void overloadedFactory() { Either.of("x").hit(new char[0], 1); }\n}\n',
@@ -86,7 +88,7 @@ describe('a Java type that shares its name with a nested class elsewhere', () =>
       .filter((n) => n.name === 'hit').map((n) => n.qualifiedName);
   };
 
-  it.each(['samePackage', 'besideAnImplementer', 'family', 'imported', 'onDemand', 'packageOverOnDemand', 'overloadedFactory'])('is the top-level type: %s', (name) => {
+  it.each(['samePackage', 'besideAnImplementer', 'family', 'imported', 'onDemand', 'packageOverOnDemand', 'overloadedFactory', 'fieldOfThisFile'])('is the top-level type: %s', (name) => {
     expect(hits(name)).toEqual(['p.m::Matcher::hit']);
   });
 

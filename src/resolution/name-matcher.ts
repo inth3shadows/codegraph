@@ -17995,8 +17995,8 @@ function javaTypeParametersAt(lines: readonly string[], n: Node, head: RegExp): 
   let list = text.slice(open[0].length, end - 1);
   for (let prev = ''; prev !== list;) list = (prev = list).replace(/<[^<>]*>/g, '');
   for (const written of list.split(',')) {
-    const m = /^\s*(?:@[\w.]+\s+)*([A-Za-z_$][\w$]*)(?:\s+extends\s+([\w$.]+))?/.exec(written);
-    if (m) found.set(m[1]!, m[2] ? javaBareType(m[2]) : 'Object');
+    const m = /^\s*(?:@[\w.]+\s+)*([A-Za-z_$][\w$]*)(\s+extends\b)?(?:\s+@[\w.]+)*(?:\s+([\w$.]+))?/.exec(written);
+    if (m && (m[3] || !m[2])) found.set(m[1]!, m[2] ? javaBareType(m[3]!) : 'Object');
   }
   return found;
 }
@@ -18306,10 +18306,17 @@ const JAVA_OBJECT_ARRAY_FIT = 1.1;
 const JAVA_NEAR_ARRAY_FIT = 1.25;
 const isJavaObjectArrayFit = (fit: number): boolean => fit >= JAVA_OBJECT_ARRAY_FIT && fit < JAVA_NEAR_ARRAY_FIT;
 
-/** Whether `up` is a supertype of the primitive wrapper `boxed`: an `Integer` is a `Number`, a `Boolean` isn't. */
-function isJavaBoxedSupertype(boxed: string, up: string): boolean {
-  if (up === 'Number') return JAVA_FINAL_TYPES.has(boxed) && !['String', 'Class', 'Boolean', 'Character'].includes(boxed);
-  return (up === 'Comparable' || up === 'Serializable' || up === 'Constable') && JAVA_FINAL_TYPES.has(boxed) && boxed !== 'String' && boxed !== 'Class';
+/** What a `Class` is besides an `Object`. */
+const JAVA_CLASS_SUPERTYPES: ReadonlySet<string> = new Set(['Type', 'GenericDeclaration', 'AnnotatedElement', 'Serializable', 'Constable', 'TypeDescriptor', 'OfField']);
+/** What every enum is, though its header doesn't say. */
+const JAVA_ENUM_SUPERTYPES: ReadonlySet<string> = new Set(['Enum', 'Comparable', 'Serializable', 'Constable']);
+
+/** Whether `up` is a supertype of `type`, a `Class` or a primitive's wrapper: an `Integer` is a `Number`, a `Boolean` isn't. */
+function isJavaKnownSupertype(type: string, up: string): boolean {
+  if (type === 'String' || !JAVA_FINAL_TYPES.has(type)) return false;
+  if (type === 'Class') return JAVA_CLASS_SUPERTYPES.has(up);
+  if (up === 'Number') return type !== 'Boolean' && type !== 'Character';
+  return up === 'Comparable' || up === 'Serializable' || up === 'Constable';
 }
 
 /** JDK classes nothing extends, and whose supertypes are known. */
@@ -18327,7 +18334,8 @@ function mayBeJavaArrayOf(arg: string, param: string, context: ResolutionContext
   const to = element(param);
   if (/^[A-Z][A-Z0-9]{0,2}$/.test(to)) return true;
   if (JAVA_FINAL_TYPES.has(to) || of === 'String') return false;
-  if (JAVA_FINAL_TYPES.has(of)) return isJavaBoxedSupertype(of, to);
+  if (JAVA_FINAL_TYPES.has(of)) return isJavaKnownSupertype(of, to);
+  if (to === 'Record') return true; // Nor does a record's header say so.
   const isProjects = (name: string): boolean => jvmTypeDecls(name, context).some((n) => n.language === 'java');
   return !isProjects(of) || jvmTypeDecls(of, context).some((d) => [...javaAncestorNames(d.qualifiedName, context)].some((up) => !isProjects(up)));
 }
@@ -18360,13 +18368,13 @@ function javaArgumentFit(arg: string, param: string, context: ResolutionContext)
     const unboxed = Object.keys(JAVA_BOXED).find((p) => JAVA_BOXED[p] === arg);
     return unboxed !== undefined && (unboxed === param || JAVA_WIDENED[unboxed]?.includes(param)) ? 1 : -1;
   }
-  if (param === 'Object' || isJavaBoxedSupertype(arg, param)) return 1;
+  if (param === 'Object' || isJavaKnownSupertype(arg, param)) return 1;
   // An array is an `Object`, a `Serializable` and a `Cloneable`, and nothing else.
   if (arg.endsWith('[]') && (JAVA_FINAL_TYPES.has(param) || param === 'Number' || param === 'Comparable' || param === 'CharSequence')) return -1;
   if (arg.endsWith('[]') !== param.endsWith('[]')) return param === 'Serializable' || param === 'Cloneable' ? 1 : param.endsWith('[]') ? -1 : refused(param);
   if (arg === 'String') return JAVA_STRING_SUPERTYPES.has(param) ? 1 : valueRefused(param);
   const bare = param.replace(/(?:\[\])+$/, '');
-  if (projectType(arg).some((d) => javaAncestorNames(d.qualifiedName, context).has(bare))) return 1;
+  if (projectType(arg).some((d) => javaAncestorNames(d.qualifiedName, context).has(bare) || (d.kind === 'enum' && JAVA_ENUM_SUPERTYPES.has(bare)))) return 1;
   return refused(param);
 }
 
@@ -18399,6 +18407,8 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
     const param = params[Math.min(i, params.length - 1)]!;
     // One generic method calling another with its own `T`.
     if (type !== null && type === param.variable) return 2;
+    // A lambda is a `T` where the call's own target or type argument makes it one.
+    if (type?.startsWith(JAVA_FUNCTION_VALUE) && param.variable && !param.variable.endsWith(']')) return 0;
     if (i < params.length - 1 || !param.varargs) {
       // What takes type arguments is no type parameter, and no array is an `Iterable<T>`.
       if (type?.endsWith('[]') && !param.type.endsWith('[]') && param.written.includes('<')) return -1;
@@ -18429,7 +18439,7 @@ function javaOverloadsFitting(overloads: Node[], written: string, ref: Unresolve
     if (score < 0) continue;
     // Java tries a call without variable arity first, if it can make that call:
     // an argument that can't be read says nothing of that.
-    const rank = last?.varargs && types.every((type) => type) && wholeArray(params, args.length - 1) <= 0 ? score - 0.5 : score;
+    const rank = last?.varargs && types.every((type) => type) && wholeArray(params, args.length - 1) < 0 ? score - 0.5 : score;
     if (rank > best) {
       best = rank;
       fitting = [n];
@@ -26989,11 +26999,10 @@ function inferMemberReceiverType(receiver: string, ref: UnresolvedRef, context: 
   return fn && bindsNameItself(fn, name, context) ? null : found;
 }
 
-/** Whether a Java type around the call declares the member `receiver` itself, rather than inherit it from another file's. */
-function isJavaMemberDeclaredAround(receiver: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+/** Whether a type of the calling file declares the member `receiver`, so its type is a name that file writes. */
+function isJavaMemberDeclaredInFile(receiver: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
   const name = receiver.replace(/^this\./, '');
-  return context.getNodesInFile(ref.filePath).some((n) => MEMBER_CLASS_KINDS.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line &&
-    classMemberType(n, name, context) !== null);
+  return context.getNodesInFile(ref.filePath).some((n) => MEMBER_CLASS_KINDS.has(n.kind) && classMemberType(n, name, context) !== null);
 }
 
 const MEMBER_SHADOWS = new WeakMap<ResolutionContext, Map<string, boolean>>();
@@ -31325,7 +31334,7 @@ function matchMethodCallOn(
     if (!inferredType && MEMBER_TYPED_LANGUAGES.has(ref.language) && dotMatch &&
         (ref.language !== 'java' || (javaDeclared = javaReceiverDeclaredType(objectOrClass!, ref, context)) === null)) {
       inferredType = nmTimedT('mc-member', ref, () => inferMemberReceiverType(objectOrClass!, ref, context));
-      javaInherited = !!inferredType && ref.language === 'java' && !isJavaMemberDeclaredAround(objectOrClass!, ref, context);
+      javaInherited = !!inferredType && ref.language === 'java' && !isJavaMemberDeclaredInFile(objectOrClass!, ref, context);
       // A field of a built-in type (`string _name`, `int count`) has no project method.
       if (inferredType && /^[a-z]/.test(inferredType)) return null;
     }
