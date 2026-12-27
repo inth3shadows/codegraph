@@ -25542,7 +25542,8 @@ function javaTypeRef(written: string, filePath: string, context: ResolutionConte
     );
     return nested ? { name } : null;
   }
-  let decl = decls.find((d) => declaresJvmFqn(d, pins));
+  // A type the file declares itself comes before another program's of the same name.
+  let decl = decls.find((d) => d.filePath === filePath && declaresJvmFqn(d, pins)) ?? decls.find((d) => declaresJvmFqn(d, pins));
   for (const segment of chain.slice(1)) {
     if (!decl) break;
     const owner: Node = decl;
@@ -25570,9 +25571,12 @@ function resolveOnJavaType(
 ): ResolvedRef | null {
   if (type.decl) {
     const decl = type.decl;
-    const own = context
-      .getNodesByName(methodName)
-      .find((n) => n.kind === 'method' && n.qualifiedName === `${decl.qualifiedName}::${methodName}`);
+    // The method the declaration's own file holds, then one of that name in its
+    // language: a C++ `Graph::addEdge` is no member of a Java `Graph`, and of two
+    // projects' classes in one repository each has its own.
+    const named = context.getNodesByName(methodName).filter((n) =>
+      n.kind === 'method' && n.language === decl.language && n.qualifiedName === `${decl.qualifiedName}::${methodName}`);
+    const own = named.find((n) => n.filePath === decl.filePath) ?? named[0];
     if (own) return { original: ref, targetNodeId: own.id, confidence: 0.9, resolvedBy: 'instance-method' };
     if (decl.language !== 'java') return null;
   }
