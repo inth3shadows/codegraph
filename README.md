@@ -112,6 +112,9 @@
 >   same links as before. It uses up to about 1 GB more memory while it runs;
 >   `CODEGRAPH_RESOLVE_WORKERS=0` turns it off, for a full index too. Not on Windows (fork fix for
 >   upstream #3902, PR #3905).
+> - **A very large TypeScript file with thousands of calls on typed variables no longer takes minutes to
+>   index**, such as some generated code. The links are the same (fork fix, not sent upstream: the real
+>   projects it was timed on, Babylon.js and the TypeScript compiler, index in the same time as before).
 > - **A Java `new Outer.Inner(...)` builds Outer's Inner.** It now links the `Inner` that `Outer`
 >   declares, not another class named `Inner` in the package, an import or another
 >   type (fork fix for upstream #3722, PR #3806).
