@@ -5172,12 +5172,20 @@ export class ReferenceResolver {
     const getMethodMatches = base.getMethodMatches;
     const iterateNodesByKind = base.iterateNodesByKind;
     const { files } = this.classExpressions()!;
+    // By the list `base` gives, so each file keeps one list while `base` does:
+    // the lookups in nodes-around.ts keep their index by the list they are given.
+    const kept = new WeakMap<Node[], Node[]>();
+    const keptOf = (nodes: Node[]): Node[] => {
+      let list = kept.get(nodes);
+      if (!list) kept.set(nodes, (list = keep(nodes)));
+      return list;
+    };
     return {
       ...base,
       getNodesByName: (name) => keep(base.getNodesByName(name)),
       getNodesByLowerName: (lowerName) => keep(base.getNodesByLowerName(lowerName)),
       getNodesByQualifiedName: (qualifiedName) => keep(base.getNodesByQualifiedName(qualifiedName)),
-      getNodesInFile: (filePath) => (files.has(filePath) ? keep(base.getNodesInFile(filePath)) : base.getNodesInFile(filePath)),
+      getNodesInFile: (filePath) => (files.has(filePath) ? keptOf(base.getNodesInFile(filePath)) : base.getNodesInFile(filePath)),
       getNodesByKind: (kind) => {
         let nodes = byKind.get(kind);
         if (!nodes) byKind.set(kind, (nodes = keep(base.getNodesByKind(kind))));

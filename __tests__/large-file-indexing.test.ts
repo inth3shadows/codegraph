@@ -284,6 +284,8 @@ describe('a large file indexes in the time its size asks for', () => {
       'export class Helper extends Middle { done(): void {} }',
       'export interface Base { fire: () => void }',
       'export interface Hooks extends Base { size: number }',
+      // One named class expression: the rest of the file is then read without it.
+      'export const Panel = class Panel { paint(): void {} };',
       '',
     ].join('\n');
     const { text, count } = fill(1.2 * MB, (i) => [
