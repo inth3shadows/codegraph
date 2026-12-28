@@ -1,6 +1,6 @@
 // Swift 5.9 to 6.2 syntax beside ordinary declarations (kernel-error-trees.md,
-// Swift's table). tree-sitter-swift 0.7.4 reads most of it; a `sending`
-// result is newer than the grammar and is the file's error.
+// Swift's table). tree-sitter-swift 0.7.6 reads most of it; a module selector
+// (`Swift::max`, Swift 6.3) is newer than the grammar and is the file's error.
 
 import SwiftUI
 import Observation
@@ -24,6 +24,10 @@ final class Model {
 
     func perform<T>(_ body: () throws -> sending T) rethrows -> T {
         try body()
+    }
+
+    func larger(_ a: Int, _ b: Int) -> Int {
+        Swift::max(a, b)
     }
 
     func all<each T>(_ values: repeat each T) {

@@ -1,0 +1,140 @@
+/**
+ * Two shapes tree-sitter-swift 0.7.4 read wrongly, and the calls they cost:
+ *
+ * - A call on the right of an operator: `n + size()` parsed as `(n + size)()`,
+ *   a call of the sum, so nothing linked to `size`, while `size() + n` did.
+ *   Swift binds a call tighter than any operator.
+ * - `()` as a value, the empty tuple: `f(())`, `.success(())` and `let a = ()`
+ *   were syntax errors. Recovery read the code around most of them all the
+ *   same, but not around a list of them (`inList`), whose function lost its
+ *   calls.
+ *
+ * Both parse in 0.7.6 (docs/grammars/tree-sitter-swift.md). Each target has a
+ * namesake on another type, so a match by name alone can't pass, and each
+ * method is read as shipped and with the native kernel off.
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { CodeGraph } from '../src';
+import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
+import { resetKernelForTests } from '../src/extraction/kernel';
+
+const KERNEL_BUILT = fs.existsSync(
+  path.join(__dirname, '..', 'codegraph-kernel', 'prebuilds', `${process.platform}-${process.arch}`, 'codegraph-kernel.node'),
+);
+
+const TYPES = `func size() -> Int { 1 }
+func isOn() -> Bool { true }
+
+struct Usage {
+    func total() -> Int { 1 }
+    func isEmpty() -> Bool { true }
+}
+struct Audit {
+    func total() -> Int { 2 }
+    func usage() -> Usage { Usage() }
+    func isEmpty() -> Bool { false }
+}
+struct Argument {
+    func usage() -> Usage { Usage() }
+    func fallback() -> Int { 3 }
+}
+struct Ledger {
+    func fallback() -> Int { 4 }
+}
+`;
+
+/** Each method: its name, its body, and what it must reach. */
+const OPERANDS: [name: string, code: string, reached: string[]][] = [
+  ['freeLeft', 'func freeLeft(n: Int) -> Int { let a = size() + n; return a }', ['size']],
+  ['freeRight', 'func freeRight(n: Int) -> Int { let a = n + size(); return a }', ['size']],
+  ['memberRight', 'func memberRight(n: Int, arg: Argument) -> Int { let a = n * arg.fallback(); return a }', ['Argument::fallback']],
+  ['chainRight', 'func chainRight(n: Int, arg: Argument) -> Int { let a = n - arg.usage().total(); return a }', ['Argument::usage', 'Usage::total']],
+  ['bothSides', 'func bothSides(arg: Argument) -> Int { let a = size() + arg.fallback(); return a }', ['Argument::fallback', 'size']],
+  ['afterCoalescing', 'func afterCoalescing(n: Int?, arg: Argument) -> Int { let a = n ?? arg.fallback(); return a }', ['Argument::fallback']],
+  ['inCondition', 'func inCondition(on: Bool, arg: Argument) { if on && arg.usage().isEmpty() { return } }', ['Argument::usage', 'Usage::isEmpty']],
+  ['inGuard', 'func inGuard(n: Int) { guard n < size() else { return } }', ['size']],
+  ['inComparison', 'func inComparison(n: Int, arg: Argument) -> Bool { return n == arg.fallback() }', ['Argument::fallback']],
+  ['inReturn', 'func inReturn(n: Int) -> Int { return n + size() }', ['size']],
+  ['inTernary', 'func inTernary(on: Bool, n: Int, arg: Argument) -> Int { return on || isOn() ? n : arg.fallback() }', ['Argument::fallback', 'isOn']],
+];
+
+const VOIDS: [name: string, code: string, reached: string[]][] = [
+  ['asArgument', 'func asArgument() { take(()); _ = size() }', ['Voids::take', 'size']],
+  ['asPayload', 'func asPayload(done: (Result<Void, Error>) -> Void) { done(.success(())); _ = size() }', ['size']],
+  ['asInitializer', 'func asInitializer() { let a = (); take(a); _ = size() }', ['Voids::take', 'size']],
+  ['asReturn', 'func asReturn() -> Void { _ = size(); return () }', ['size']],
+  ['inList', 'func inList() {\n        let all = [(), ()]\n        take(all[0])\n    }', ['Voids::take']],
+  ['afterThem', 'func afterThem(arg: Argument) { _ = arg.fallback() }', ['Argument::fallback']],
+];
+
+const holder = (name: string, rows: [string, string, string[]][], extra = ''): string =>
+  [`struct ${name} {`, ...(extra ? [`    ${extra}`] : []), ...rows.map(([, code]) => `    ${code}`), '}', ''].join('\n');
+
+const FILES: Record<string, string> = {
+  'Sources/App/Types.swift': TYPES,
+  'Sources/App/Operands.swift': holder('Operands', OPERANDS),
+  'Sources/App/Voids.swift': holder('Voids', VOIDS, 'func take(_ v: Void) {}'),
+};
+
+describe.each([
+  [KERNEL_BUILT ? 'as shipped' : 'as shipped, but no native kernel is built here', undefined],
+  ['with the native kernel off', '0'],
+])('Swift operands and the empty tuple, %s', (_label, kernel) => {
+  let root = '';
+  let cg: CodeGraph;
+  let saved: string | undefined;
+
+  beforeAll(async () => {
+    saved = process.env.CODEGRAPH_KERNEL;
+    if (kernel === undefined) delete process.env.CODEGRAPH_KERNEL;
+    else process.env.CODEGRAPH_KERNEL = kernel;
+    resetKernelForTests();
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-swift-operand-'));
+    for (const [rel, content] of Object.entries(FILES)) {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), content);
+    }
+    cg = await CodeGraph.init(root, { index: true });
+  });
+
+  afterAll(() => {
+    cg?.close();
+    if (saved === undefined) delete process.env.CODEGRAPH_KERNEL;
+    else process.env.CODEGRAPH_KERNEL = saved;
+    resetKernelForTests();
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const reachedFrom = (name: string): string[] => {
+    const from = cg.getNodesByName(name).find((n) => n.kind === 'method');
+    expect(from, `${name} is a method`).toBeDefined();
+    return cg
+      .getOutgoingEdgesFrom([from!.id], ['calls'])
+      .map((e) => cg.getNode(e.target)!.qualifiedName)
+      .sort();
+  };
+
+  it.each(OPERANDS)('a call beside an operator: %s', (name, _code, reached) => {
+    expect(reachedFrom(name)).toEqual(reached);
+  });
+
+  it.each(VOIDS)('code around `()`: %s', (name, _code, reached) => {
+    expect(reachedFrom(name)).toEqual(reached);
+  });
+});
+
+describe('the Swift parser', () => {
+  beforeAll(async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['swift']);
+  });
+
+  it.each(Object.keys(FILES))('reads %s without an error', (rel) => {
+    const tree = getParser('swift')!.parse(FILES[rel]!)!;
+    expect(tree.rootNode.hasError).toBe(false);
+    tree.delete();
+  });
+});

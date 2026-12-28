@@ -768,17 +768,14 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // tarball. Replaces the ^0.22 tree-sitter-wasms build (ABI 14 → 15). NOT
   // graph-neutral — the classified delta list lives in the php checklist doc.
   'php',
-  // R7b (Swift kernel port prep): tree-sitter-swift crate tarball, 0.7.4
-  // since #3212 (0.7.3 read the body of `if try await f() {` as a trailing
-  // closure). Built from the CRATE TARBALL's src/ (NOT a tag sha-match:
+  // R7b (Swift kernel port prep): tree-sitter-swift crate tarball, 0.7.6
+  // (0.7.4 read `n + size()` as a call of `n + size`, and `()` as a syntax
+  // error). Built from the CRATE TARBALL's src/ (NOT a tag sha-match:
   // alex-pinkus keeps generated files off main), and the kernel compiles the
   // same tarball's src/ (codegraph-kernel/grammars/swift) — table identity by
-  // construction. Both carry docs/grammars/tree-sitter-swift.patch (the
-  // scanner's out-of-memory report uses stdio, which a wasm parser lacks; and
-  // upstream's unreleased 0c5444e4: a directive word at the end of the input
-  // or before a NUL made it read past the word's string; and two rules: a
-  // backslash before a carriage return is an escape, and a regex literal over
-  // several lines may open before one) — see that doc's .md.
+  // construction. Both carry docs/grammars/tree-sitter-swift.patch (two
+  // rules: a backslash before a carriage return is an escape, and a regex
+  // literal over several lines may open before one) — see that doc's .md.
   'swift',
   // fwcd/tree-sitter-kotlin main@d6af96d2e23e (untagged; 0.3.8, the newest
   // tag, read a call named after a modifier keyword as a modifier, #3410),

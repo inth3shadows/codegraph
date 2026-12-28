@@ -1,24 +1,20 @@
 /**
- * A Swift raw string with 128 or more `#` and more than one token, read the
- * same way on every platform (docs/design/kernel-error-trees.md, "Signed
- * characters").
+ * A Swift raw string with 128 or more `#` and more than one token, read whole
+ * and the same way on every platform (docs/design/kernel-error-trees.md,
+ * "Signed characters").
  *
  * The Swift scanner saves the number of `#` of an open raw string between
- * tokens as four bytes and reads it back through `const char *`: where `char`
- * is signed (the WebAssembly build the reference runs, macOS, Windows, x86-64
- * Linux) a byte of 0x80 or more is sign-extended before it is shifted, so a
- * count whose low byte is 0x80 or more (128 to 255, 384 to 511, 1000, …) comes
- * back wrong and the raw string's end is not found: the tree has an error.
- * Where `char` is unsigned (Linux ARM64) the count comes back right. A raw
- * string that is one token never saves the count; one with an interpolation,
- * or one over several lines, does. There, before every C file of the kernel
- * was compiled with `-fsigned-char`, the native tree was clean where the
- * reference's had an error, and the kernel read the file into a different
- * graph, on an all-ASCII text. The tests of those counts failed on Linux ARM64
- * on that build and passed on every other platform; they pass everywhere now.
- * Upstream fixed the count in alex-pinkus/tree-sitter-swift commit 40735af9
- * (in no release yet); when the grammar is updated to it, the test of the
- * reference's own reading (128 `#` loses the string) is the one to change.
+ * tokens as four bytes. Until tree-sitter-swift 0.7.6 it read them back through
+ * `const char *`: where `char` is signed (the WebAssembly build the reference
+ * runs, macOS, Windows, x86-64 Linux) a byte of 0x80 or more was sign-extended
+ * before it was shifted, so a count whose low byte is 0x80 or more (128 to 255,
+ * 384 to 511, 1000, …) came back wrong, the raw string's end was not found and
+ * the file lost its symbols. Where `char` is unsigned (Linux ARM64) the count
+ * came back right, and the kernel read the file into a different graph until
+ * every C file of it was compiled with `-fsigned-char`. A raw string that is one
+ * token never saves the count; one with an interpolation, or one over several
+ * lines, does. 0.7.6 reads the bytes through `uint8_t` (upstream's commit
+ * 40735af9), so every count comes back right on every platform.
  *
  * For each text, built from strings, LF and CRLF:
  * 1. the kernel's extraction runs in a child process, which must exit 0;
@@ -273,10 +269,11 @@ describe('a Swift raw string with 128 or more # and more than one token', () => 
     expect([127, 256, 512].map((n) => (n & 0xff) >= 0x80)).toEqual([false, false, false]);
   });
 
-  it('the reference loses a raw string of 128 # with more than one token (the scanner\'s own reading)', () => {
+  it('the reference reads a raw string of 128 # with more than one token as one of 127', () => {
     const all = ['file:Raw.swift', 'struct:B', 'method:f', 'method:after', 'function:tail'];
     expect(names(viaReference(TEXTS['with an interpolation, 127 #']!))).toEqual(all);
-    expect(names(viaReference(TEXTS['with an interpolation, 128 #']!))).toEqual(['file:Raw.swift']);
+    expect(names(viaReference(TEXTS['with an interpolation, 128 #']!))).toEqual(all);
+    expect(names(viaReference(TEXTS['with an interpolation, 255 #']!))).toEqual(all);
     expect(names(viaReference(TEXTS['with an interpolation, 256 #']!))).toEqual(all);
     // One token: nothing is saved, so 128 reads as 127 does.
     expect(names(viaReference(TEXTS['one line, 128 #']!))).toEqual([

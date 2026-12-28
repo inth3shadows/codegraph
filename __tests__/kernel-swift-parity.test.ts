@@ -175,15 +175,14 @@ describe.skipIf(!kernelBuilt)('kernel Swift extraction parity', () => {
     expect(refs.filter((r) => tryBangLines.has(r.line) && r.referenceName.includes('!'))).toEqual([]);
   });
 
-  // A call the grammar wraps. A prefix operator binds to the leftmost operand
-  // (`!isReady()` parses as `(!isReady)()`, `!store.contains(id)` as
-  // `(!store).contains(id)`), and `try`/`await` before a chain to the part
-  // before its last call (`try! Decoder().decode(d)` is
-  // `(try! Decoder()).decode(d)`). Both engines read through the wrappers; an
-  // implicit member (`.success(x)`) keeps its dot. An operator applied to a
-  // parenthesized value parses as a call of the operator: `!(x)` stays a call
-  // of `!`, and `-(x)`, which has no callee node, is no call (its argument
-  // text used to be read as one: `-(id)` called `id`).
+  // A call under a prefix operator, `try` or `await`. Until tree-sitter-swift
+  // 0.7.6 the grammar bound the operator to the leftmost operand (`!isReady()`
+  // parsed as `(!isReady)()`) and `try` to the part before a chain's last call;
+  // it still does before a trailing closure or after a subscript. Both
+  // engines read through the wrappers; an implicit member (`.success(x)`)
+  // keeps its dot. An operator before a parenthesized value is that operator
+  // and its operand, in Swift's grammar and now in the tree, so `!(x)`, like
+  // `!x` and `-(x)`, is no call.
   it('a call through a prefix operator, try or await keeps its name and receiver, LF and CRLF', () => {
     const source = fs.readFileSync(path.join(FIXTURE_DIR, 'TortureWrappedCalls.swift'), 'utf8');
     assertParity('fixtures/TortureWrappedCalls.swift', source, 5);
@@ -212,9 +211,12 @@ describe.skipIf(!kernelBuilt)('kernel Swift extraction parity', () => {
     expect(on('let l = try! Parser.make().tokens()', 'calls'))
       .toEqual(['Parser.make', 'Parser.make().tokens', 'Parser.make().tokens().first']);
     expect(on('let o = try !isValid(data)', 'calls')).toEqual(['isValid']);
-    expect(on('let q = !(items.isEmpty)', 'calls')).toEqual(['!']);
+    expect(on('let q = !(items.isEmpty)', 'calls')).toEqual([]);
     expect(on('let r = -(id + 1)', 'calls')).toEqual([]);
     expect(on('let s = -(id)', 'calls')).toEqual([]);
+    expect(on('let t = !items.contains {', 'calls')).toEqual(['items.contains']);
+    // (A subscript is a call in the tree, so `stores` is one here too.)
+    expect(on('let u = try stores[id].load(data)', 'calls')).toEqual(['load', 'stores']);
     expect(on('return !store.remove(id)', 'calls')).toEqual(['store.remove']);
     expect(on('guard !Task.isCancelled', 'calls')).toEqual(['isReady']);
     expect(on('guard !Task.isCancelled', 'references')).toEqual(['Task']);
@@ -224,12 +226,12 @@ describe.skipIf(!kernelBuilt)('kernel Swift extraction parity', () => {
   });
 
   it('an all-ASCII file with a parse error is read natively, at parity; one outside ASCII defers', () => {
-    // A construct tree-sitter-swift 0.7.4 still errors on: a function type
-    // with a `sending` result (Swift 6; swift-nio's EventLoop.swift). The
-    // `#if` between enum cases this used to take parses since 0.7.4 (#3212).
+    // A construct tree-sitter-swift 0.7.6 still errors on: a module selector
+    // (`Swift::max`, Swift 6.3, SE-0491). The `sending` result (Swift 6) this
+    // used to take parses since 0.7.6.
     // The kernel parses such a file again as UTF-16, the reference's own tree,
     // when it is all ASCII (policy Ascii, docs/design/kernel-error-trees.md).
-    const broken = 'func run<T>(body: () throws -> sending T) -> T { fatalError() }\n';
+    const broken = 'func larger(a: Int, b: Int) -> Int { Swift::max(a, b) }\n';
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/Broken.swift', broken, 'swift');
     delete process.env.CODEGRAPH_KERNEL;
