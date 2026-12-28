@@ -291,6 +291,8 @@ const LBRACKET: u16 = b'[' as u16;
 const RBRACKET: u16 = b']' as u16;
 const COMMA: u16 = b',' as u16;
 const SLASH: u16 = b'/' as u16;
+const DQUOTE: u16 = b'"' as u16;
+const SQUOTE: u16 = b'\'' as u16;
 const STAR: u16 = b'*' as u16;
 const LF: u16 = b'\n' as u16;
 
@@ -528,7 +530,104 @@ fn block_comment_end(t: &[u16], p: usize) -> Result<usize, usize> {
     Err(t.len())
 }
 
-/// Steps 1 and 2 of `classHeadSupertypes`: the nine lines from the class's start line, joined by
+/// How many lines of a Java type are read for its head (`JAVA_HEAD_LINES`).
+const JAVA_HEAD_LINES: f64 = 40.0;
+
+/// The index after the literal that opens at `i` (the quote `q`), as `/"(?:\\.|[^"\\\n])*"/` reads
+/// it: a backslash takes the unit after it unless that is a line terminator, and a `\n` ends the try.
+fn literal_end(t: &[u16], i: usize, q: u16) -> Option<usize> {
+    let mut j = i + 1;
+    while j < t.len() {
+        let c = t[j];
+        if c == q {
+            return Some(j + 1);
+        }
+        if c == LF {
+            return None;
+        }
+        if c == BACKSLASH {
+            if j + 1 >= t.len() || is_line_terminator(t[j + 1]) {
+                return None;
+            }
+            j += 1;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// `javaTypeHead`'s replace: each text block, string, character literal and comment is one space. A
+/// text block or a `/*` with no close is not one, and no later one has a close either.
+fn strip_java_literals(t: &[u16]) -> Vec<u16> {
+    let find = |from: usize, lit: &[u8]| (from..t.len()).find(|&k| lit_at(t, k, lit)).map(|k| k + lit.len());
+    let mut out = Vec::with_capacity(t.len());
+    let (mut blocks, mut comments) = (true, true);
+    let mut i = 0;
+    while i < t.len() {
+        let mut end = None;
+        if blocks && lit_at(t, i, b"\"\"\"") {
+            end = find(i + 3, b"\"\"\"");
+            blocks = end.is_some();
+        }
+        if end.is_none() {
+            if t[i] == DQUOTE {
+                end = literal_end(t, i, DQUOTE);
+            } else if t[i] == SQUOTE {
+                // A character literal holds at least one unit: `''` is none.
+                end = literal_end(t, i, SQUOTE).filter(|&e| e > i + 2);
+            } else if lit_at(t, i, b"//") {
+                end = Some(run_while(t, i, |u| u != LF));
+            } else if comments && lit_at(t, i, b"/*") {
+                end = find(i + 2, b"*/");
+                comments = end.is_some();
+            }
+        }
+        match end {
+            Some(e) => {
+                out.push(SPACE);
+                i = e;
+            }
+            None => {
+                out.push(t[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `javaTypeHead`: a Java type's head from its start column to its body's `{`, without comments,
+/// literals, what `(…)` holds or what a sealed type `permits`.
+fn java_type_head(start_line: u32, start_column: u32, lines: &[Vec<u16>]) -> Vec<u16> {
+    let s = start_line as f64 - 1.0;
+    let text = seam_gates::join_lines(lines, s, s + JAVA_HEAD_LINES, LF);
+    let mut depth = 0usize;
+    let mut head = Vec::new();
+    for c in strip_java_literals(&text[(start_column as usize).min(text.len())..]) {
+        if c == LBRACE && depth == 0 {
+            break;
+        }
+        if c == LPAREN {
+            depth += 1;
+        } else if c == RPAREN {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 {
+            head.push(if c == LF { SPACE } else { c });
+        }
+    }
+    // `/\bpermits\s+[\w$][\s\S]*$/`
+    let permits = (0..head.len()).find(|&i| {
+        let p = i + 7;
+        lit_at(&head, i, b"permits") && is_boundary(&head, i) && {
+            let w = skip_space(&head, p);
+            w > p && w < head.len() && (is_word(head[w]) || head[w] == b'$' as u16)
+        }
+    });
+    head.truncate(permits.unwrap_or(head.len()));
+    head
+}
+
+/// Steps 1 and 2 of `classHeadSupertypes`. A Java head is `java_type_head`'s. For C# and Kotlin: the nine lines from the class's start line, joined by
 /// spaces, comments taken out, and the text at depth 0 up to the body's `{` (the parentheses and
 /// the angle brackets around it are not kept).
 /// ```js
@@ -536,12 +635,16 @@ fn block_comment_end(t: &[u16], p: usize) -> Result<usize, usize> {
 /// // then: `{` at depth 0 ends the walk; `<` or `(` adds one to depth; `>` or `)` takes one off
 /// // (never below 0); any other unit is kept when depth is 0.
 /// ```
-pub fn class_head_text(start_line: u32, lines: &[Vec<u16>]) -> Vec<u16> {
+pub fn class_head_text(language: &str, start_line: u32, start_column: u32, lines: &[Vec<u16>]) -> Vec<u16> {
     let s = start_line as f64;
-    let text = seam_gates::join_lines(lines, s - 1.0, s + 8.0, SPACE);
+    let text = if language == "java" {
+        java_type_head(start_line, start_column, lines)
+    } else {
+        strip_java_comments(&seam_gates::join_lines(lines, s - 1.0, s + 8.0, SPACE))
+    };
     let mut depth = 0usize;
     let mut head = Vec::new();
-    for c in strip_java_comments(&text) {
+    for c in text {
         if c == LBRACE && depth == 0 {
             break;
         }
@@ -626,17 +729,17 @@ fn java_names(c: &[u16]) -> Vec<String> {
 }
 
 /// `classHeadSupertypes`: the simple names a Java-family class's head extends or
-/// implements, from the class's start line.
-pub fn class_head_supertypes(start_line: u32, lines: &[Vec<u16>]) -> Vec<String> {
-    let head = class_head_text(start_line, lines);
+/// implements, from the class's start line (a Java one's start column too).
+pub fn class_head_supertypes(language: &str, start_line: u32, start_column: u32, lines: &[Vec<u16>]) -> Vec<String> {
+    let head = class_head_text(language, start_line, start_column, lines);
     let clause = class_clause(&head);
     java_names(cut_where(&clause))
 }
 
-/// The supertypes of one class from its language, its name's units, its start and end lines and
+/// The supertypes of one class from its language, its name's units, its start line and column, its end line and
 /// its file's lines (an absent file: the empty list of lines). This is the core: it takes the
 /// lines directly, so a context is only the way to fetch them (`head_supertypes`).
-pub fn head_supertypes_of(language: &str, name: &[u16], start_line: u32, end_line: u32, lines: &[Vec<u16>]) -> HeadSupers {
+pub fn head_supertypes_of(language: &str, name: &[u16], start_line: u32, start_column: u32, end_line: u32, lines: &[Vec<u16>]) -> HeadSupers {
     match language {
         "dart" | "swift" | "objc" | "scala" => return HeadSupers::ByName,
         _ => {}
@@ -646,7 +749,7 @@ pub fn head_supertypes_of(language: &str, name: &[u16], start_line: u32, end_lin
     let found = match language {
         "pascal" => names(pascal_parens(&three())),
         "python" => python_names(start_line, end_line, lines),
-        "java" | "csharp" | "kotlin" => class_head_supertypes(start_line, lines),
+        "java" | "csharp" | "kotlin" => class_head_supertypes(language, start_line, start_column, lines),
         "ruby" => names(ruby_base(&three())),
         "php" => names(keyword_group(&three(), b"extends")),
         "typescript" | "tsx" | "javascript" | "jsx" => {
@@ -663,14 +766,14 @@ pub fn head_supertypes_of(language: &str, name: &[u16], start_line: u32, end_lin
 /// read the lines of are answered before the context is asked.
 pub fn head_supertypes(cls: &Node, ctx: &dyn Context) -> HeadSupers {
     if matches!(cls.language.as_str(), "dart" | "swift" | "objc" | "scala") {
-        return head_supertypes_of(&cls.language, &[], cls.start_line, cls.end_line, &[]);
+        return head_supertypes_of(&cls.language, &[], cls.start_line, cls.start_column, cls.end_line, &[]);
     }
     let file_lines: Option<Rc<Vec<Vec<u16>>>> = seam_gates::lines_of(ctx, &cls.file_path);
     let lines: &[Vec<u16>] = match &file_lines {
         Some(l) => l.as_slice(),
         None => &[],
     };
-    head_supertypes_of(&cls.language, &js::units(&cls.name), cls.start_line, cls.end_line, lines)
+    head_supertypes_of(&cls.language, &js::units(&cls.name), cls.start_line, cls.start_column, cls.end_line, lines)
 }
 
 // ---------------------------------------------------------------- debug steps
@@ -775,9 +878,10 @@ pub fn debug_step(name: &str, data: &[u8], _arg: &str) -> Option<Result<String, 
                     let lang = String::from_utf16_lossy(&r.text()?);
                     let n = r.text()?;
                     let start = r.u32()?;
+                    let column = r.u32()?;
                     let end = r.u32()?;
                     let file = r.u32()?;
-                    qs.push((lang, n, start, end, file));
+                    qs.push((lang, n, start, column, end, file));
                 }
                 t0 = std::time::Instant::now();
                 // A file's lines, split once: an absent file (NO_FILE, or an index past the batch) has none.
@@ -790,9 +894,9 @@ pub fn debug_step(name: &str, data: &[u8], _arg: &str) -> Option<Result<String, 
                     .collect();
                 let parts: Vec<String> = qs
                     .iter()
-                    .map(|(lang, n, start, end, file)| {
+                    .map(|(lang, n, start, column, end, file)| {
                         let lines: &[Vec<u16>] = lines_of_file.get(*file as usize).map_or(&[], |l| l.as_slice());
-                        answer_json(&head_supertypes_of(lang, n, *start, *end, lines))
+                        answer_json(&head_supertypes_of(lang, n, *start, *column, *end, lines))
                     })
                     .collect();
                 format!("[{}]", parts.join(","))
@@ -809,26 +913,29 @@ pub fn debug_step(name: &str, data: &[u8], _arg: &str) -> Option<Result<String, 
                 format!("[{}]", parts.join(","))
             }
             "pythonBaseList" | "classHead" => {
-                // Per question: its start and end lines (u32), the line count (u32) and the lines (texts).
-                let mut qs: Vec<(u32, u32, Vec<Vec<u16>>)> = Vec::new();
+                // Per question: its language (text), start line, start column and end line (u32), the line
+                // count (u32) and the lines (texts).
+                let mut qs: Vec<(String, u32, u32, u32, Vec<Vec<u16>>)> = Vec::new();
                 while !r.at_end() {
+                    let lang = String::from_utf16_lossy(&r.text()?);
                     let start = r.u32()?;
+                    let column = r.u32()?;
                     let end = r.u32()?;
                     let nl = r.u32()? as usize;
                     let mut lines = Vec::with_capacity(nl);
                     for _ in 0..nl {
                         lines.push(r.text()?);
                     }
-                    qs.push((start, end, lines));
+                    qs.push((lang, start, column, end, lines));
                 }
                 t0 = std::time::Instant::now();
                 let parts: Vec<String> = qs
                     .iter()
-                    .map(|(start, end, lines)| {
+                    .map(|(lang, start, column, end, lines)| {
                         if step == "pythonBaseList" {
                             python_base_list(*start, *end, lines).map_or("null".to_string(), |l| units_json(&l))
                         } else {
-                            units_json(&class_head_text(*start, lines))
+                            units_json(&class_head_text(lang, *start, *column, lines))
                         }
                     })
                     .collect();
@@ -872,7 +979,7 @@ mod tests {
         let mut head = u("class A extends Foo");
         head.push(0xD800);
         head.extend(u("Bar {"));
-        let got = head_supertypes_of("php", &[], 1, 1, &[head.clone()]);
+        let got = head_supertypes_of("php", &[], 1, 0, 1, &[head.clone()]);
         assert_eq!(got, HeadSupers::Names(vec!["Foo".into()]));
         // Through a context (which holds UTF-8, so the surrogate reads as U+FFFD, which also ends the run).
         let mut ctx = DataContext::default();
@@ -1090,12 +1197,12 @@ mod h2_tests {
     fn py(text: &str, end: Option<u32>) -> Vec<String> {
         let lines = ls(text);
         let end = end.unwrap_or(lines.len() as u32);
-        names_of(head_supertypes_of("python", &[], 1, end, &lines))
+        names_of(head_supertypes_of("python", &[], 1, 0, end, &lines))
     }
 
     fn head(language: &str, text: &str) -> Vec<String> {
         let lines = ls(text);
-        names_of(head_supertypes_of(language, &[], 1, lines.len() as u32, &lines))
+        names_of(head_supertypes_of(language, &[], 1, 0, lines.len() as u32, &lines))
     }
 
     #[test]
@@ -1135,7 +1242,8 @@ mod h2_tests {
         assert_eq!(head("java", "interface Foo extends Bar, Baz {"), v(&["Bar", "Baz"]));
         assert_eq!(head("java", "public class Foo {"), Vec::<String>::new());
         assert_eq!(head("java", "class Foo extends myList, Other {"), v(&["List", "Other"]));
-        assert_eq!(head("java", "class Foo extends Bar // note {\nimplements Baz {"), v(&["Bar"]));
+        assert_eq!(head("java", "class Foo extends Bar // note {\nimplements Baz {"), v(&["Bar", "Baz"]));
+        assert_eq!(head("csharp", "class Foo : Bar // note {\n, Baz {"), v(&["Bar"]));
         assert_eq!(head("java", "class Foo /* extends X */ extends Bar {"), v(&["Bar"]));
         assert_eq!(head("java", "class Foo /* note\n */ extends Bar {"), v(&["Bar"]));
         assert_eq!(head("kotlin", "object Foo : Bar()"), v(&["Bar"]));
@@ -1149,6 +1257,20 @@ mod h2_tests {
         assert_eq!(head("java", "class Foo /*/ extends X */ extends Bar {"), v(&["Bar"]));
         // A lone CR is not a line terminator for the comment's `.`, so the comment is its own.
         assert_eq!(head("java", "class Foo extends Bar\r/* x */ implements Baz {"), v(&["Bar", "Baz"]));
+    }
+
+    #[test]
+    fn java_head_rows() {
+        assert_eq!(head("java", "sealed interface Shape extends Base permits Circle, Square {"), v(&["Base"]));
+        assert_eq!(head("java", "@SuppressWarnings({\"a\", \"b\"}) class Foo extends Bar {"), v(&["Bar"]));
+        assert_eq!(head("java", "@A(\"\"\"\n class X extends Y {\n\"\"\") class Foo extends Bar {"), v(&["Bar"]));
+        assert_eq!(head("java", "@A('{') @B(\"\\\"{\") class Foo extends Bar {"), v(&["Bar"]));
+        assert_eq!(head("java", "class Foo\n/* one\n two */ extends Bar {"), v(&["Bar"]));
+        assert_eq!(head("java", &format!("class Foo{}extends Bar {{", "\n".repeat(39))), v(&["Bar"]));
+        assert_eq!(head("java", &format!("class Foo{}extends Bar {{", "\n".repeat(40))), Vec::<String>::new());
+        let lines = ls("class A extends B {} class C extends D {}");
+        assert_eq!(names_of(head_supertypes_of("java", &[], 1, 21, 1, &lines)), v(&["D"]));
+        assert_eq!(names_of(head_supertypes_of("java", &[], 1, 99, 1, &lines)), Vec::<String>::new());
     }
 
     #[test]

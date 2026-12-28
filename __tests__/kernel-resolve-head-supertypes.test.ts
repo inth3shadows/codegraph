@@ -64,6 +64,7 @@ interface Question {
   name: string;
   text: string | null;
   startLine: number;
+  startColumn?: number;
   endLine: number;
   hasGetFileLines: boolean;
 }
@@ -173,7 +174,7 @@ describe.skipIf(!kernelBuilt)('The supertypes a class head names, in the native 
       const want = JSON.stringify(ref);
       const got = JSON.stringify(port[i]);
       if (got !== want) {
-        const shown = JSON.stringify({ language: q.language, name: q.name, startLine: q.startLine, endLine: q.endLine, hasGetFileLines: q.hasGetFileLines, text: q.text });
+        const shown = JSON.stringify({ language: q.language, name: q.name, startLine: q.startLine, startColumn: q.startColumn, endLine: q.endLine, hasGetFileLines: q.hasGetFileLines, text: q.text });
         expect(got, `${label}: ${shown}`).toBe(want);
       }
     }
@@ -332,8 +333,8 @@ describe.skipIf(!kernelBuilt)('The supertypes a class head names, in the native 
 
 // ---------------------------------------------------------------- Python and the Java family
 
-/** The written rows of the Python and Java-family tables (one class at start line 1; `end` when given). */
-const H2_ROWS: Array<{ language: string; text: string; expect: string[]; end?: number }> = [
+/** The written rows of the Python and Java-family tables (one class at start line 1, column 0; `column` and `end` when given). */
+const H2_ROWS: Array<{ language: string; text: string; expect: string[]; column?: number; end?: number }> = [
   { language: 'python', text: 'class A(B, C):', expect: ['B', 'C'] },
   { language: 'python', text: 'class A(Base[T], metaclass=ABCMeta):', expect: ['Base'] },
   { language: 'python', text: 'class A(models.Model):', expect: ['Model'] },
@@ -365,7 +366,8 @@ const H2_ROWS: Array<{ language: string; text: string; expect: string[]; end?: n
   { language: 'java', text: 'interface Foo extends Bar, Baz {', expect: ['Bar', 'Baz'] },
   { language: 'java', text: 'public class Foo {', expect: [] },
   { language: 'java', text: 'class Foo extends myList, Other {', expect: ['List', 'Other'] },
-  { language: 'java', text: 'class Foo extends Bar // note {\nimplements Baz {', expect: ['Bar'] },
+  { language: 'java', text: 'class Foo extends Bar // note {\nimplements Baz {', expect: ['Bar', 'Baz'] },
+  { language: 'csharp', text: 'class Foo : Bar // note {\n, Baz {', expect: ['Bar'] },
   { language: 'java', text: 'class Foo /* extends X */ extends Bar {', expect: ['Bar'] },
   { language: 'java', text: 'class Foo /* note\n */ extends Bar {', expect: ['Bar'] },
   { language: 'kotlin', text: 'object Foo : Bar()', expect: ['Bar'] },
@@ -384,7 +386,15 @@ const H2_ROWS: Array<{ language: string; text: string; expect: string[]; end?: n
   { language: 'python', text: 'class A(\n    Base\n    Mixin):', expect: ['Base', 'Mixin'] },
   { language: 'python', text: 'class A(B # x\r, C):', expect: ['B', 'x', 'C'] },
   { language: 'java', text: 'class Foo extends Bar // note\rimplements Baz {', expect: ['Bar'] },
-  { language: 'java', text: 'class Foo extends /* Q,\r */ Bar {', expect: ['Q', 'Bar'] },
+  // A Java comment runs over lines, and over a lone CR; a C# one is read in its own line.
+  { language: 'java', text: 'class Foo extends /* Q,\r */ Bar {', expect: ['Bar'] },
+  { language: 'csharp', text: 'class Foo : /* Q,\r */ Bar {', expect: ['Q', 'Bar'] },
+  // A Java head leaves out literals, what an annotation's parentheses hold and what a type permits.
+  { language: 'java', text: 'sealed interface Foo extends Bar permits Baz, Qux {', expect: ['Bar'] },
+  { language: 'java', text: '@SuppressWarnings({"a", "b"}) class Foo extends Bar {', expect: ['Bar'] },
+  { language: 'java', text: '@A("""\n{ extends X """) @B(\'{\') class Foo extends Bar {', expect: ['Bar'] },
+  // It is read from the type's own column.
+  { language: 'java', text: 'class A extends B {} class C extends D {}', column: 21, expect: ['D'] },
   { language: 'java', text: 'class Foo(x: Int, y: {) : Bar {', expect: ['Bar'] },
   { language: 'java', text: 'class Foo) extends Bar {', expect: ['Bar'] },
   { language: 'java', text: 'class Foo extends Barimplements Baz {', expect: ['Baz'] },
@@ -392,8 +402,10 @@ const H2_ROWS: Array<{ language: string; text: string; expect: string[]; end?: n
   { language: 'python', text: 'class A #\n(B):', expect: ['B'] },
   // The brackets of the base list are removed while any remain; an empty pair is one of them.
   { language: 'python', text: 'class A(B[]):', expect: ['B'] },
-  // The head is read over the first nine lines only: an `extends` on the tenth line is not read.
-  { language: 'java', text: 'class A' + '\n'.repeat(9) + 'extends B {', expect: [] },
+  // The head is read over the first nine lines only: a base on the tenth line is not read. Java's: forty.
+  { language: 'csharp', text: 'class A' + '\n'.repeat(9) + ': B {', expect: [] },
+  { language: 'java', text: 'class A' + '\n'.repeat(39) + 'extends B {', expect: ['B'] },
+  { language: 'java', text: 'class A' + '\n'.repeat(40) + 'extends B {', expect: [] },
 ];
 
 const H2_LANGUAGES = ['python', 'java', 'csharp', 'kotlin'];
@@ -414,7 +426,7 @@ describe.skipIf(!kernelBuilt)('The supertypes a Python, Java, C# or Kotlin class
       const want = JSON.stringify(ref);
       const got = JSON.stringify(port[i]);
       if (got !== want) {
-        const shown = JSON.stringify({ language: q.language, name: q.name, startLine: q.startLine, endLine: q.endLine, hasGetFileLines: q.hasGetFileLines, text: q.text });
+        const shown = JSON.stringify({ language: q.language, name: q.name, startLine: q.startLine, startColumn: q.startColumn, endLine: q.endLine, hasGetFileLines: q.hasGetFileLines, text: q.text });
         expect(got, `${label}: ${shown}`).toBe(want);
       }
     }
@@ -424,7 +436,7 @@ describe.skipIf(!kernelBuilt)('The supertypes a Python, Java, C# or Kotlin class
   it('gives the written answer, through the reference and the port, on every row of the tables', () => {
     for (const row of H2_ROWS) {
       const lines = row.text.split(/\r?\n/);
-      const q: Question = { language: row.language, name: 'A', text: row.text, startLine: 1, endLine: row.end ?? lines.length, hasGetFileLines: true };
+      const q: Question = { language: row.language, name: 'A', text: row.text, startLine: 1, startColumn: row.column, endLine: row.end ?? lines.length, hasGetFileLines: true };
       expect(JSON.stringify(refSupers(R, q)), `reference ${row.language}: ${JSON.stringify(row.text)}`).toBe(JSON.stringify(row.expect));
       expect(JSON.stringify(kernelSupers(kernel(), [q], true)[0]), `port ${row.language}: ${JSON.stringify(row.text)}`).toBe(JSON.stringify(row.expect));
     }
@@ -474,13 +486,15 @@ describe.skipIf(!kernelBuilt)('The supertypes a Python, Java, C# or Kotlin class
 
   it('gives the reference pythonBaseList and classHead on 200,000 generated texts each', () => {
     const rand = rng(14);
-    const items: Array<{ lines: string[]; startLine: number; endLine: number }> = [];
+    const items: Array<{ language: string; lines: string[]; startLine: number; startColumn: number; endLine: number }> = [];
     const langs = ['python', 'java', 'csharp', 'kotlin'];
     for (let i = 0; i < 200_000; i++) {
-      const text = headTextH2(rand, langs[i % langs.length]!, rand() < 0.5);
+      const language = langs[i % langs.length]!;
+      const text = headTextH2(rand, language, rand() < 0.5);
       const lines = text.split(/\r?\n/);
       const startLine = int0(rand, lines.length + 3);
-      items.push({ lines, startLine, endLine: Math.max(0, startLine + int0(rand, 3) - 1) });
+      const startColumn = rand() < 0.3 ? int0(rand, text.length + 3) : 0;
+      items.push({ language, lines, startLine, startColumn, endLine: Math.max(0, startLine + int0(rand, 3) - 1) });
     }
     const leaves = items;
     clearLinesCache();
@@ -492,7 +506,7 @@ describe.skipIf(!kernelBuilt)('The supertypes a Python, Java, C# or Kotlin class
       const it = items[i]!;
       const wantPy = JSON.stringify(refPythonBaseList(R, it.lines, it.startLine, it.endLine));
       if (JSON.stringify(py[i]) !== wantPy) expect(JSON.stringify(py[i]), `pythonBaseList ${JSON.stringify(it)}`).toBe(wantPy);
-      const wantCh = JSON.stringify(refClassHeadText(R, it.lines, it.startLine));
+      const wantCh = JSON.stringify(refClassHeadText(R, it));
       if (JSON.stringify(ch[i]) !== wantCh) expect(JSON.stringify(ch[i]), `classHead ${JSON.stringify(it)}`).toBe(wantCh);
     }
   }, 600_000);

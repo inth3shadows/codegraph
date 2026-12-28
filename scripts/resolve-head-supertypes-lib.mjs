@@ -25,9 +25,9 @@
 // crosses as it is: the port has no UTF-8 between the frame and its readers.
 
 /** The reference functions the lib cuts out of name-matcher.ts, by name. */
-export const REFERENCE_FUNCTIONS = ['readDeclaredSupertypes', 'declaredSupertypes', 'pythonBaseList', 'tsClassHead', 'classHeadSupertypes'];
-/** The module-level constant those functions read. */
-export const REFERENCE_CONSTANTS = ['DECLARED_SUPERS'];
+export const REFERENCE_FUNCTIONS = ['readDeclaredSupertypes', 'declaredSupertypes', 'pythonBaseList', 'tsClassHead', 'classHeadSupertypes', 'javaTypeHead'];
+/** The module-level constants those functions read. */
+export const REFERENCE_CONSTANTS = ['DECLARED_SUPERS', 'JAVA_HEAD_LINES'];
 /** Stubs for the by-name languages: the reference is never asked for them, and a call to one throws. */
 export const STUBS = ['dartSupertypesOf', 'swiftDeclOf', 'objcSupertypesOf', 'scalaSupertypesOf'];
 
@@ -131,7 +131,7 @@ export function clearLinesCache() {
  */
 export function refSupers(R, q) {
   if (BY_NAME.has(q.language)) return 'byName';
-  const cls = { id: 'q', kind: 'class', name: q.name, qualifiedName: q.name, filePath: 'f', language: q.language, startLine: q.startLine, endLine: q.endLine };
+  const cls = { id: 'q', kind: 'class', name: q.name, qualifiedName: q.name, filePath: 'f', language: q.language, startLine: q.startLine, startColumn: q.startColumn ?? 0, endLine: q.endLine };
   let context;
   if (q.text === null) {
     context = q.hasGetFileLines ? { getFileLines: () => undefined, readFile: () => undefined } : { readFile: () => undefined };
@@ -185,7 +185,7 @@ const NO_FILE = 0xffffffff;
  * flag is 1) or only readFile (0). Each file of the batch then crosses once: with the flag, as its
  * lines (the text split on /\r?\n/, the lines getFileLines gives); without it, as its whole text,
  * which the port splits itself. The frame: u8 the flag, u32 the file count and the files, u32 the
- * question count and per question its language text, name text, u32 start line, u32 end line and
+ * question count and per question its language text, name text, u32 start line, u32 start column, u32 end line and
  * u32 file index (NO_FILE: the context has no file, so the port has no lines for it).
  */
 export function frameSupers(questions, hasGetFileLines) {
@@ -206,7 +206,7 @@ export function frameSupers(questions, hasGetFileLines) {
   let size = 1 + 4;
   for (const c of content) size += hasGetFileLines ? 4 + c.reduce((s, l) => s + sizeOfText(l), 0) : sizeOfText(c);
   size += 4;
-  for (const q of qs) size += sizeOfText(q.language) + sizeOfText(q.name) + 12;
+  for (const q of qs) size += sizeOfText(q.language) + sizeOfText(q.name) + 16;
   const w = new Writer(size);
   w.u8(hasGetFileLines ? 1 : 0);
   w.u32(content.length);
@@ -223,6 +223,7 @@ export function frameSupers(questions, hasGetFileLines) {
     w.text(q.language);
     w.text(q.name);
     w.u32(q.startLine);
+    w.u32(q.startColumn ?? 0);
     w.u32(q.endLine);
     w.u32(q.file);
   }
@@ -425,7 +426,9 @@ export function questionsFor(rand, language, text, hasGetFileLines) {
   for (const startLine of starts) {
     for (const name of names) {
       const endLine = Math.max(0, startLine + int(rand, 3) - 1);
-      out.push({ language, name, startLine, endLine, text, hasGetFileLines });
+      // Only a Java head is read from its column: the line's start for two questions in three.
+      const startColumn = language === 'java' && rand() < 1 / 3 ? int(rand, text.length + 3) : 0;
+      out.push({ language, name, startLine, startColumn, endLine, text, hasGetFileLines });
     }
   }
   return out;
@@ -471,21 +474,23 @@ export function refPythonBaseList(R, lines, startLine, endLine) {
 }
 
 /** The reference's classHead (steps 1 and 2 of classHeadSupertypes: the head text), as the unit list. */
-export function refClassHeadText(R, lines, startLine) {
-  const cls = { id: 'q', kind: 'class', name: 'A', qualifiedName: 'A', filePath: 'f', language: 'java', startLine, endLine: startLine };
+export function refClassHeadText(R, { language, lines, startLine, startColumn }) {
+  const cls = { id: 'q', kind: 'class', name: 'A', qualifiedName: 'A', filePath: 'f', language, startLine, startColumn, endLine: startLine };
   return unitList(R.refClassHead(cls, { getFileLines: () => lines, readFile: () => lines.join('\n') }));
 }
 
-/** The leaf frame: per item its start and end lines (u32), its line count (u32) and its lines (texts). */
+/** The leaf frame: per item its language (text), its start line, start column and end line (u32), its line count (u32) and its lines (texts). */
 export function frameLeaves(items) {
   let size = 0;
   for (const it of items) {
-    size += 12;
+    size += sizeOfText(it.language) + 16;
     for (const l of it.lines) size += sizeOfText(l);
   }
   const w = new Writer(size);
   for (const it of items) {
+    w.text(it.language);
     w.u32(it.startLine);
+    w.u32(it.startColumn);
     w.u32(it.endLine);
     w.u32(it.lines.length);
     for (const l of it.lines) w.text(l);
@@ -538,6 +543,10 @@ const JAVA_TEMPLATES = {
     (n, b, c) => `record ${n}(int x, int y) implements ${b} {`,
     (n, b, c) => `class ${n} {`,
     (n, b, c) => `class ${n} extends ${b} implementsX {`,
+    (n, b, c) => `sealed interface ${n} extends ${b} permits ${c}, Qux {`,
+    (n, b, c) => `@SuppressWarnings({"a", "{"}) class ${n} extends ${b} {`,
+    (n, b, c) => `@A(""" { ${c} """) @B('{') class ${n} implements ${b} {`,
+    (n, b, c) => `class ${n} /* one\n two */ extends ${b}\n    implements ${c} {`,
   ],
   csharp: [
     (n, b, c) => `public class ${n} : ${b}, I${c} where T : class {`,
@@ -557,8 +566,8 @@ const JAVA_TEMPLATES = {
 };
 // The tighter population: the templates that hold a name (indexes into each list) repeated three times
 // over, the non-holding ones once, and the multi-line ones left out (one line a head).
-const H2_HOLDS = { python: [0, 1, 2, 4, 7, 8, 9, 11], csharp: [0, 1, 2, 3], kotlin: [0, 2, 3, 4], java: [0, 1, 2, 3, 4, 6, 8] };
-const H2_MULTI = { python: [3], java: [5], csharp: [], kotlin: [] };
+const H2_HOLDS = { python: [0, 1, 2, 4, 7, 8, 9, 11], csharp: [0, 1, 2, 3], kotlin: [0, 2, 3, 4], java: [0, 1, 2, 3, 4, 6, 8, 9, 10, 11] };
+const H2_MULTI = { python: [3], java: [5, 12], csharp: [], kotlin: [] };
 const H2_SOURCE = { python: PY_TEMPLATES, java: JAVA_TEMPLATES.java, csharp: JAVA_TEMPLATES.csharp, kotlin: JAVA_TEMPLATES.kotlin };
 const TIGHT_H2 = Object.fromEntries(
   Object.keys(H2_SOURCE).map((key) => {
@@ -571,7 +580,7 @@ const TIGHT_H2 = Object.fromEntries(
 );
 
 const PY_TOKENS = ['(', ')', '[', ']', '=', '==', ',', ':', '#', '**', '.', ' ', ' ', '\n', '\r', ' ', '\ud800', '\u0000', 'class', 'x', 'B', 'Base', 'metaclass', 'object', '\\', '  '];
-const JAVA_TOKENS = ['{', '}', '<', '>', '(', ')', ',', ':', ';', ' ', ' ', '  ', '\t', '\n', '\r', ' ', '\ud800', '\u0000', '/*', '*/', '//', 'extends', 'implements', 'where', 'class', 'interface', '\\', '$', 'x', 'Bar', 'Baz', 'myList', 'Foo', 'EXTENDS', 'classy'];
+const JAVA_TOKENS = ['{', '}', '<', '>', '(', ')', ',', ':', ';', ' ', ' ', '  ', '\t', '\n', '\r', ' ', '\ud800', '\u0000', '/*', '*/', '//', 'extends', 'implements', 'where', 'class', 'interface', '\\', '$', 'x', 'Bar', 'Baz', 'myList', 'Foo', 'EXTENDS', 'classy', '"', "'", '"""', '\\"', 'permits', 'permits '];
 
 /**
  * A generated head of `language` ('python', 'java', 'csharp' or 'kotlin'), as a file's text: a template

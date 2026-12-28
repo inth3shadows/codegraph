@@ -95,7 +95,7 @@ async function modelOf(root) {
       const text = ctx.readFile(f);
       if (typeof text !== 'string' || !text.isWellFormed()) continue;
       files++;
-      byFile.push({ file: f, text, nodes: nodes.map((n) => ({ name: n.name, language: n.language, kind: n.kind, startLine: n.startLine, endLine: n.endLine })) });
+      byFile.push({ file: f, text, nodes: nodes.map((n) => ({ name: n.name, language: n.language, kind: n.kind, startLine: n.startLine, startColumn: n.startColumn, endLine: n.endLine })) });
     }
     return { byFile, files, allFiles: all.length };
   } finally {
@@ -110,7 +110,7 @@ function questionsOf(model, variant) {
   for (const { file, text, nodes } of model.byFile) {
     const t = variant === 'crlf' ? text.replace(/\r?\n/g, '\r\n') : text;
     for (const n of nodes) {
-      qs.push({ language: n.language, name: n.name, startLine: n.startLine, endLine: n.endLine, text: t, hasGetFileLines: variant !== 'noGetFileLines', file });
+      qs.push({ language: n.language, name: n.name, startLine: n.startLine, startColumn: n.startColumn, endLine: n.endLine, text: t, hasGetFileLines: variant !== 'noGetFileLines', file });
     }
   }
   return qs;
