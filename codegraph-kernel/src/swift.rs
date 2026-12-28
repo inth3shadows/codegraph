@@ -138,10 +138,9 @@ fn is_type_path(s: &str) -> bool {
 }
 
 /// isSwiftCallWrapper (tree-sitter.ts): a wrapper that leaves a call's target
-/// the same — `try`/`await`/`unsafe`, which before a chain bind to the part
-/// before its last call (`try! A().b()` is `(try! A()).b()`), or a prefix
-/// operator, which binds to the leftmost operand (`!isReady()` is
-/// `(!isReady)()`). An implicit member's leading `.` (`.success(x)`) is part
+/// the same — `try`/`await`/`unsafe` or a prefix operator, which can bind to
+/// the part before a call (`!xs.contains { … }` is `(!xs.contains) { … }`,
+/// `try xs[i].run()` is `(try xs[i]).run()`). An implicit member's leading `.` (`.success(x)`) is part
 /// of the name.
 fn is_call_wrapper(node: Node, src: &str) -> bool {
     match node.kind() {
@@ -1110,9 +1109,9 @@ impl<'t> Walker<'t> {
             .child_by_field_name("function")
             .or_else(|| node.named_child(0));
         let Some(func) = func else { return };
-        // `-(a + b)`: an operator token applied to a parenthesized value leaves
-        // the call with no callee node, only its arguments (tree-sitter.ts).
-        // `!(x)` keeps its `bang` callee: a project may declare `prefix func !`.
+        // `-(a + b)`: an operator token applied to a parenthesized value left
+        // the call with no callee node, only its arguments, until
+        // tree-sitter-swift 0.7.6 (tree-sitter.ts).
         if func.kind() == "call_suffix" {
             return;
         }

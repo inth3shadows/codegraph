@@ -444,7 +444,7 @@ compiler folds into constants, were searched for by name:
 | ruby | the heredoc word is an `Array(char)` of `lexer->lookahead`, compared with `lexer->lookahead` | a quoted word with a letter of U+0080 to U+00FF (`ruby-heredoc-accented-word.test.ts`) |
 | terraform | `serialize` saves no heredoc identifier longer than `CHAR_MAX` | an identifier of 128 to 255 characters, all ASCII (`terraform-heredoc-long-identifier.test.ts`) |
 | terraform | the identifier is kept in `char`s and compared with `lexer->lookahead` | a letter outside ASCII in an identifier, which the platform's `iswalnum` decides first (above): deferred |
-| swift | `deserialize` reads the saved count of `#` of an open raw string from `const char *` bytes, widened before they are shifted | a raw string with 128 to 255 `#` (any count whose low byte is 0x80 or more) and an interpolation or several lines, all ASCII (`swift-raw-string-many-hashes.test.ts`) |
+| swift (0.7.4; fixed in the vendored 0.7.6) | `deserialize` read the saved count of `#` of an open raw string from `const char *` bytes, widened before they were shifted | a raw string with 128 to 255 `#` (any count whose low byte is 0x80 or more) and an interpolation or several lines, all ASCII (`swift-raw-string-many-hashes.test.ts`) |
 | every other | nothing: a `char` is compared only with ASCII, with another `char`, through `memchr` / `memcmp` / `strcmp`, or holds a value under 0x80, and saved state is read back through an unsigned type | — |
 
 The other scanners: kotlin, lua, scala, dart, nix, vbnet, cobol,
@@ -467,9 +467,10 @@ open; the identifier outside ASCII is
 open; upstream's terraform scanner at its newest commit is the vendored one.
 Swift: fixed in
 [alex-pinkus/tree-sitter-swift commit 40735af9](https://github.com/alex-pinkus/tree-sitter-swift/commit/40735af9c8f50ff420963866186882ab583d2336),
-in no release yet, so not in the vendored 0.7.4 scanner
+which the vendored 0.7.6 holds: its scanner reads the count through `uint8_t`
+and answers the same whatever the sign of `char`
 (`docs/grammars/tree-sitter-swift.md`). The signed `char` makes the kernel
-read each of them as the reference does; a fix upstream changes what both
+read the other two as the reference does; a fix upstream changes what both
 read, and comes in as a grammar update, wasm and native together.
 
 ## The policy table
@@ -3689,6 +3690,10 @@ all, 0 differences. The full suite: 1,031 files passed and 2 skipped, 13,918
 tests passed, 0 failed. Speed was not measured on Linux.
 
 ## Swift (policy `Ascii`)
+
+The counts in this section are of tree-sitter-swift 0.7.4. The vendored 0.7.6
+leaves an error in fewer files (48 of 2,457 in six projects, where 0.7.4
+left 238), and the kernel's extraction is the reference's on all of them.
 
 tree-sitter-swift's scanner asks the platform about characters (`iswspace`,
 `iswalnum`), so its UTF-16 tree is the reference's only for an all-ASCII

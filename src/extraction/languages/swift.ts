@@ -53,9 +53,10 @@ const COMPOSITION_CONTINUATION = /^([ \t]*)&([ \t]+)(?=\S)/;
  *     typealias EditorClient = AutocompleteService.Client
  *       & MediaUploadService.Client
  *
- * is valid Swift, but in a type's body tree-sitter-swift ends the declaration
- * at the newline and the `&` line is an ERROR that swallows the enclosing type
+ * is valid Swift, but in a type's body tree-sitter-swift ended the declaration
+ * at the newline and the `&` line was an ERROR that swallowed the enclosing type
  * (IceCubesApp's 980-line `EditorStore` came out as loose variables, no class).
+ * 0.7.6 parses that one; an `&` line after `Value!` it still does not.
  * With the `&` trailing the previous line it parses. Same length and line
  * count; only the continuation line's tokens sit one column left. Applied to
  * an indented `typealias`/`let`/`var` statement's `&` lines only — a

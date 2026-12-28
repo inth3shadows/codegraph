@@ -1,6 +1,6 @@
 /**
  * A NUL character right after `#if`, `#elseif`, `#else` or `#endif` in Swift
- * (docs/grammars/tree-sitter-swift.md, "What the patch fixes").
+ * (docs/grammars/tree-sitter-swift.md, "What the patch no longer carries").
  *
  * tree-sitter-swift 0.7.4's scanner matched a directive word against a string
  * literal and, at the word's terminator, recorded the match; when the next
@@ -15,7 +15,7 @@
  * NUL and `#endif` as one fourteen-column token, and the native parser read
  * `#if`, a NUL and `else` as one token. The scanner now stops a word at its
  * terminator, in the kernel and in the wasm alike (upstream's commit 0c5444e4,
- * in no release yet, carried in the patch).
+ * in 0.7.6).
  *
  * A test that only compared the two engines would pass wherever both builds
  * happen to lay their strings out alike, so this test also PINS the tree: every

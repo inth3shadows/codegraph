@@ -642,11 +642,11 @@ function goBuiltinNamedType(call: SyntaxNode, source: string): string | null {
 }
 
 /**
- * Swift wrappers that leave a call's target the same. tree-sitter-swift binds
- * a prefix operator to the leftmost operand, so `!isReady()` parses as
- * `(!isReady)()` and `!store.contains(x)` as `(!store).contains(x)`; and
- * `try`/`await` (and Swift 6.2's `unsafe`) before a chain bind to the part
- * before its last call, so `try! A().b()` parses as `(try! A()).b()`. An
+ * Swift wrappers that leave a call's target the same. tree-sitter-swift can
+ * bind a prefix operator, `try`, `await` or Swift 6.2's `unsafe` to the part
+ * before a call instead of to the call: `!xs.contains { … }` parses as
+ * `(!xs.contains) { … }`, `try xs[i].run()` as `(try xs[i]).run()`. (Until
+ * 0.7.6 it did so for most calls: `!isReady()` was `(!isReady)()`.) An
  * implicit member's leading `.` (`.success(x)`) is part of the name, not a
  * wrapper. Mirrored in the kernel's swift.rs.
  */
@@ -6848,9 +6848,9 @@ export class TreeSitterExtractor {
 
       if (func && this.language === 'swift') {
         // `-(a + b)`: an operator token applied to a parenthesized value
-        // leaves the call with no callee node, only its arguments — which
-        // must not be read as a callee name. (`!(x)` keeps its `bang` callee:
-        // a project may declare a `prefix func !` for its own types.)
+        // left the call with no callee node, only its arguments — which
+        // must not be read as a callee name. (Until tree-sitter-swift 0.7.6,
+        // which reads it, and `!(x)`, as a prefix operator and its operand.)
         // Mirrored in the kernel's extract_call (swift.rs).
         if (func.type === 'call_suffix') return;
         func = peelSwiftCallWrappers(func, this.source);

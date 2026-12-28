@@ -4,10 +4,11 @@
  *     typealias EditorClient = AutocompleteService.Client
  *       & MediaUploadService.Client
  *
- * is valid Swift, but tree-sitter-swift ends the member at the newline and
- * the `&` line becomes an ERROR that swallows the whole enclosing type:
+ * is valid Swift, but tree-sitter-swift ended the member at the newline and
+ * the `&` line became an ERROR that swallowed the whole enclosing type:
  * IceCubesApp's 980-line `EditorStore` class came out as loose variables and
- * functions, no class and no methods.
+ * functions, no class and no methods. (0.7.6 parses this shape by itself; the
+ * pre-parse stays for those it does not, such as an `&` after `Value!`.)
  */
 import { describe, it, expect, afterAll } from 'vitest';
 import * as fs from 'fs';
