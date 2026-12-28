@@ -89,6 +89,18 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Java: a call on what a static factory returns, such as `Option.builder("a").get()`, now links the method of the type the factory's class declares under that name, such as `Option.Builder`, instead of another class's nested type of the same name (#3729).
 - Java: `new Outer.Inner(...)` now links the `Inner` that `Outer` declares, instead of another class named `Inner` in the same package, an imported one or another type's nested one; an `Inner` that `Outer` only inherits, or an `Outer` from outside the project, gets no link rather than a wrong one (#3722).
 - `codegraph implementations` no longer counts a type more than once when over 400 types implement or extend the one you asked about, such as a generic Rust struct that implements a trait for several type arguments. (#3872)
+- CodeGraph no longer overwrites or deletes existing files when an MCP session starts watching a project or hands it over to another session.
+- `codegraph uninit` now asks you to retry if another process is building or updating the project index.
+- Checking MCP status during an index rebuild no longer interrupts the rebuild.
+- `codegraph uninit` now refuses to remove a parent project's index when a nested index is being rebuilt or the selected index changes.
+- When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
+- Refreshing agent settings now continues with other agents when one configuration cannot be read.
+- The installer now leaves agent settings intact and names the affected file when it cannot read the settings.
+- The installer now reports a partial Claude Code setup when it changes some files but cannot finish configuring the agent.
+- Updating agent settings during installation now leaves existing neighboring files intact.
+- When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.
+- If the session updating the index closes, another session on the same project can take over automatic updates.
+- Agent sessions that ask their first question at the same time no longer get a writer lock error when the shared background server is unavailable.
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A long chain of calls, such as a query builder's, no longer makes the index many times larger than the code, or stops indexing for lack of memory as it did on Drupal core; re-index an affected project to shrink its index. (#3797)
@@ -142,6 +154,12 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With the native engine turned off or not available, a COBOL file with a very long run of blanks before an `END-EXEC` no longer holds up indexing for seconds.
 - In Python, a call through `super()`, like `super().__init__()` or `super().save()`, now links to the method it runs, following the class's bases in Python's own order, so a base class shows the subclasses that call it, and a call that reaches a base from outside the project first stays unlinked. Thanks @nilotpal-n7. (#3218)
 - Python: a module imported from a folder the file itself adds to `sys.path` (`sys.path.insert(0, str(Path(__file__).parent / "scripts"))`, then `import report as rp`) is now found, so calls into it are linked and its functions show their callers. (#3855)
+- Luau function signatures no longer show a comment as the return type (re-index such projects to pick it up).
+- Indexing PHP no longer fails with “Maximum call stack size exceeded” when classes in one file use different capitalization for the same method name and a call targets a class without that method.
+- Indexing no longer fails on calls inside Kotlin types or their extensions when the type name matches a built-in JavaScript property (re-index such projects to pick it up).
+- A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
+- Looking up a function again right after an edit no longer shows another function’s code under its name.
+- Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
 
 ## [1.6.7] - 2026-11-30
 
