@@ -25574,21 +25574,14 @@ function resolveOnJavaType(
 ): ResolvedRef | null {
   if (type.decl) {
     const decl = type.decl;
-    // The method the declaration's own file holds: a C++ `Graph::addEdge` is no
-    // member of a Java `Graph`, and of two projects' classes in one repository
-    // each has its own. One the declaration only inherits is looked up on its own
-    // supertypes, before a same-named class's; that one counts only when it is
-    // the same class by its package too (one module's copy of another's).
-    // The JVM's languages count as one: a class's Kotlin twin elsewhere in the
-    // repository may be the declaration found, and the Java one hold the method.
+    // The method the declaration's own file holds, then the first of its name: of
+    // two projects' classes in one repository each has its own. A C++
+    // `Graph::addEdge` is no member of a Java `Graph`, but the JVM's languages
+    // count as one: a class's Kotlin twin may be the declaration found, and the
+    // Java one hold the method.
     const named = context.getNodesByQualifiedName(`${decl.qualifiedName}::${methodName}`)
       .filter((n) => n.kind === 'method' && sameLanguageFamily(n.language, decl.language));
-    let own = named.find((n) => n.filePath === decl.filePath);
-    if (!own && named.length > 0) {
-      if (decl.language === 'java') own = javaMember(decl, methodName, context, (n) => n.kind === 'method');
-      if (!own && (decl.language !== 'java' || /^[a-z]\w*(?:\.\w+)*::/.test(decl.qualifiedName))) own = named[0];
-      if (!own) return null;
-    }
+    const own = named.find((n) => n.filePath === decl.filePath) ?? named[0];
     if (own) return { original: ref, targetNodeId: own.id, confidence: 0.9, resolvedBy: 'instance-method' };
     if (decl.language !== 'java') return null;
   }
@@ -25611,11 +25604,6 @@ const JAVA_STATIC_FIELD_RECEIVER = /^((?:[a-z_$][\w$]*\.)*(?:[A-Z][\w$]*\.)*[A-Z
  * levels up. An enum's constant counts.
  */
 function javaStaticField(owner: Node, name: string, context: ResolutionContext): Node | undefined {
-  return javaMember(owner, name, context, (n) => n.kind === 'field' || n.kind === 'constant' || n.kind === 'enum_member');
-}
-
-/** The member `name` of Java type `owner` that `wanted` accepts, its own or the nearest type's above it, each found from the declaration that names it. */
-function javaMember(owner: Node, name: string, context: ResolutionContext, wanted: (n: Node) => boolean): Node | undefined {
   const seen = new Set<string>([owner.id]);
   let frontier = [owner];
   for (let depth = 0; depth < 5 && frontier.length > 0; depth++) {
@@ -25623,7 +25611,7 @@ function javaMember(owner: Node, name: string, context: ResolutionContext, wante
     for (const type of frontier) {
       const own = context
         .getNodesByQualifiedName(`${type.qualifiedName}::${name}`)
-        .find((n) => n.filePath === type.filePath && wanted(n));
+        .find((n) => n.filePath === type.filePath && (n.kind === 'field' || n.kind === 'constant' || n.kind === 'enum_member'));
       if (own) return own;
       for (const sup of declaredSupertypes(type, context)) {
         const written = javaTypeName(sup);
