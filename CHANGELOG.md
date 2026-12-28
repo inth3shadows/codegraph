@@ -89,6 +89,13 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Java: a call on what a static factory returns, such as `Option.builder("a").get()`, now links the method of the type the factory's class declares under that name, such as `Option.Builder`, instead of another class's nested type of the same name (#3729).
 - Java: `new Outer.Inner(...)` now links the `Inner` that `Outer` declares, instead of another class named `Inner` in the same package, an imported one or another type's nested one; an `Inner` that `Outer` only inherits, or an `Outer` from outside the project, gets no link rather than a wrong one (#3722).
 - `codegraph implementations` no longer counts a type more than once when over 400 types implement or extend the one you asked about, such as a generic Rust struct that implements a trait for several type arguments. (#3872)
+- Suggestions for including ignored repositories treat question marks in folder names literally, so similarly named repositories stay excluded.
+- `codegraph index` preserves an existing database when it cannot verify the database or another process is writing to it.
+- Sync restores inferred call links when temporarily unreadable source files become readable again.
+- Sync preserves existing symbols when it cannot inspect files or directories because of permissions and reports which paths need attention.
+- Sync keeps untracked files and their call links in the index when directory permissions prevent Git from listing them.
+- Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
+- Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
 - CodeGraph no longer overwrites or deletes existing files when an MCP session starts watching a project or hands it over to another session.
 - `codegraph uninit` now asks you to retry if another process is building or updating the project index.
 - Checking MCP status during an index rebuild no longer interrupts the rebuild.

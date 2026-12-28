@@ -24,6 +24,7 @@ const FILES: Record<string, string> = {
   'store/tape.go': 'package store\n\ntype Tape struct{}\n\nfunc (t *Tape) Save(id string) error { return nil }\n',
   'store/tape_load.go': 'package store\n\nfunc (t *Tape) Load(id string) error { return nil }\n',
   'web/bus.ts': "import { EventEmitter } from 'events';\nexport const bus = new EventEmitter();\nexport function onPaid() {}\nexport function onSent() {}\nbus.on('paid', onPaid);\nbus.on('sent', onSent);\nexport function pay() { bus.emit('paid'); }\nexport function send() { bus.emit('sent'); }\n",
+  'web/caller.ts': "const { EventEmitter } = require('events');\nconst line = new EventEmitter();\nfunction onTick() {}\nline.on('tick', onTick);\nexport function tick() { line.emit('tick'); }\n",
 };
 
 /** Opens the index, edits, syncs, and prints what the workers did and the edges after. `sabotage` is run on each pool. */
@@ -88,8 +89,11 @@ console.warn = (message, context) => warned.push(message + ' ' + context.reason)
   const graph = await CodeGraph.open(process.cwd());
   fs.writeFileSync('web/bus.ts', fs.readFileSync('web/bus.ts', 'utf8').replace("bus.on('sent', onSent);\\n", ''));
   fs.writeFileSync('store/tape_load.go', 'package store\\n');
+  const unread = process.env.UNREADABLE;
+  if (unread) fs.chmodSync(unread, 0);
   const started = Date.now();
   await graph.sync();
+  if (unread) fs.chmodSync(unread, 0o644);
   const ms = Date.now() - started;
   const again = [];
   if (process.env.SYNC_TWICE) {
@@ -102,12 +106,13 @@ console.warn = (message, context) => warned.push(message + ' ' + context.reason)
   const db = new DatabaseSync('.codegraph/codegraph.db');
   const edges = db.prepare("select s.qualified_name || ' ' || e.kind || ' ' || t.qualified_name || ' ' || coalesce(e.line, '') || ' ' || coalesce(e.metadata, '') as edge from edges e join nodes s on s.id = e.source join nodes t on t.id = e.target order by 1").all().map((r) => r.edge);
   const pending = db.prepare("select value from project_metadata where key = 'synthesis_pending'").get()?.value;
-  process.stdout.write(JSON.stringify({ log, edges, pending, ms, again, together, countedEdges, warned }));
+  const retries = db.prepare("select value from project_metadata where key = 'synthesis_read_retries'").get()?.value ?? '';
+  process.stdout.write(JSON.stringify({ log, edges, pending, retries, ms, again, together, countedEdges, warned }));
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
 `;
 
-interface Run { log: string[]; edges: string[]; pending: string; ms: number; again: string[]; together: number; countedEdges: boolean; warned: string[] }
+interface Run { log: string[]; edges: string[]; pending: string; retries: string; ms: number; again: string[]; together: number; countedEdges: boolean; warned: string[] }
 
 describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on workers', () => {
   let root: string;
@@ -158,6 +163,19 @@ describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on wor
     expect(pooled.pending).toBe('0');
     expect(pooled.countedEdges).toBe(false);
     expect(pooled.warned).toEqual([]);
+  }, 60_000);
+
+  // The next sync reads those files again, whoever failed to read them.
+  it.skipIf(process.getuid?.() === 0)('notes the files a worker could not read, as the main thread does', () => {
+    const blocked = { UNREADABLE: 'web/caller.ts' };
+    const alone = sync(blocked);
+    expect(alone.log).toEqual(['main', 'publish']);
+    expect(alone.retries).toBe('["web/caller.ts"]');
+    const pooled = sync({ ...onWorkers, ...blocked });
+    expect(pooled.log).toEqual(['pool', 'pass', 'exit', 'exit', 'publish']);
+    expect(pooled.retries).toBe(alone.retries);
+    expect(pooled.edges).toEqual(alone.edges);
+    expect(sync(onWorkers).retries).toBe('');
   }, 60_000);
 
   it('goes on with passes that are slow, as long as one finishes in time', () => {

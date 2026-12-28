@@ -85,7 +85,7 @@ import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule 
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 import { logDebug, logWarn } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
-import { lexicalPathWithinRoot } from '../utils';
+import { lexicalPathWithinRoot, safeJsonParse } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
 import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
@@ -98,6 +98,7 @@ import { nodesNamed } from './nodes-around';
 import { advanceKernelEpoch, advanceKernelGeneration, bindKernelContext, createKernelSession, endKernelSession, markKernelModuleFileSelf, releaseKernelViews, withRouteMode, type KernelSession } from './kernel-route';
 
 const NODE_BUILTINS = new Set(builtinModules);
+const SYNTHESIS_READ_RETRIES = 'synthesis_read_retries';
 
 /** Node kinds that can declare supertypes (extends/implements). */
 const SUPERTYPE_BEARING_KINDS = new Set<Node['kind']>([
@@ -541,6 +542,10 @@ export class ReferenceResolver {
   /** How often each file outside nodeCache was asked for a name's nodes since the caches were cleared. */
   private namedLookups = new Map<string, number>();
   private fileCache: LRUCache<string, string | null>; // per-file content cache
+  // The readability check can supply small caller files to the same sync's
+  // orphan sweep, including sweeps wider than the normal content cache.
+  private stagedCallerSources = new Map<string, { stats: fs.Stats; bytes: Buffer }>();
+  private stagedCallerCost = 0;
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
   private nameCache: LRUCache<string, Node[]>; // name → nodes cache
@@ -601,6 +606,8 @@ export class ReferenceResolver {
   private fileExistsMemo = new Map<string, boolean>();
   /** By file and needle, whether the file holds the needle (fileContains); dropped with the content cache. */
   private fileContainsMemo = new Map<string, boolean>();
+  /** Set only on the resolver staging a sync's synthesis. */
+  private synthesisReadRetry?: { previous?: ReadonlySet<string>; failures: Set<string> };
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private cachesWarmed = false;
@@ -931,6 +938,7 @@ export class ReferenceResolver {
     this.nodeCache.clear();
     this.namedLookups.clear();
     this.fileCache.clear();
+    this.clearStagedCallerSources();
     this.importMappingCache.clear();
     this.reExportCache.clear();
     this.nameCache.clear();
@@ -1037,6 +1045,64 @@ export class ReferenceResolver {
     return this.goModules;
   }
 
+  /** Retain small caller sources from descriptors the rebind already opened. */
+  stageCallerSource(filePath: string, fd: number, stats: fs.Stats): void {
+    // Count each entry as well as its source, and keep the read bounded even
+    // if the file grows after fstat. A larger file needs only the open probe.
+    const cost = stats.size + 512;
+    if (stats.size === 0 || stats.size > 64 * 1024 ||
+        this.stagedCallerCost + cost > 2 * MAX_SOURCE_FILE_SIZE_BYTES ||
+        this.fileCache.has(filePath)) return;
+    const bytes = Buffer.allocUnsafe(stats.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (count === 0) return;
+      offset += count;
+    }
+    this.stagedCallerSources.set(filePath, { stats, bytes });
+    this.stagedCallerCost += cost;
+  }
+
+  clearStagedCallerSources(): void {
+    this.stagedCallerSources.clear();
+    this.stagedCallerCost = 0;
+  }
+
+  private readStagedCallerSource(filePath: string, fullPath: string): string | undefined {
+    const staged = this.stagedCallerSources.get(filePath);
+    if (!staged) return undefined;
+    // The sweep can yield and revisit a caller evicted from the content LRU.
+    // Validate on each miss so an edit, replacement, or permission change
+    // drops the staged bytes and sends the read through the normal path.
+    try {
+      const now = fs.statSync(fullPath, { throwIfNoEntry: false });
+      const before = staged.stats;
+      if (now && now.dev === before.dev && now.ino === before.ino && now.size === before.size &&
+          now.mtimeMs === before.mtimeMs && now.ctimeMs === before.ctimeMs) {
+        return staged.bytes.toString('utf8');
+      }
+    } catch {
+      // The normal read below handles inaccessible paths as usual.
+    }
+    this.stagedCallerSources.delete(filePath);
+    return undefined;
+  }
+
+  private noteSynthesisReadFailure(filePath: string, error: unknown): void {
+    const retry = this.synthesisReadRetry;
+    if (!retry || retry.failures.has(filePath)) return;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    // An outstanding permission retry still matters if the next synthesis
+    // encounters a different read error, such as ENOENT during a rename.
+    if (code !== 'EACCES' && code !== 'EPERM' && !retry.previous?.has(filePath)) return;
+    if (!lexicalPathWithinRoot(this.projectRoot, filePath)) return;
+    // Oversized files have no source to recover. Sync can compute their size
+    // stamp even while their contents remain unreadable.
+    const file = this.queries.getFileByPath(filePath);
+    if (file && file.size <= MAX_SOURCE_FILE_SIZE_BYTES) retry.failures.add(filePath);
+  }
+
   /** `readFile` through the LRU content cache (null = read failed, also cached). */
   private readFileCached(filePath: string): string | null {
     if (this.fileCache.has(filePath)) {
@@ -1048,11 +1114,12 @@ export class ReferenceResolver {
       // for example). Reject anything extraction would not accept before UTF-8
       // decoding can multiply a large binary blob into gigabytes of V8 heap.
       // Read for names, never for a megabyte of hex (see withoutLongRuns).
-      const source = readSourceText(fullPath);
+      const source = this.readStagedCallerSource(filePath, fullPath) ?? readSourceText(fullPath);
       const content = source === null ? null : withoutLongRuns(source);
       this.fileCache.set(filePath, content);
       return content;
     } catch (error) {
+      this.noteSynthesisReadFailure(filePath, error);
       logDebug('Failed to read file for resolution', { filePath, error: String(error) });
       this.fileCache.set(filePath, null);
       return null;
@@ -1083,7 +1150,8 @@ export class ReferenceResolver {
       const stats = fs.statSync(fullPath);
       if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return false;
       return fs.readFileSync(fullPath).includes(needle);
-    } catch {
+    } catch (error) {
+      this.noteSynthesisReadFailure(filePath, error);
       return false;
     }
   }
@@ -1094,7 +1162,8 @@ export class ReferenceResolver {
     try {
       const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
       return source === null ? null : withoutLongRuns(source);
-    } catch {
+    } catch (error) {
+      this.noteSynthesisReadFailure(filePath, error);
       return null;
     }
   }
@@ -3673,6 +3742,16 @@ export class ReferenceResolver {
     });
   }
 
+  /** A published synthesis may have skipped sources that could not be read. */
+  getSynthesisReadRetries(): ReadonlySet<string> | undefined {
+    const metadata = this.queries.getMetadata(SYNTHESIS_READ_RETRIES);
+    if (!metadata) return undefined;
+    const paths = safeJsonParse<unknown>(metadata, null);
+    return Array.isArray(paths)
+      ? new Set(paths.filter((file): file is string => typeof file === 'string'))
+      : undefined;
+  }
+
   /** Replace synthesis only after every base-resolution pass has finished. */
   async refreshSynthesis(
     dbPath: string,
@@ -3685,6 +3764,9 @@ export class ReferenceResolver {
     let pool: ResolverPool | null = null;
     try {
       fresh = new ReferenceResolver(this.projectRoot, stage.queries);
+      // Noted by this thread alone: it reads the passes' inputs before a worker runs one.
+      const failures = new Set<string>();
+      fresh.synthesisReadRetry = { previous: this.getSynthesisReadRetries(), failures };
       if (!this.syncWorkersFailed && syncPassesWorthWorkers(stage.queries.getNodeCount())) {
         pool = ResolverPool.tryCreate(dbPath, this.projectRoot, this.getDetectedFrameworks());
       }
@@ -3711,6 +3793,12 @@ export class ReferenceResolver {
       await pool?.destroy();
       pool = null;
       await stage.publish(backpressure);
+      // The caller still holds the writer lock and keeps synthesis pending
+      // until the published edges and their read retries are both recorded.
+      const retries = failures.size > 0 ? JSON.stringify([...failures].sort()) : '';
+      if ((this.queries.getMetadata(SYNTHESIS_READ_RETRIES) ?? '') !== retries) {
+        this.queries.setMetadata(SYNTHESIS_READ_RETRIES, retries);
+      }
       return count;
     } finally {
       await pool?.destroy();
