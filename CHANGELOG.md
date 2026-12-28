@@ -89,6 +89,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Java: a call on what a static factory returns, such as `Option.builder("a").get()`, now links the method of the type the factory's class declares under that name, such as `Option.Builder`, instead of another class's nested type of the same name (#3729).
 - Java: `new Outer.Inner(...)` now links the `Inner` that `Outer` declares, instead of another class named `Inner` in the same package, an imported one or another type's nested one; an `Inner` that `Outer` only inherits, or an `Outer` from outside the project, gets no link rather than a wrong one (#3722).
 - `codegraph implementations` no longer counts a type more than once when over 400 types implement or extend the one you asked about, such as a generic Rust struct that implements a trait for several type arguments. (#3872)
+- CodeGraph's fallback reader now indexes deeply nested expressions without dropping calls or later declarations in the file.
+- Sync now refreshes links when configuration files used during parallel indexing change.
 - Suggestions for including ignored repositories treat question marks in folder names literally, so similarly named repositories stay excluded.
 - `codegraph index` preserves an existing database when it cannot verify the database or another process is writing to it.
 - Sync restores inferred call links when temporarily unreadable source files become readable again.
