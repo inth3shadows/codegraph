@@ -697,6 +697,7 @@ full observed matrix (every row probed via the built extractor):
 | `y!.forced()` | nav, target postfix_expression | fallthrough | `calls forced` |
 | `Foo.make().draw()` | nav, target call_expression | **#750 re-encode :4408-4442**: swift-gated; innerNav = receiver.namedChild(0) (`Foo.make` nav or bare identifier), text ws-stripped; `/^[A-Z]/` gate | `calls Foo.make().draw` + (recursion) `calls Foo.make` |
 | `foo.bar().baz()` | same | innerCallee `foo.bar` lowercase → reencode false | `calls baz` + `calls foo.bar` |
+| `Box<Int>.make()` | nav, target `user_type` (since tree-sitter-swift 0.7.6; two comparisons before) | the type's `type_identifier` children, joined with `.` | `calls Box.make`, as `Box.make()` gives (`Room.Box<Int>.make()` → `Room.Box.make`) |
 | `"lit".upper()` | nav, target line_string_literal | LITERAL_RECEIVER_TYPES :4397 (`line_string_literal` ∈ set :377) | **NOTHING** |
 | `"""…""".trimmed()` | nav, target multi_line_string_literal | **NOT in the literal set** | `calls trimmed` (bare) — PRESERVE |
 | `5.times()` / `[1,2].reduce(…)` | integer_literal / array_literal | literal set | NOTHING |

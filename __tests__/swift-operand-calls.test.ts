@@ -1,5 +1,5 @@
 /**
- * Two shapes tree-sitter-swift 0.7.4 read wrongly, and the calls they cost:
+ * Three shapes tree-sitter-swift 0.7.4 read wrongly, and the calls they cost:
  *
  * - A call on the right of an operator: `n + size()` parsed as `(n + size)()`,
  *   a call of the sum, so nothing linked to `size`, while `size() + n` did.
@@ -8,8 +8,13 @@
  *   were syntax errors. Recovery read the code around most of them all the
  *   same, but not around a list of them (`inList`), whose function lost its
  *   calls.
+ * - A call on a type written with its arguments: `Shelf<Int>.open(3)` parsed as
+ *   `Shelf < Int > .open(3)`, and linked to nothing. 0.7.6 gives the receiver
+ *   as a type (`user_type`), a node neither extractor had met there: read as
+ *   any other expression, its call went by the bare name to whichever type's
+ *   `open` came first.
  *
- * Both parse in 0.7.6 (docs/grammars/tree-sitter-swift.md). Each target has a
+ * All parse in 0.7.6 (docs/grammars/tree-sitter-swift.md). Each target has a
  * namesake on another type, so a match by name alone can't pass, and each
  * method is read as shipped and with the native kernel off.
  */
@@ -70,12 +75,43 @@ const VOIDS: [name: string, code: string, reached: string[]][] = [
   ['afterThem', 'func afterThem(arg: Argument) { _ = arg.fallback() }', ['Argument::fallback']],
 ];
 
+/** A call on a type written with its arguments, `Shelf<Int>.open()`, which 0.7.4 read as two comparisons. */
+const GENERICS: [name: string, code: string, reached: string[]][] = [
+  ['inLet', 'func inLet() { let a = Shelf<Int>.open(3); _ = a }', ['Shelf::open']],
+  ['asStatement', 'func asStatement() { Shelf<Int>.open(3) }', ['Shelf::open']],
+  ['nestedArguments', 'func nestedArguments() { Shelf<Pair<Int, [String]>>.open(3) }', ['Shelf::open']],
+  ['afterOperator', 'func afterOperator(n: Int) -> Int { return n + Shelf<Int>.open(3) }', ['Shelf::open']],
+  ['negated', 'func negated() -> Bool { return !Shelf<Int>.isFull() }', ['Shelf::isFull']],
+  ['onNestedType', 'func onNestedType() { Room.Shelf<Int>.close(3) }', ['Room::Shelf::close']],
+  // A type from outside the project: no member of its own here, so no link to another type's.
+  ['outside', 'func outside() { _ = Array<Int>.open(3) }', []],
+];
+
+const SHELVES = `struct Door {
+    static func open(_ n: Int) -> Int { n }
+    static func close(_ n: Int) -> Int { n }
+    static func isFull() -> Bool { false }
+}
+struct Shelf<T> {
+    static func open(_ n: Int) -> Int { n }
+    static func isFull() -> Bool { true }
+}
+enum Room {
+    struct Shelf<T> {
+        static func close(_ n: Int) -> Int { n }
+    }
+}
+struct Pair<A, B> {}
+`;
+
 const holder = (name: string, rows: [string, string, string[]][], extra = ''): string =>
   [`struct ${name} {`, ...(extra ? [`    ${extra}`] : []), ...rows.map(([, code]) => `    ${code}`), '}', ''].join('\n');
 
 const FILES: Record<string, string> = {
   'Sources/App/Types.swift': TYPES,
   'Sources/App/Operands.swift': holder('Operands', OPERANDS),
+  'Sources/App/Shelves.swift': SHELVES,
+  'Sources/App/Generics.swift': holder('Generics', GENERICS),
   'Sources/App/Voids.swift': holder('Voids', VOIDS, 'func take(_ v: Void) {}'),
 };
 
@@ -118,6 +154,10 @@ describe.each([
   };
 
   it.each(OPERANDS)('a call beside an operator: %s', (name, _code, reached) => {
+    expect(reachedFrom(name)).toEqual(reached);
+  });
+
+  it.each(GENERICS)('a call on a type with its arguments: %s', (name, _code, reached) => {
     expect(reachedFrom(name)).toEqual(reached);
   });
 

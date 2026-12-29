@@ -1197,6 +1197,16 @@ impl<'t> Walker<'t> {
                     // keep it for the resolver (tree-sitter.ts SWIFT_TYPE_PATH_RECEIVER),
                     // without a prefix operator on its head (`!Settings.Defaults.isOn()`).
                     callee_name = format!("{path}.{method_name}");
+                } else if let Some(r) = receiver.filter(|r| r.kind() == "user_type") {
+                    // A type written with its arguments, `Box<Int>.run()`: the
+                    // type's path without them, `Box.run` (tree-sitter.ts).
+                    for i in 0..r.named_child_count() {
+                        if let Some(c) = r.named_child(i).filter(|c| c.kind() == "type_identifier") {
+                            callee_name.push_str(self.text(c));
+                            callee_name.push('.');
+                        }
+                    }
+                    callee_name.push_str(method_name);
                 } else {
                     // self_expression / super_expression / instance nav /
                     // postfix / multi_line_string_literal → bare method name.

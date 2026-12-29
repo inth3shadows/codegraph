@@ -213,6 +213,10 @@ describe.skipIf(!kernelBuilt)('kernel Swift extraction parity', () => {
     expect(on('let o = try !isValid(data)', 'calls')).toEqual(['isValid']);
     expect(on('let q = !(items.isEmpty)', 'calls')).toEqual([]);
     expect(on('let r = -(id + 1)', 'calls')).toEqual([]);
+    // A type written with its arguments is recorded as the type (`Box.make`).
+    expect(on('let v = Box<Int>.make(3)', 'calls')).toEqual(['Box.make']);
+    expect(on('let w = !Room.Box<', 'calls')).toEqual(['Room.Box.isFull']);
+    expect(on('let x = id + Box<', 'calls')).toEqual(['Box.make']);
     expect(on('let s = -(id)', 'calls')).toEqual([]);
     expect(on('let t = !items.contains {', 'calls')).toEqual(['items.contains']);
     // (A subscript is a call in the tree, so `stores` is one here too.)

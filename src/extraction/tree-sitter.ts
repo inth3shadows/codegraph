@@ -758,6 +758,11 @@ function swiftUnwrappedText(node: SyntaxNode, source: string): string {
   return source.substring(start, node.endIndex);
 }
 
+/** The names of a Swift type's path, without their type arguments: `Room.Box<Int>` gives `Room`, `Box`. */
+function swiftTypeSegments(type: SyntaxNode, source: string): string[] {
+  return type.namedChildren.filter((c) => c.type === 'type_identifier').map((c) => getNodeText(c, source));
+}
+
 /**
  * Identifier-rooted member chains have no inferred property type (#1566),
  * including host API chains (#1707). Keep the existing `window.MyNamespace`
@@ -7118,6 +7123,15 @@ export class TreeSitterExtractor {
               // (`!Settings.Defaults.isOn()`). Mirrored in the kernel's
               // extract_call (swift.rs).
               calleeName = `${swiftUnwrappedText(receiver, this.source).replace(/\s+/g, '')}.${methodName}`;
+            } else if (this.language === 'swift' && receiver && receiver.type === 'user_type') {
+              // Swift call on a type written with its arguments,
+              // `Box<Int>.run()`: tree-sitter-swift 0.7.6 gives the receiver as
+              // a type, not an expression. The type is what `Box.run()` names,
+              // so it is recorded the same way (`Room.Box<Int>.run()` as
+              // `Room.Box.run`): the bare `run` would go to whichever type's
+              // `run` came first. Mirrored in the kernel's extract_call
+              // (swift.rs).
+              calleeName = [...swiftTypeSegments(receiver, this.source), methodName].join('.');
             } else if (this.language === 'cfscript' && receiver && (constructed = cfmlConstructedComponent(receiver, this.source))) {
               // CFML call on the component the receiver constructs —
               // `createObject("component", "a.b.Batch").init()`, `new

@@ -40,7 +40,12 @@ final class Screen {
             return !store.remove(id)
         }
         guard !Task.isCancelled, !isReady() else { return false }
-        _ = (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u)
+        let v = Box<Int>.make(3)
+        let w = !Room.Box<Pair<Int, [String]>>.isFull()
+        let x = id + Box< /* < */ Int>?.make(3)
+        let y = Box<Int>.make(3).open()
+        let z = Outer<Int>.Box.make(3)
+        _ = (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z)
         return !Config.check() && -Offset.zero() < 0
     }
 
