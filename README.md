@@ -5,7 +5,7 @@
 > fabricated call makes every tool built on the graph confidently wrong.
 >
 > **How it differs from upstream** (checked 2026-12-29, when the fork held upstream `main` up to
-> [`4bef01a1`](https://github.com/colbymchenry/codegraph/commit/4bef01a12ddf909f49bc35f9c009b1c561676810), after 1.6.7)
+> [`c8cf17ac`](https://github.com/colbymchenry/codegraph/commit/c8cf17ac133a715145b7f641245f1d2ff4d81215), after 1.6.7)
 >
 > | | Upstream | This fork |
 > |---|---|---|
