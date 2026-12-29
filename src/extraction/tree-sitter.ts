@@ -740,7 +740,10 @@ function rustReceiverChain(node: SyntaxNode, source: string): string | null {
 /**
  * A Swift receiver's text from its innermost wrapped operand on: the wrappers
  * sit on the chain's left edge, so `!Settings.Defaults` reads
- * `Settings.Defaults` and `try! Foo.make().bar` reads `Foo.make().bar`.
+ * `Settings.Defaults` and `try! Foo.make().bar` reads `Foo.make().bar`. A
+ * type's arguments at the head of the chain go too: tree-sitter-swift 0.7.6
+ * gives that type as a `user_type`, and `Room<Int>.Box` names what `Room.Box`
+ * does. Mirrored in the kernel's unwrapped_text (swift.rs).
  */
 function swiftUnwrappedText(node: SyntaxNode, source: string): string {
   let start = node.startIndex;
@@ -751,6 +754,8 @@ function swiftUnwrappedText(node: SyntaxNode, source: string): string {
       if (cur) start = cur.startIndex;
     } else if (cur.type === 'navigation_expression' || cur.type === 'call_expression') {
       cur = cur.namedChild(0);
+    } else if (cur.type === 'user_type') {
+      return swiftTypeSegments(cur, source).join('.') + source.substring(cur.endIndex, node.endIndex);
     } else {
       break;
     }
@@ -7724,6 +7729,10 @@ export class TreeSitterExtractor {
       t === 'name' || t === 'scoped_type_identifier'
     ) {
       const text = getNodeText(recv, this.source);
+      if (/^[A-Z][A-Za-z0-9_]*$/.test(text)) this.pushStaticMemberRef(text, ownerId, recv);
+    } else if (this.language === 'swift' && t === 'user_type') {
+      // `Box<Int>.shared` reads the type `Box.shared` reads.
+      const text = swiftTypeSegments(recv, this.source)[0] ?? '';
       if (/^[A-Z][A-Za-z0-9_]*$/.test(text)) this.pushStaticMemberRef(text, ownerId, recv);
     }
   }

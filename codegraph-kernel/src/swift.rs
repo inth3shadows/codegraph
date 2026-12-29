@@ -47,6 +47,7 @@ use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use crate::tree::{Node, Parser};
@@ -170,7 +171,9 @@ fn peel_call_wrappers<'t>(node: Node<'t>, src: &str) -> Node<'t> {
 /// swiftUnwrappedText: a receiver's text from its innermost wrapped operand
 /// on — the wrappers sit on the chain's left edge, so `!Settings.Defaults`
 /// reads `Settings.Defaults` and `try! Foo.make().bar` reads `Foo.make().bar`.
-fn unwrapped_text<'s>(node: Node, src: &'s str) -> &'s str {
+/// So do a type's arguments at the head of the chain, a `user_type`:
+/// `Room<Int>.Box` reads `Room.Box`.
+fn unwrapped_text<'s>(node: Node, src: &'s str) -> Cow<'s, str> {
     let mut start = node.start_byte();
     let mut cur = Some(node);
     while let Some(n) = cur {
@@ -181,11 +184,23 @@ fn unwrapped_text<'s>(node: Node, src: &'s str) -> &'s str {
             }
         } else if matches!(n.kind(), "navigation_expression" | "call_expression") {
             cur = n.named_child(0);
+        } else if n.kind() == "user_type" {
+            return Cow::Owned(type_segments(n, src).join(".") + &src[n.end_byte()..node.end_byte()]);
         } else {
             break;
         }
     }
-    &src[start..node.end_byte()]
+    Cow::Borrowed(&src[start..node.end_byte()])
+}
+
+/// swiftTypeSegments: the names of a type's path, without their type
+/// arguments: `Room.Box<Int>` gives `Room`, `Box`.
+fn type_segments<'s>(node: Node, src: &'s str) -> Vec<&'s str> {
+    (0..node.named_child_count())
+        .filter_map(|i| node.named_child(i))
+        .filter(|c| c.kind() == "type_identifier")
+        .map(|c| &src[c.byte_range()])
+        .collect()
 }
 
 struct Scope {
@@ -1176,7 +1191,7 @@ impl<'t> Walker<'t> {
                     let written = inner.map(|n| unwrapped_text(n, self.src)).unwrap_or_default();
                     let inner_callee = match inner {
                         Some(n) if is_deep_chain(n, self.src) => strip_js_ws(&chain_text(n, self.src)),
-                        _ => strip_js_ws(written),
+                        _ => strip_js_ws(&written),
                     };
                     let reencode = written
                         .as_bytes()
@@ -1190,7 +1205,7 @@ impl<'t> Walker<'t> {
                     };
                 } else if let Some(path) = receiver
                     .filter(|r| r.kind() == "navigation_expression")
-                    .map(|r| strip_js_ws(unwrapped_text(r, self.src)))
+                    .map(|r| strip_js_ws(&unwrapped_text(r, self.src)))
                     .filter(|p| is_type_path(p))
                 {
                     // A type path, `API.PackageController.GetRoute.query(on:)`:
@@ -1200,13 +1215,7 @@ impl<'t> Walker<'t> {
                 } else if let Some(r) = receiver.filter(|r| r.kind() == "user_type") {
                     // A type written with its arguments, `Box<Int>.run()`: the
                     // type's path without them, `Box.run` (tree-sitter.ts).
-                    for i in 0..r.named_child_count() {
-                        if let Some(c) = r.named_child(i).filter(|c| c.kind() == "type_identifier") {
-                            callee_name.push_str(self.text(c));
-                            callee_name.push('.');
-                        }
-                    }
-                    callee_name.push_str(method_name);
+                    callee_name = format!("{}.{method_name}", type_segments(r, self.src).join("."));
                 } else {
                     // self_expression / super_expression / instance nav /
                     // postfix / multi_line_string_literal → bare method name.
@@ -1268,6 +1277,11 @@ impl<'t> Walker<'t> {
             let text = self.text(recv);
             if capitalized_re().is_match(text) {
                 self.push_ref_at(owner, &text.to_string(), edge_kind_index("references").unwrap(), recv);
+            }
+        } else if recv.kind() == "user_type" {
+            // `Box<Int>.shared` reads the type `Box.shared` reads.
+            if let Some(text) = type_segments(recv, self.src).first().filter(|t| capitalized_re().is_match(t)) {
+                self.push_ref_at(owner, text, edge_kind_index("references").unwrap(), recv);
             }
         }
     }

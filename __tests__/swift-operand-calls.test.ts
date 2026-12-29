@@ -23,6 +23,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import type { EdgeKind } from '../src/types';
 import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { resetKernelForTests } from '../src/extraction/kernel';
 
@@ -104,6 +105,36 @@ enum Room {
 struct Pair<A, B> {}
 `;
 
+/**
+ * A chain that starts on such a type links as the same chain without the
+ * arguments does. Each row is indexed as written and with every `<Int>` out.
+ */
+const CHAINS: [name: string, code: string, reached: string[]][] = [
+  ['nested', '_ = Rack<Int>.Case.make(3)', ['Rack', 'Rack::Case::make']],
+  ['nestedOutside', '_ = Array<Int>.Index.make(3)', []],
+  ['onResult', 'Case2<Int>.make(3).turn()', ['Case2::make', 'Case2::turn']],
+  ['negatedResult', '_ = !Case2<Int>.make(3).isOpen()', ['Case2::isOpen', 'Case2::make']],
+  ['tried', 'try! Rack<Int>.Case.make(3)', ['Rack', 'Rack::Case::make']],
+  ['overLines', 'Case2<Int>\n        .make(3)\n        .turn()', ['Case2::make', 'Case2::turn']],
+  ['read', '_ = Case2<Int>.shared', ['Case2']],
+];
+
+const CASES = `struct Attic {
+    static func make(_ n: Int) -> Int { n }
+    func turn() {}
+    func isOpen() -> Bool { false }
+}
+struct Rack<T> {
+    struct Case { static func make(_ n: Int) -> Int { n } }
+}
+struct Case2<T> {
+    static var shared: Int { 1 }
+    static func make(_ n: Int) -> Case2<T> { Case2<T>() }
+    func turn() {}
+    func isOpen() -> Bool { true }
+}
+`;
+
 const holder = (name: string, rows: [string, string, string[]][], extra = ''): string =>
   [`struct ${name} {`, ...(extra ? [`    ${extra}`] : []), ...rows.map(([, code]) => `    ${code}`), '}', ''].join('\n');
 
@@ -112,6 +143,11 @@ const FILES: Record<string, string> = {
   'Sources/App/Operands.swift': holder('Operands', OPERANDS),
   'Sources/App/Shelves.swift': SHELVES,
   'Sources/App/Generics.swift': holder('Generics', GENERICS),
+  'Sources/App/Cases.swift': CASES,
+  'Sources/App/Chains.swift': holder('Chains', CHAINS.flatMap(([name, code, reached]): typeof CHAINS => [
+    [name, `func ${name}() { ${code} }`, reached],
+    [`${name}Plain`, `func ${name}Plain() { ${code.replaceAll('<Int>', '')} }`, reached],
+  ])),
   'Sources/App/Voids.swift': holder('Voids', VOIDS, 'func take(_ v: Void) {}'),
 };
 
@@ -144,11 +180,11 @@ describe.each([
     if (root) fs.rmSync(root, { recursive: true, force: true });
   });
 
-  const reachedFrom = (name: string): string[] => {
+  const reachedFrom = (name: string, kinds: EdgeKind[] = ['calls']): string[] => {
     const from = cg.getNodesByName(name).find((n) => n.kind === 'method');
     expect(from, `${name} is a method`).toBeDefined();
     return cg
-      .getOutgoingEdgesFrom([from!.id], ['calls'])
+      .getOutgoingEdgesFrom([from!.id], kinds)
       .map((e) => cg.getNode(e.target)!.qualifiedName)
       .sort();
   };
@@ -159,6 +195,12 @@ describe.each([
 
   it.each(GENERICS)('a call on a type with its arguments: %s', (name, _code, reached) => {
     expect(reachedFrom(name)).toEqual(reached);
+  });
+
+  it.each(CHAINS.flatMap(([name, code, reached]) => [
+    [name, code, reached], [`${name}Plain`, code.replaceAll('<Int>', ''), reached],
+  ] as typeof CHAINS))('a chain on a type with its arguments, and without them: %s', (name, _code, reached) => {
+    expect(reachedFrom(name, ['calls', 'references'])).toEqual(reached);
   });
 
   it.each(VOIDS)('code around `()`: %s', (name, _code, reached) => {
