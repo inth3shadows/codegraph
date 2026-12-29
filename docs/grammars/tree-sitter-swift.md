@@ -128,6 +128,17 @@ parser and a cast to a native one; with 0.7.4 `as` did that and `is` did not
 762 files with a character outside ASCII among 2,457 real ones the two answers
 gave the same tree every time.
 
+## Known about the grammar
+
+0.7.6 reads one thing worse than 0.7.4: a block comment on the same line
+between a function's parameters and its `->`, `async`, `throws` or `where`
+(`func f() /* c */ throws { … }`) is a syntax error. A comment before the `{`,
+a line comment, an initializer and a protocol's function are read. It is in the
+generated tables, not the scanner, and is not patched here: in the
+repositories compared for this update, one file has it
+(swift-corelibs-xctest's `Tests/Functional/Asynchronous/Use/main.swift`), and
+loses 25 calls by it.
+
 ## Rebuild
 
 ```
