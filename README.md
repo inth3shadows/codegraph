@@ -107,8 +107,7 @@
 >   for upstream #3855, PR #3895).
 > - **A Python class on a base the file assigns itself has no unrelated parent.** With
 >   `Base = declarative_base()`, `class User(Base)` no longer extends another file's `Base` that the file
->   can't get at, nor does a class whose base a project module only passes on from an outside
->   package; re-index to pick it up (fork fix for upstream #3917, PR #3932).
+>   can't get at; re-index to pick it up (fork fix for upstream #3917, PR #3932).
 > - **A Python `super()` call links the method it runs.** `super().save()` now links to the first
 >   class in Python's own order that defines `save`. It links nothing when a class from outside the
 >   project, or one that sets the name without a `def`, comes first (upstream
