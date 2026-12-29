@@ -32337,7 +32337,8 @@ function matchMethodCallOn(
       // A Ruby (or Crystal) call on a class is a call of its class method:
       // `Widget.build` reaches `def self.build`, not `def build`, whichever comes first.
       const methodNode = ref.language === 'ruby' || ref.language === 'crystal' ? classStrategyMethod(classNode, methodName!, context, 'class', ref.filePath)
-        : classStrategyMethod(classNode, methodName!, context);
+        : ref.language === 'swift' ? swiftClassStrategyMethod(classNode, methodName!, classCandidates, ref, context)
+          : classStrategyMethod(classNode, methodName!, context);
 
       // A Kotlin extension beside the class (`fun Modes.shared()`) needs an
       // import of its own from another package.
@@ -32492,7 +32493,8 @@ function matchMethodCallOn(
           ? phpUnnamedClassMethod(classNode, methodName!, fuzzyClassCandidates.filter((c) => c.language === 'php').length === 1, context)
           : ref.language === 'csharp' && isStdMethodName('csharp', methodName!)
             ? findOwnMethod(classNode, methodName!, context)
-            : classStrategyMethod(classNode, methodName!, context, undefined, ref.language === 'ruby' ? ref.filePath : undefined);
+            : ref.language === 'swift' ? swiftClassStrategyMethod(classNode, methodName!, fuzzyClassCandidates, ref, context)
+              : classStrategyMethod(classNode, methodName!, context, undefined, ref.language === 'ruby' ? ref.filePath : undefined);
         // A TS/JS value named like a class is at best an instance of it, and
         // an instance reaches no static method (#3429): ky's `ky.create(…)`,
         // a `KyInstance`, went to the static `Ky.create`. What the instance
@@ -39670,6 +39672,32 @@ function classStrategyMethod(classNode: Node, methodName: string, context: Resol
   if (classNode.language === 'ruby') return rubyAncestorMethod(classNode.qualifiedName, methodName, context, kind, from) ?? undefined;
   if (classNode.language === 'php') return phpAncestorMethod(classNode, methodName, context) ?? undefined;
   return inheritedClassMethod([classNode], methodName, context, kind) ?? undefined;
+}
+
+/**
+ * classStrategyMethod for a Swift type, whose extensions (`declarations` of
+ * its name) are the type too: a member one of them declares is the type's
+ * own, and comes before one found up its supertypes. JavaScriptKit's
+ * `Int.bridgeJSStackPop()` is declared in an extension of `Int`; the first
+ * extension of it has no such member, and its supertypes led to `String`'s.
+ * With two types of the name, which one an extension is of is not known, so
+ * the extensions of others are left out.
+ */
+function swiftClassStrategyMethod(classNode: Node, methodName: string, declarations: Node[], ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
+  const own = findOwnMethod(classNode, methodName, context);
+  if (own) return own;
+  const inherited = classStrategyMethod(classNode, methodName, context);
+  if (!inherited) return undefined;
+  const same = declarations.filter((d) => d.language === 'swift' && d.qualifiedName === classNode.qualifiedName);
+  if (same.filter((d) => !swiftHeadOf(d, context).extension).length > 1) return inherited;
+  const productionCaller = !isTestPath(ref.filePath);
+  for (const d of same) {
+    if (d.id === classNode.id || !isLexicallyReachable(d, ref, context)) continue;
+    if (productionCaller && isTestPath(d.filePath)) continue;
+    const declared = findOwnMethod(d, methodName, context);
+    if (declared) return declared;
+  }
+  return inherited;
 }
 
 /**
