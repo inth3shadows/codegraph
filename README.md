@@ -4,8 +4,8 @@
 > as the ground truth for other tools. Wrong edges are worse than missing ones: a
 > fabricated call makes every tool built on the graph confidently wrong.
 >
-> **How it differs from upstream** (checked 2026-12-26, when the fork held upstream `main` up to
-> [`7e146f14`](https://github.com/colbymchenry/codegraph/commit/7e146f14258673120bc8bbe4c52489c9c3fbb6c3), just after 1.6.7)
+> **How it differs from upstream** (checked 2026-12-29, when the fork held upstream `main` up to
+> [`4bef01a1`](https://github.com/colbymchenry/codegraph/commit/4bef01a12ddf909f49bc35f9c009b1c561676810), after 1.6.7)
 >
 > | | Upstream | This fork |
 > |---|---|---|
