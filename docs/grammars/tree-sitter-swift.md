@@ -116,17 +116,17 @@ Checked in 0.7.6's `src/scanner.c`:
 
 ## Known about the scanner
 
-It asks the platform's C library about characters (`iswalnum`, `iswalpha`,
-`iswspace`), and a native build's answers differ from the wasm runtime's outside
-ASCII, as with some twenty other grammars here
+It asks the C library about characters (`iswalnum`, `iswalpha`, `iswspace`), and
+a native library's answers differ from the wasm runtime's outside ASCII
 (`docs/design/kernel-error-trees.md`, "Why some texts differ outside ASCII").
 0.7.6 asks in one more place: at the start of a line it reads a word to decide
 whether the statement goes on. A line that starts with `is` or `as` and then a
-letter outside ASCII (`isÉtat = b()`) is a statement of its own to the wasm
-parser and a cast to a native one; with 0.7.4 `as` did that and `is` did not
-(a line's first word `else…` differs in both). Over the
-762 files with a character outside ASCII among 2,457 real ones the two answers
-gave the same tree every time.
+letter outside ASCII (`isÉtat(b())`) is a statement of its own to the wasm
+parser, and was a cast to a native one, which lost the call (with 0.7.4 `as` and
+`else…` did that, and `is` did not). So the kernel compiles
+`grammars/swift/cg_swift_scanner.c`, which includes the tables taken from the
+wasm runtime (`grammars/cfml/cg_wctype.h`, as the CFML grammars do) and then
+`scanner.c`, unchanged. `kernel-swift-parity.test.ts` holds the shapes.
 
 ## Known about the grammar
 

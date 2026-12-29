@@ -61,9 +61,10 @@ pub enum Policy {
 ///   platform nothing: c, go, java, pascal, python, erlang, nix, objc,
 ///   solidity (and the grammars without a scanner). Scanners that answer from
 ///   tables taken from the wasm runtime (`cg_wctype.h`): cobol, cfscript,
-///   cfquery. Everything else (typescript, tsx, javascript, jsx, arkts, cpp,
-///   csharp, ruby, php, rust, r, luau; the vendored dart, kotlin, lua, scala,
-///   swift, terraform, vbnet) asks the platform.
+///   cfquery, swift (still on `Ascii`: its files with an error and a character
+///   outside ASCII have not been compared). Everything else (typescript, tsx,
+///   javascript, jsx, arkts, cpp, csharp, ruby, php, rust, r, luau; the
+///   vendored dart, kotlin, lua, scala, terraform, vbnet) asks the platform.
 /// - `Ascii`: the native UTF-16 tree is the reference's for an all-ASCII text
 ///   (every grammar measured), so any grammar qualifies; a text with any
 ///   character outside ASCII still defers.
@@ -91,7 +92,7 @@ pub fn policy_for(language: &str) -> Policy {
         "csharp" => Policy::Ascii,     // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "ruby" => Policy::Ascii,       // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "php" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
-        "swift" => Policy::Ascii,      // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "swift" => Policy::Ascii,      // wasm's tables, but not compared outside ASCII on error trees yet; walker at parity on error trees
         "kotlin" => Policy::Ascii,     // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "r" => Policy::Ascii,          // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "lua" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees

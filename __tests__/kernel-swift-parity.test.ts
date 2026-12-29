@@ -232,6 +232,20 @@ describe.skipIf(!kernelBuilt)('kernel Swift extraction parity', () => {
     expect(on('let n = await loader.load().items()', 'calls')).toEqual(['items', 'loader.load']);
   });
 
+  // At the start of a line the scanner reads a word to see whether it is `is`,
+  // `as` or `else`, and asks what kind of character ends it. The platform's C
+  // library calls no letter outside ASCII a letter (in the C locale), so a
+  // native parse read `isÉtat(b())` as a cast of the line above it.
+  it('a line that starts with is, as or else and a letter outside ASCII is its own statement on both arms', () => {
+    const lines = ['isÉtat', 'asÉtat', 'elseÉtat', 'isÄ', 'is状态', 'asŁ', 'isIt'];
+    const source = `func run() {\n    let x = y\n${lines.map((name) => `    ${name}(b())\n`).join('')}}\n`;
+    assertParity('src/Accents.swift', source, 2);
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    const calls = tryKernelExtract('src/Accents.swift', source, 'swift')!.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+    expect(calls).toEqual(lines.flatMap((name) => [name, 'b']));
+  });
+
   it('an all-ASCII file with a parse error is read natively, at parity; one outside ASCII defers', () => {
     // A construct tree-sitter-swift 0.7.6 still errors on: a module selector
     // (`Swift::max`, Swift 6.3, SE-0491). The `sending` result (Swift 6) this

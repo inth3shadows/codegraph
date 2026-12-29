@@ -250,7 +250,7 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // 3% of GRDB.swift's, 13% of swift-crypto's, 6% of
   // swift-composable-architecture's, 0.8% of swift-protobuf's and 28% of
   // the Swift compiler's test inputs (`#if` around half a declaration,
-  // syntax newer than the grammar); its scanner asks the platform about
+  // syntax newer than the grammar); its scanner asked the platform about
   // characters, so only a Swift file with a parse error and a character
   // outside ASCII still defers (54 of those 636 files). 0.7.6 leaves fewer:
   // 48 of 2,457 files of six projects, where 0.7.4 left 238.

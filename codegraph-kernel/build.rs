@@ -167,7 +167,9 @@ fn main() {
     // grammar.json, from which parser.c is generated. A backslash before a
     // carriage return is an escape, as one before a line feed is, and a regex
     // literal over several lines may open before one too. scanner.c is the
-    // tarball's own.
+    // tarball's own, compiled through cg_swift_scanner.c, which has the
+    // wide-character functions it calls answer from the wasm runtime's tables
+    // (grammars/cfml/cg_wctype.h, below), not from the platform's C library.
     //   parser.c  2e29835536a1a466960a18296ae6051910b9aa2e4aec273971df4a3b39c6fd5e
     //   parser.c  d82c900d52c055cacc419f9f32ee772bfde7822bad47d879e7fff1d65e08e253 (generated from the patched grammar.json)
     //   scanner.c 4171bfc4d3054f095d57fc122692b2ffd2ece326422e5148572f735acfb3a810
@@ -177,10 +179,11 @@ fn main() {
     swift.std("c11");
     swift.include("grammars/swift");
     swift.file("grammars/swift/parser.c");
-    swift.file("grammars/swift/scanner.c");
+    swift.file("grammars/swift/cg_swift_scanner.c");
     swift.flag_if_supported("-Wno-unused-parameter");
     swift.flag_if_supported("-Wno-unused-but-set-variable");
     swift.flag_if_supported("-Wno-trigraphs");
+    swift.flag_if_supported("-Wno-unused-function"); // of cg_wctype.h
     swift.flag_if_supported("-utf-8"); // msvc
     swift.compile("tree-sitter-swift");
     println!("cargo:rerun-if-changed=grammars/swift");
