@@ -193,6 +193,8 @@ export interface SyncResult {
   reExportsChangedFilePaths?: string[];
   /** Tracked files this sync found gone and deleted from the index. */
   removedFilePaths?: string[];
+  /** Shopify JSON files whose refs were re-opened after theme ownership changed. */
+  shopifyReopenedFiles?: string[];
   /**
    * The frameworks extraction detected, when this sync had to detect them
    * again because what detection read had changed (#2516). Absent when the
@@ -212,13 +214,16 @@ export function hashContent(content: string): string {
 /**
  * What change detection hashes for a file: its text when it is under the size
  * limit, the size stamp when it is over — an oversize file is never decoded.
- * `null` when the bytes show the file is not the language its extension names
- * (`isForeignToExtension`: a `.ts` MPEG transport stream, #1910, or a `.fs`
- * GLSL shader or Forth file): decided from the bytes already read, so it costs
- * no I/O and runs only for new, changed or retried files — never once per file
- * at discovery, which on a slow disk is a random read per file per scan.
+ * `null` for a directory, and when the bytes show the file is not the language
+ * its extension names (`isForeignToExtension`: a `.ts` MPEG transport stream,
+ * #1910, or a `.fs` GLSL shader or Forth file): decided from the bytes already
+ * read, so it costs no I/O and runs only for new, changed or retried files —
+ * never once per file at discovery, which on a slow disk is a random read per
+ * file per scan.
  */
-function readSourceOrStamp(fullPath: string, overrides: Record<string, Language>, initialStats?: fs.Stats): string | null {
+function readSourceOrStamp(fullPath: string, overrides: Record<string, Language>, initialStats = fs.statSync(fullPath)): string | null {
+  // Git can still name a source file that has been replaced by a directory.
+  if (initialStats.isDirectory()) return null;
   const { stats, bytes } = readBoundedSourceSync(fullPath, initialStats);
   if (bytes === null) return oversizeStamp(stats.size);
   return isForeignBytes(fullPath, bytes, overrides) ? null : bytes.toString('utf8');
@@ -824,10 +829,10 @@ class ScanAccessDenials {
   }
 }
 
-function probeSyncFile(fullPath: string): fs.Stats | 'absent' | 'denied' | 'unknown' {
+function probeSyncFile(fullPath: string, includeDirectory = false): fs.Stats | 'absent' | 'denied' | 'unknown' {
   try {
     const stat = fs.statSync(fullPath, { throwIfNoEntry: false });
-    return stat?.isFile() ? stat : 'absent';
+    return stat && (stat.isFile() || (includeDirectory && stat.isDirectory())) ? stat : 'absent';
   } catch (error) {
     if (isPermissionDenied(error)) return 'denied';
     return isMissingPathError(error) ? 'absent' : 'unknown';
@@ -4019,6 +4024,7 @@ export class ExtractionOrchestrator {
           this.reattachCrossFileEdges(crossFileIncomingEdges, priorNodes, validNodes);
         }
       });
+      if (language === 'liquid' && /\.json$/i.test(filePath)) this.reindexedTemplates?.add(filePath);
       return;
     }
 
@@ -4083,6 +4089,7 @@ export class ExtractionOrchestrator {
       generated,
     };
     this.queries.upsertFile(fileRecord);
+    if (language === 'liquid' && /\.json$/i.test(filePath)) this.reindexedTemplates?.add(filePath);
   }
 
   /**
@@ -4198,22 +4205,49 @@ export class ExtractionOrchestrator {
         // A stat alone would accept a file whose contents we cannot open.
       }
     }
+    this.deferCallerRebind(filePath);
+    return false;
+  }
+
+  deferProbedCallerRebind(filePath: string): boolean {
+    if (!this.callerRecovery?.readable.has(filePath)) return false;
+    this.deferCallerRebind(filePath);
+    return true;
+  }
+
+  deferCallerRebind(filePath: string): void {
+    const recovery = this.callerRecovery;
+    if (!recovery || recovery.deferred.has(filePath)) return;
     recovery.deferred.add(filePath);
     recovery.dirty = true;
-    return false;
+  }
+
+  persistCallerRecovery(deniedFiles?: ReadonlySet<string>): void {
+    const recovery = this.callerRecovery;
+    if (!recovery) return;
+    if (deniedFiles) {
+      for (const file of deniedFiles) {
+        recovery.reconciled.delete(file);
+        this.deferCallerRebind(file);
+      }
+    }
+    if (!recovery.dirty) return;
+    this.queries.setMetadata(DEFERRED_CALLER_REBINDS, JSON.stringify([...recovery.deferred]));
+    recovery.dirty = false;
   }
 
   finishCallerRecovery(complete: boolean): void {
     const recovery = this.callerRecovery;
-    this.callerRecovery = undefined;
     if (!recovery) return;
-    if (complete) {
-      for (const file of recovery.reconciled) {
-        if (recovery.deferred.delete(file)) recovery.dirty = true;
+    try {
+      if (complete) {
+        for (const file of recovery.reconciled) {
+          if (recovery.deferred.delete(file)) recovery.dirty = true;
+        }
       }
-    }
-    if (recovery.dirty) {
-      this.queries.setMetadata(DEFERRED_CALLER_REBINDS, JSON.stringify([...recovery.deferred]));
+      this.persistCallerRecovery();
+    } finally {
+      this.callerRecovery = undefined;
     }
   }
 
@@ -4253,8 +4287,9 @@ export class ExtractionOrchestrator {
   resurrectStaleResolutionEdges(
     definitionDelta: string[],
     changedFilePaths: string[],
-    countedUpToEdgeId?: number,
-    stageSource?: (filePath: string, fd: number, stats: fs.Stats) => void
+    countedUpToEdgeId: number | undefined,
+    stageSource: (filePath: string, fd: number, stats: fs.Stats) => void,
+    rememberEdge: (filePath: string, ref: UnresolvedReference, edge: Edge) => void
   ): number {
     if (definitionDelta.length === 0) return 0;
     const alreadyFresh = new Set(changedFilePaths);
@@ -4268,6 +4303,7 @@ export class ExtractionOrchestrator {
       if (!ref) continue;
       const mayReadSource = ref.referenceKind === 'calls' || ref.referenceKind === 'instantiates';
       if (!this.canRebindCaller(e.sourceFilePath, e.sourceLanguage, mayReadSource ? stageSource : undefined)) continue;
+      if (RE_EXPORTING_LANGUAGES.has(e.sourceLanguage)) rememberEdge(e.sourceFilePath, ref, e);
       edgeIds.push(e.edgeId);
       refs.push(ref);
     }
@@ -4329,10 +4365,15 @@ export class ExtractionOrchestrator {
    * conservatism as {@link resurrectStaleResolutionEdges}: an edge without a
    * refName stamp is never deleted.
    */
-  resurrectResolutionEdgesForLanguage(language: Language): number {
+  resurrectResolutionEdgesForLanguage(
+    language: Language,
+    rememberCallerEdge?: (filePath: string, ref: UnresolvedReference, edge: Edge) => void
+  ): number {
     return (
-      this.reopenEdges(this.queries.getResolutionEdgesBySourceLanguage(language)) +
-      this.queries.requeueFailedReferencesByLanguage(language)
+      this.reopenEdges(
+        this.queries.getResolutionEdgesBySourceLanguage(language),
+        RE_EXPORTING_LANGUAGES.has(language) ? rememberCallerEdge : undefined
+      ) + this.queries.requeueFailedReferencesByLanguage(language)
     );
   }
 
@@ -4399,17 +4440,96 @@ export class ExtractionOrchestrator {
     return [...moved.keys()];
   }
 
-  private reopenEdges(edges: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }>): number {
+  private reopenEdges(
+    edges: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }>,
+    rememberCallerEdge?: (filePath: string, ref: UnresolvedReference, edge: Edge) => void
+  ): number {
     const edgeIds: number[] = [];
     const refs: UnresolvedReference[] = [];
     for (const e of edges) {
       const ref = resurrectRefFromDroppedEdge(e);
       if (!ref) continue;
+      rememberCallerEdge?.(e.sourceFilePath, ref, e);
       edgeIds.push(e.edgeId);
       refs.push(ref);
     }
     if (refs.length > 0) this.queries.replaceResolutionEdgesWithUnresolvedRefs(edgeIds, refs);
     return refs.length;
+  }
+
+  private reindexedTemplates?: Set<string>;
+
+  // Unlike sync, indexFiles and an indexAll over an existing database do
+  // not reconcile unchanged templates. Update only the rows actually stored:
+  // stamping a hash-skipped template could hide a still-needed rebind.
+  async trackReindexedTemplates(index: () => Promise<IndexResult>): Promise<IndexResult> {
+    const written = new Set<string>();
+    this.reindexedTemplates = written;
+    try {
+      return await index();
+    } finally {
+      this.reindexedTemplates = undefined;
+      if (written.size > 0) {
+        const owners = this.queries.getShopifyJsonOwners();
+        const { classify, owner } = createShopifyJsonClassifier(this.rootDir);
+        for (const file of written) {
+          if (classify(file) === undefined) continue;
+          const result = owner(file);
+          if ('root' in result) owners.set(file, result.root);
+          else owners.delete(file);
+        }
+        this.saveShopifyJsonOwners(owners);
+      }
+    }
+  }
+
+  /** Seed the owners used to resolve Liquid JSON in a fresh index. */
+  snapshotShopifyJsonOwners(): Map<string, string | null> {
+    const { classify, owner } = createShopifyJsonClassifier(this.rootDir);
+    const owners = new Map<string, string | null>();
+    for (const filePath of this.queries.getFilePathsByLanguage('liquid')) {
+      if (classify(filePath) === undefined) continue;
+      const result = owner(filePath);
+      if ('root' in result) owners.set(filePath, result.root);
+    }
+    return owners;
+  }
+
+  saveShopifyJsonOwners(owners: Map<string, string | null>): void {
+    this.queries.setShopifyJsonOwners(owners);
+  }
+
+  private refreshShopifyJsonOwners(
+    observed: Map<string, string | null>,
+    removed: string[],
+    failed: string[],
+  ): string[] {
+    if (observed.size === 0 && removed.length === 0) return [];
+    const owners = this.queries.getShopifyJsonOwners();
+    let changed = false;
+    const unavailable = new Set(failed);
+    for (const file of removed) {
+      if (!unavailable.has(file) && owners.delete(file)) changed = true;
+    }
+    const reopen: string[] = [];
+    for (const [file, owner] of observed) {
+      if (unavailable.has(file) || owners.get(file) === owner) continue;
+      // No owner entry on an older index: resolve these refs once against the
+      // current theme, so the upgrade also repairs already-stale edges.
+      // Even a file offered to extraction can be skipped if its hash matches.
+      // Freshly stored files already have pending refs and no edges to reopen.
+      reopen.push(file);
+      owners.set(file, owner);
+      changed = true;
+    }
+    if (reopen.length > 0) {
+      this.reopenEdges(this.queries.getResolutionEdgesFromFiles('liquid', reopen));
+      this.queries.requeueFailedReferencesInFiles(reopen);
+    }
+    // Re-queued refs are durable before recording the new owner. A stopped
+    // sync leaves pending work for the next sync's recovery pass.
+    if (changed) this.saveShopifyJsonOwners(owners);
+    return reopen;
   }
 
   /**
@@ -4490,14 +4610,18 @@ export class ExtractionOrchestrator {
     };
     const overrides = loadExtensionOverrides(this.rootDir);
     const liquidOverride = overrides['.json'] === 'liquid';
-    const classifyShopifyJson = createShopifyJsonClassifier(this.rootDir);
+    const { classify: classifyShopifyJson, owner: shopifyOwner } = createShopifyJsonClassifier(this.rootDir);
+    const shopifyOwners = new Map<string, string | null>();
+    const removedShopifyFiles: string[] = [];
     const shopifyJson = new Map<string, ShopifyJsonClassification>();
     const isSource: typeof isSourceFile = (filePath, ...how) => {
       const classification = classifyShopifyJson(filePath);
       if (classification !== undefined) shopifyJson.set(filePath, classification);
       // Retain an eligible template in discovery if its marker is unreadable.
       // Reconciliation below keeps the old graph or defers indexing a new file.
-      return (classification !== undefined && classification !== 'outside-theme') || isSourceFile(filePath, ...how);
+      if (classification === undefined) return isSourceFile(filePath, ...how);
+      // Without the root, whose only use for a JSON file is to probe the markers again.
+      return classification !== 'outside-theme' || isSourceFile(filePath, how[0]);
     };
     const shopifyLiquidJson = (filePath: string): boolean | undefined => {
       const classification = shopifyJson.get(filePath);
@@ -4605,8 +4729,10 @@ export class ExtractionOrchestrator {
       }
       onFileChange?.(tracked.path);
       this.queries.deleteFile(tracked.path);
+      trackedMap.delete(tracked.path);
       if (recovery.deferred.delete(tracked.path)) recovery.dirty = true;
       removedFilePaths.push(tracked.path);
+      if (tracked.language === 'liquid' && /\.json$/i.test(tracked.path)) removedShopifyFiles.push(tracked.path);
       filesRemoved++;
     };
     // Only inspect an omitted indexed path when a scan denial covers it.
@@ -4679,15 +4805,39 @@ export class ExtractionOrchestrator {
       const retryCaller = recovery.deferred.has(filePath);
       const retrySynthesisInput = tracked && synthesisRetry?.shouldRetry(filePath);
       const shopifyClassification = shopifyJson.get(filePath);
+      let initialStat = scopedFileStats?.get(filePath);
       if ((shopifyClassification === 'unknown' || shopifyClassification === 'denied') && !liquidOverride) {
-        // A git listing can also name a file that was deleted on disk.
-        const status = scopedFileStats?.get(filePath) ?? probeSyncFile(fullPath);
-        if (status === 'denied' || (typeof status !== 'string' && shopifyClassification === 'denied')) recordUnavailableFile(filePath, 'denied');
-        else if (typeof status !== 'string' || status === 'unknown') failedFilePaths.push(filePath);
-        continue;
+        // A directory replacing the template can be reconciled without its theme marker.
+        const status = initialStat ?? probeSyncFile(fullPath, true);
+        if (typeof status === 'string' || !status.isDirectory()) {
+          if (status === 'denied' || (typeof status !== 'string' && shopifyClassification === 'denied')) recordUnavailableFile(filePath, 'denied');
+          else if (typeof status !== 'string' || status === 'unknown') failedFilePaths.push(filePath);
+          continue;
+        }
+        initialStat = status;
       }
-      const shopifyLanguageChanged = tracked !== undefined && shopifyClassification !== undefined &&
-        (tracked.language === 'liquid') !== (shopifyClassification === 'theme' || liquidOverride);
+      let shopifyLanguageChanged = false;
+      if (shopifyClassification !== undefined) {
+        const useLiquid = shopifyClassification === 'theme' || liquidOverride;
+        if (useLiquid) {
+          const owner = shopifyOwner(filePath);
+          if ('failure' in owner) {
+            // An explicit Liquid override still needs a confirmed owner for
+            // a regular file, but a directory has no template to resolve.
+            const status = initialStat ?? probeSyncFile(fullPath, true);
+            if (typeof status === 'string' || !status.isDirectory()) {
+              if (status !== 'absent') recordUnavailableFile(filePath, status === 'denied' ? 'denied' : owner.failure);
+              continue;
+            }
+            initialStat = status;
+          } else {
+            shopifyOwners.set(filePath, owner.root);
+          }
+        } else if (tracked?.language === 'liquid') {
+          removedShopifyFiles.push(filePath);
+        }
+        shopifyLanguageChanged = tracked !== undefined && (tracked.language === 'liquid') !== useLiquid;
+      }
       // A row an older engine stored while the file's grammar could not load
       // (#2335) holds no parse of these bytes: re-index it even though its
       // size, mtime and hash all match. Rows with a real parse error are
@@ -4699,14 +4849,13 @@ export class ExtractionOrchestrator {
       // change that preserves both exactly is the blind spot every mtime-based
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
-      let unchangedStat: fs.Stats | undefined;
+      let unchanged = false;
       if (tracked && !neverParsed && !shopifyLanguageChanged && !retryCaller) {
         try {
-          const stat = scopedFileStats?.get(filePath) ?? fs.statSync(fullPath);
-          if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
-            if (!retrySynthesisInput) continue;
-            unchangedStat = stat;
-          }
+          initialStat ??= fs.statSync(fullPath);
+          unchanged = !initialStat.isDirectory() && initialStat.size === tracked.size &&
+            Math.floor(initialStat.mtimeMs) === Math.floor(tracked.modifiedAt);
+          if (unchanged && !retrySynthesisInput) continue;
         } catch (error) {
           logDebug('Skipping unstattable file during sync', { filePath, error: String(error) });
           if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
@@ -4719,20 +4868,22 @@ export class ExtractionOrchestrator {
       // (An oversize file hashes as its size stamp, unread — #1910.)
       let content: string | null;
       try {
-        content = readSourceOrStamp(fullPath, extensionOverrides, unchangedStat);
+        content = readSourceOrStamp(fullPath, extensionOverrides, initialStat);
       } catch (error) {
         if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
         // An unchanged file probed for synthesis still needs no extraction.
-        if (!unchangedStat) {
+        if (!unchanged) {
           logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
           failedFilePaths.push(filePath);
         }
         continue;
       }
       if (retrySynthesisInput) synthesisRetry?.onReadable();
-      // Not source after all — an MPEG transport stream named `.ts` (#1910) or
-      // a GLSL shader named `.fs`: a new one is ignored, a tracked file that became one is removed.
+      // A directory, an MPEG transport stream named `.ts` (#1910) or a GLSL
+      // shader named `.fs` can replace an indexed source file. Apply the normal
+      // graph removal.
       if (content === null) {
+        shopifyOwners.delete(filePath);
         if (tracked) {
           reopenReferencesThroughRemovedFiles(this.queries, importReader, [tracked]);
           removeTracked(tracked);
@@ -4804,6 +4955,10 @@ export class ExtractionOrchestrator {
       if (pause) await pause;
     }
 
+    const shopifyReopenedFiles = this.refreshShopifyJsonOwners(
+      shopifyOwners, removedShopifyFiles, failedFilePaths,
+    );
+
     for (const filePath of indexedFromSkip) {
       if ((this.queries.getFileByPath(filePath)?.nodeCount ?? 0) > 0) addedFilePaths.push(filePath);
     }
@@ -4861,6 +5016,7 @@ export class ExtractionOrchestrator {
       definitionDelta: definitionDelta.length > 0 ? definitionDelta : undefined,
       ...(reExportsChanged.length > 0 ? { reExportsChangedFilePaths: reExportsChanged } : {}),
       ...(removedFilePaths.length > 0 ? { removedFilePaths } : {}),
+      ...(shopifyReopenedFiles.length > 0 ? { shopifyReopenedFiles } : {}),
       ...(detectedFrameworks ? { detectedFrameworks } : {}),
     };
   }
@@ -5006,8 +5162,8 @@ export class ExtractionOrchestrator {
           logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
           continue;
         }
-        // A `.ts` that is an MPEG transport stream is not source (#1910), so an
-        // untracked clip is never pending and a tracked file that became one is gone.
+        // A directory or an MPEG transport stream named `.ts` (#1910) can
+        // replace an indexed source file.
         if (content === null) {
           if (tracked) removed.push(filePath);
           continue;
@@ -5053,7 +5209,7 @@ export class ExtractionOrchestrator {
       }
 
       const tracked = trackedMap.get(filePath);
-      // An MPEG transport stream named `.ts` (#1910) or a shader named `.fs` is not source.
+      // A directory, an MPEG transport stream named `.ts` (#1910) or a shader named `.fs` is not source.
       if (content === null) {
         if (tracked) removed.push(filePath);
         continue;
