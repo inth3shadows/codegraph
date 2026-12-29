@@ -89,6 +89,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Java: a call on what a static factory returns, such as `Option.builder("a").get()`, now links the method of the type the factory's class declares under that name, such as `Option.Builder`, instead of another class's nested type of the same name (#3729).
 - Java: `new Outer.Inner(...)` now links the `Inner` that `Outer` declares, instead of another class named `Inner` in the same package, an imported one or another type's nested one; an `Inner` that `Outer` only inherits, or an `Outer` from outside the project, gets no link rather than a wrong one (#3722).
 - `codegraph implementations` no longer counts a type more than once when over 400 types implement or extend the one you asked about, such as a generic Rust struct that implements a trait for several type arguments. (#3872)
+- Liquid templates now follow the right sections and snippets after a theme marker appears or disappears, even when the template itself hasn’t changed.
+- A Python subclass with an explicitly imported base now uses functions imported directly into its class body ahead of inherited methods with the same name.
 - Shopify templates and section groups no longer link to the wrong theme when a folder has the name of a theme file.
 - Sync removes stale symbols and links when a directory replaces a source file at the same path.
 - `codegraph_node` and `codegraph_explore` no longer show the wrong symbol's code when an edit moves symbols without changing the file size or modification time.
