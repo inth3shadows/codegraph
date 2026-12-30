@@ -250,10 +250,11 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // 3% of GRDB.swift's, 13% of swift-crypto's, 6% of
   // swift-composable-architecture's, 0.8% of swift-protobuf's and 28% of
   // the Swift compiler's test inputs (`#if` around half a declaration,
-  // syntax newer than the grammar); its scanner asked the platform about
-  // characters, so only a Swift file with a parse error and a character
-  // outside ASCII still defers (54 of those 636 files). 0.7.6 leaves fewer:
-  // 48 of 2,457 files of six projects, where 0.7.4 left 238.
+  // syntax newer than the grammar). Only a Swift file with a parse error and
+  // a character outside ASCII still defers (54 of those 636 files): since
+  // 0.7.6 the scanner answers from the wasm's character tables, but such
+  // files have not been compared yet. 0.7.6 leaves fewer files with an error:
+  // 48 of 2,457 in six projects, where 0.7.4 left 238.
   'swift',
   // R7b (2026-07-20): parity swept 0-diff on okio/okhttp/kotlinx.coroutines
   // (1,861 clean files byte-parity; KMP expect/actual synthesis identical —

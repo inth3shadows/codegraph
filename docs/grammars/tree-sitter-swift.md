@@ -178,8 +178,9 @@ bytes), so the host has not mattered; a macOS build of the new one was not made.
 - The steps above, run from the tarball, give the vendored `parser.c`,
   `scanner.c`, headers and wasm byte for byte.
 - `__tests__/swift-operand-calls.test.ts`: calls beside an operator and code
-  around `()` as a value, with the kernel and without it. With 0.7.4, 13 of its
-  37 tests fail.
+  around `()` as a value, with the kernel and without it. When 0.7.6 went in,
+  13 of the 37 tests it had then failed with 0.7.4; tests added since were not
+  run against 0.7.4.
 - `__tests__/kernel-grammar-parity.test.ts`: the kernel's and the wasm's ABI,
   node-kind and field tables are equal.
 - `__tests__/swift-crlf-multiline-regex.test.ts` and

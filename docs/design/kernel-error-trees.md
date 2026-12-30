@@ -3697,10 +3697,11 @@ The counts in this section are of tree-sitter-swift 0.7.4. The vendored 0.7.6
 leaves an error in fewer files (48 of 2,457 in six projects, where 0.7.4
 left 238), and the kernel's extraction is the reference's on all of them.
 
-tree-sitter-swift's scanner asks the platform about characters (`iswspace`,
-`iswalnum`; since 0.7.6 the kernel answers from the wasm runtime's tables,
-`docs/grammars/tree-sitter-swift.md`), so its UTF-16 tree is the reference's
-only for an all-ASCII text: `swift` is on `Ascii`, as C++, Rust and the TypeScript family are. A
+tree-sitter-swift's scanner asks about characters (`iswspace`, `iswalnum`).
+Since 0.7.6 the kernel answers from the wasm runtime's tables
+(`docs/grammars/tree-sitter-swift.md`), but the UTF-16 trees of broken texts
+outside ASCII have not been compared with the reference's, so `swift` stays on
+`Ascii`, as C++, Rust and the TypeScript family are. A
 Swift file with a parse error and a character outside ASCII still defers,
 with the ordinary `defer:` message; every other Swift file is read natively.
 The route point runs Swift's pre-parse (a protocol composition's
