@@ -44,6 +44,7 @@ import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
+import { cfmlQueryExpressions, maskCfmlQueryCommentHashes } from './cfml-interpolation';
 import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import { kernelMintedCppMacroMethods } from './kernel';
@@ -979,6 +980,46 @@ function isWrittenUsingDeclaration(node: SyntaxNode): boolean {
   return !!keyword && !!first && keyword.endPosition.row === first.startPosition.row;
 }
 
+type PendingVisit =
+  | null // Leave the function scope after its queued body.
+  | { node: SyntaxNode; parent?: SyntaxNode }
+  | { node: SyntaxNode; body: SyntaxNode; specs: SyntaxNode[] };
+
+function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: SyntaxNode[]): void {
+  // Carry parents forward because reading node.parent walks from the tree root.
+  // Push in reverse so the depth-first walk visits siblings in source order.
+  for (let i = children.length - 1; i >= 0; i--) {
+    const node = children[i];
+    if (node) pending.push({ node, parent });
+  }
+}
+
+/** What the walk over a type's subtree still has to read. */
+type PendingTypeRef =
+  | SyntaxNode
+  | { parameterId: number; start: number } // Record what a nested parameter list referenced.
+  | { importedName: SyntaxNode; module: string; qualifier: string[] };
+
+type QueueFunctionBody = (body: SyntaxNode, defaults: readonly SyntaxNode[]) => void;
+
+interface CfmlQuerySpan {
+  nested: boolean;
+  joined?: boolean;
+  start: number;
+  end: number;
+  rejected: boolean;
+}
+
+interface CfmlQuerySite {
+  text: string;
+  offset: number;
+  line: number;
+  column: number;
+  owner: string;
+  joined?: boolean;
+  refs: UnresolvedReference[];
+}
+
 export class TreeSitterExtractor {
   /**
    * The node's prose, from either place it can live: a preceding comment
@@ -1007,6 +1048,8 @@ export class TreeSitterExtractor {
   private projectRoot: string | undefined;
   private language: Language;
   private source: string;
+  private cfmlQueryBounds?: readonly CfmlQuerySpan[];
+  private cfmlQueryExpressions: CfmlQuerySite[] = [];
   private tree: Tree | null = null;
   private nodes: Node[] = [];
   /**
@@ -1019,6 +1062,8 @@ export class TreeSitterExtractor {
   private nodeIds = new NodeIdAllocator();
   private edges: Edge[] = [];
   private unresolvedReferences: UnresolvedReference[] = [];
+  // Spans in the append-only reference list, one per parameter list already scanned inside another.
+  private nestedParameterTypeRefs?: Map<number, { start: number; end: number }>;
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
   // value consumers ("change this constant/table, affect its readers").
@@ -1040,7 +1085,7 @@ export class TreeSitterExtractor {
   // (the #1093 crowd-out failure mode). Always empty outside C/C++.
   private namespacePrefix: string[] = [];
   // A C++ file whose tree has errors is walked in the scopes its braces
-  // open (see visitInCppBraceScope): the scan of them, null for every other
+  // open (see enterCppBraceScope): the scan of them, null for every other
   // file, and the class-like nodes extracted so far by the braces of their
   // bodies.
   private cppBraceScopes: CppBraceScopes | null = null;
@@ -1173,7 +1218,7 @@ export class TreeSitterExtractor {
   /**
    * Parse and extract from the source code
    */
-  extract(): ExtractionResult {
+  extract(parseBudgetMs?: number): ExtractionResult {
     const startTime = Date.now();
 
     if (!isLanguageSupported(this.language)) {
@@ -1237,11 +1282,31 @@ export class TreeSitterExtractor {
         this.source = preParsed;
         parsed = preParsed;
       }
+      if (this.language === 'cfscript' && !this.cfmlQueryBounds) {
+        parsed = maskCfmlQueryCommentHashes(parsed);
+      }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
-      const budgetMs = indexParseBudgetMs(parsed.length);
+      const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
       this.tree = parseWithinBudget(parser, parsed, this.language, budgetMs);
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
+      }
+      if (this.cfmlQueryBounds && this.tree.rootNode.hasError) {
+        // Recovery can put the next wrapper inside an ERROR or read
+        // it as arguments. Accept only a clean pair at the exact offsets.
+        for (const span of this.cfmlQueryBounds) span.rejected = true;
+        const pending = [this.tree.rootNode];
+        while (pending.length) {
+          const node = pending.pop()!;
+          if (!node.hasError && (node.type === 'parenthesized_expression' || node.type === 'arguments')) {
+            const span = this.cfmlQueryBounds[node.startPosition.row];
+            if (span && node.startIndex + 1 === span.start && node.endIndex === span.end + 1) {
+              span.rejected = false;
+              continue;
+            }
+          }
+          for (const child of namedChildrenOf(node)) pending.push(child);
+        }
       }
       if (this.language === 'cpp' && this.tree.rootNode.hasError) {
         this.cppBraceScopes = scanCppBraceScopes(this.source);
@@ -1282,6 +1347,9 @@ export class TreeSitterExtractor {
       if (packageNodeId) this.nodeStack.push(packageNodeId);
 
       this.visitNode(this.tree.rootNode);
+      if (this.cfmlQueryExpressions.length > 0) {
+        this.extractCfmlQueryCalls(budgetMs, startTime);
+      }
 
       // Gate + flush function-as-value candidates (#756) while the file's
       // nodes and import refs are complete and the file node is still pushed.
@@ -1338,6 +1406,7 @@ export class TreeSitterExtractor {
       // Release source string to reduce GC pressure
       this.source = '';
       this.sourceAsWritten = null;
+      this.cfmlQueryExpressions = [];
     }
 
     return {
@@ -1750,8 +1819,24 @@ export class TreeSitterExtractor {
    * Visit a node and extract information
    */
   private visitNode(node: SyntaxNode): void {
-    if (this.cppBraceScopes) this.visitInCppBraceScope(node, this.cppBraceScopes);
-    else this.dispatchNode(node);
+    // Generic descent keeps its own stack. Structural handlers can still
+    // call visitNode synchronously while their scopes are active.
+    const pending: (SyntaxNode | (() => void))[] = [node];
+    const braceScopes = this.cppBraceScopes;
+    while (pending.length > 0) {
+      const next = pending.pop()!;
+      if (typeof next === 'function') {
+        next();
+        continue;
+      }
+      if (braceScopes) pending.push(this.enterCppBraceScope(next, braceScopes));
+      const children = this.dispatchNode(next);
+      if (!children) continue;
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (child) pending.push(child);
+      }
+    }
   }
 
   /**
@@ -1767,7 +1852,7 @@ export class TreeSitterExtractor {
    * class scopes; inside a function (a local class's members) the walk's own
    * stack stands.
    */
-  private visitInCppBraceScope(node: SyntaxNode, scopes: CppBraceScopes): void {
+  private enterCppBraceScope(node: SyntaxNode, scopes: CppBraceScopes): () => void {
     const at = node.startIndex;
     const namespaces = this.namespacePrefix;
     this.namespacePrefix = scopes.namespacesAt(at);
@@ -1782,9 +1867,10 @@ export class TreeSitterExtractor {
         stack.push(...classes);
       }
     }
-    this.dispatchNode(node);
-    if (walked) stack.splice(base, stack.length - base, ...walked);
-    this.namespacePrefix = namespaces;
+    return () => {
+      if (walked) stack.splice(base, stack.length - base, ...walked);
+      this.namespacePrefix = namespaces;
+    };
   }
 
   /**
@@ -1799,7 +1885,7 @@ export class TreeSitterExtractor {
     return { endLine: end.line, endColumn: end.column };
   }
 
-  /** Open a class-like node's body as a scope for visitInCppBraceScope. */
+  /** Open a class-like node's body as a scope for enterCppBraceScope. */
   private openCppClassScope(node: Node, body: SyntaxNode | null | undefined): void {
     if (!body) return;
     const close = this.cppBraceScopes?.closeOf(body.startIndex);
@@ -1808,7 +1894,7 @@ export class TreeSitterExtractor {
     }
   }
 
-  private dispatchNode(node: SyntaxNode): void {
+  private dispatchNode(node: SyntaxNode, pending?: PendingVisit[]): SyntaxNode[] | undefined {
     if (!this.extractor) return;
 
     const nodeType = node.type;
@@ -2232,6 +2318,9 @@ export class TreeSitterExtractor {
     ) {
       skipChildren = true;
     }
+    else if (this.language === 'cfscript' && nodeType === 'query_text') {
+      this.collectCfmlQueryExpressions(node);
+    }
     // Check for function calls
     else if (this.extractor.callTypes.includes(nodeType)) {
       this.extractCall(node);
@@ -2260,7 +2349,7 @@ export class TreeSitterExtractor {
     // Kotlin `object : Api.Listener { … }`: an anonymous class, as Java's
     // `new Api.Listener() { … }` is (extractKotlinObjectLiteral).
     else if (this.language === 'kotlin' && nodeType === 'object_literal' &&
-      this.extractKotlinObjectLiteral(node, (header) => this.visitNode(header))) {
+      this.extractKotlinObjectLiteral(node, pending)) {
       skipChildren = true;
     }
     // (Decorator handling lives inside the symbol-creating extractors
@@ -2282,14 +2371,7 @@ export class TreeSitterExtractor {
     // the member, which is the more precise anchor: `Api::fetch → PageId` says
     // which member wants the type, where `Api → PageId` only said the file did.
 
-    // Visit children (unless the extract method already visited them)
-    if (!skipChildren) {
-      for (const child of node.namedChildren) {
-        if (child) {
-          this.visitNode(child);
-        }
-      }
-    }
+    return skipChildren ? undefined : node.namedChildren;
   }
 
   /**
@@ -2553,7 +2635,7 @@ export class TreeSitterExtractor {
   /**
    * Extract a function
    */
-  private extractFunction(node: SyntaxNode, nameOverride?: string): void {
+  private extractFunction(node: SyntaxNode, nameOverride?: string, queueBody?: QueueFunctionBody): void {
     if (!this.extractor) return;
 
     // If the language provides getReceiverType and this function has a receiver
@@ -2690,6 +2772,13 @@ export class TreeSitterExtractor {
     this.nodeStack.push(funcNode.id);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
+    if (body && queueBody) {
+      const defaults: SyntaxNode[] = [];
+      this.visitParameterDefaults(node, body, (value) => defaults.push(value));
+      // The body walker keeps this scope active for the defaults and body.
+      queueBody(body, defaults);
+      return;
+    }
     this.visitParameterDefaults(node, body);
     if (body) {
       this.visitFunctionBody(body, funcNode.id);
@@ -2826,46 +2915,50 @@ export class TreeSitterExtractor {
    * when the definition does (Python). A function with no body never runs.
    * Mirrored in the kernel (tsjs/extractors.rs visit_parameter_defaults).
    */
-  private visitParameterDefaults(fn: SyntaxNode, body: SyntaxNode | null | undefined): void {
+  private visitParameterDefaults(
+    fn: SyntaxNode,
+    body: SyntaxNode | null | undefined,
+    visit: (value: SyntaxNode) => void = (value) => this.visitFunctionBody(value, ''),
+  ): void {
     if (!body || !TS_JS_CHAIN_LANGUAGES.has(this.language)) return;
     // A class field holds its function: `onPick = (item = first()) => {…}`.
     const owner = fn.type === 'public_field_definition' || fn.type === 'field_definition' ? body.parent : fn;
     const params = owner ? getChildByField(owner, 'parameters') : null;
-    if (params) this.visitPatternDefaults(params);
+    if (params) this.visitPatternDefaults(params, visit);
   }
 
   /** The defaults in a parameter list or a destructuring pattern, in source order. */
-  private visitPatternDefaults(node: SyntaxNode): void {
+  private visitPatternDefaults(node: SyntaxNode, visit: (value: SyntaxNode) => void): void {
     switch (node.type) {
       case 'formal_parameters':
       case 'object_pattern':
       case 'array_pattern':
       case 'rest_pattern':
         for (const child of node.namedChildren) {
-          if (child) this.visitPatternDefaults(child);
+          if (child) this.visitPatternDefaults(child, visit);
         }
         return;
       case 'required_parameter':
       case 'optional_parameter': {
         const pattern = getChildByField(node, 'pattern');
-        if (pattern) this.visitPatternDefaults(pattern);
+        if (pattern) this.visitPatternDefaults(pattern, visit);
         const value = getChildByField(node, 'value');
-        if (value) this.visitFunctionBody(value, '');
+        if (value) visit(value);
         return;
       }
       case 'assignment_pattern':
       case 'object_assignment_pattern': {
         const left = getChildByField(node, 'left');
-        if (left) this.visitPatternDefaults(left);
+        if (left) this.visitPatternDefaults(left, visit);
         const right = getChildByField(node, 'right');
-        if (right) this.visitFunctionBody(right, '');
+        if (right) visit(right);
         return;
       }
       case 'pair_pattern': {
         const key = getChildByField(node, 'key');
-        if (key?.type === 'computed_property_name') this.visitFunctionBody(key, '');
+        if (key?.type === 'computed_property_name') visit(key);
         const value = getChildByField(node, 'value');
-        if (value) this.visitPatternDefaults(value);
+        if (value) this.visitPatternDefaults(value, visit);
         return;
       }
     }
@@ -6113,7 +6206,103 @@ export class TreeSitterExtractor {
     });
   }
 
+  private collectCfmlQueryExpressions(node: SyntaxNode): void {
+    if (this.cfmlQueryBounds) {
+      // Only the outer batch may collect nested query text. A rejected join
+      // gets its own retry, so don't parse its speculative children too.
+      const span = this.cfmlQueryBounds[node.startPosition.row];
+      if (!span || span.nested || (span.joined && span.rejected) || !this.withinCfmlQueryExpression(node)) return;
+    }
+    const owner = this.nodeStack[this.nodeStack.length - 1];
+    if (!owner) return;
+    const text = this.source.slice(node.startIndex, node.endIndex);
+    if (!text.includes('#')) return;
+    const { row, column } = node.startPosition;
+    for (const span of cfmlQueryExpressions(text)) {
+      this.cfmlQueryExpressions.push({
+        text: span.text,
+        joined: span.joined,
+        offset: node.startIndex + span.start,
+        refs: [],
+        line: row + span.row + 1,
+        column: span.column + (span.row === 0 ? column : 0),
+        owner,
+      });
+    }
+  }
+
+  /** Parse live expressions together. Only failed joins get a second batch,
+   * under the same deadline. Keep each site's calls in original source order. */
+  private extractCfmlQueryCalls(budgetMs: number, startTime: number): void {
+    const sites = this.cfmlQueryExpressions;
+    let batch = sites;
+    for (let pass = 0; pass < 2 && batch.length; pass++) {
+      const parts: string[] = [];
+      const positions: { line: number; column: number; site: CfmlQuerySite; span: CfmlQuerySpan }[] = [];
+      let start = 1; // after the synthetic opening parenthesis
+      for (const site of batch) {
+        const span = {
+          start, end: start + site.text.length, rejected: false,
+          joined: site.joined, nested: !!this.cfmlQueryBounds,
+        };
+        parts.push('(', site.text, ');\n');
+        let line = site.line;
+        positions.push({ line, column: site.column - 1, site, span });
+        for (let i = 0; i < site.text.length; i++) {
+          if (site.text[i] === '\n') positions.push({ line: ++line, column: 0, site, span });
+        }
+        start = span.end + 4; // );\n(
+      }
+
+      const remaining = budgetMs - (Date.now() - startTime);
+      if (remaining <= 0) throw new ParseTimeoutError(budgetMs);
+      const extractor = new TreeSitterExtractor(this.filePath, parts.join(''), 'cfscript');
+      extractor.cfmlQueryBounds = positions.map(({ span }) => span);
+      const result = extractor.extract(remaining);
+      for (const error of result.errors) {
+        if (error.message === parseTimeoutMessage(remaining)) throw new ParseTimeoutError(budgetMs);
+        if (error.severity === 'error') {
+          this.errors.push({ message: error.message, severity: error.severity, code: error.code, filePath: this.filePath });
+        }
+      }
+      for (const ref of result.unresolvedReferences) {
+        const position = positions[ref.line - 1];
+        if (!position || (position.site.joined && position.span.rejected)) continue;
+        if (ref.referenceKind === 'calls' || ref.referenceKind === 'instantiates') {
+          position.site.refs.push({
+            ...ref,
+            fromNodeId: position.site.owner,
+            line: position.line,
+            column: ref.column + position.column,
+          });
+        }
+      }
+      if (pass) break;
+      batch = [];
+      for (const { site, span, line } of positions) {
+        if (line !== site.line || !site.joined || !span.rejected) continue;
+        // Include both original hashes. The scanner's columns include the first.
+        const original = this.source.slice(site.offset - 1, site.offset + site.text.length + 1);
+        for (const part of cfmlQueryExpressions(original, true)) {
+          batch.push({
+            ...site, text: part.text, joined: part.joined, line: line + part.row,
+            offset: site.offset - 1 + part.start,
+            column: part.column + (part.row === 0 ? site.column - 1 : 0),
+          });
+        }
+      }
+    }
+    for (const site of sites) pushAll(this.unresolvedReferences, site.refs);
+  }
+
+  /** Recovery can read a wrapper or even several expressions as a single callee. */
+  private withinCfmlQueryExpression(node: SyntaxNode): boolean {
+    const span = this.cfmlQueryBounds?.[node.startPosition.row];
+    return !!span && node.startIndex >= span.start && node.endIndex <= span.end;
+  }
+
   private extractCall(node: SyntaxNode): void {
+    if (this.cfmlQueryBounds && !this.withinCfmlQueryExpression(node)) return;
     if (this.nodeStack.length === 0) return;
 
     const callerId = this.nodeStack[this.nodeStack.length - 1];
@@ -7426,6 +7615,7 @@ export class TreeSitterExtractor {
   }
 
   private extractInstantiation(node: SyntaxNode): void {
+    if (this.cfmlQueryBounds && !this.withinCfmlQueryExpression(node)) return;
     if (this.nodeStack.length === 0) return;
     const fromId = this.nodeStack[this.nodeStack.length - 1];
     if (!fromId) return;
@@ -7931,13 +8121,25 @@ export class TreeSitterExtractor {
    * override inside is then reached through the interface it implements,
    * instead of standing as a local function of the code around it. The
    * header (a constructor's arguments, a `by` delegate) runs in the
-   * enclosing scope: `walkHeader` walks it there. False, with nothing done,
-   * for an object expression without a body.
+   * enclosing scope. False for an object expression without a body.
    */
-  private extractKotlinObjectLiteral(node: SyntaxNode, walkHeader: (header: SyntaxNode) => void): boolean {
-    const body = node.namedChildren.find((c: SyntaxNode) => c.type === 'class_body');
+  private extractKotlinObjectLiteral(node: SyntaxNode, pending?: PendingVisit[]): boolean {
+    const children = node.namedChildren;
+    const body = children.find((c) => c.type === 'class_body');
     if (!body) return false;
-    const specs = node.namedChildren.filter((c: SyntaxNode) => c.type === 'delegation_specifier');
+    const specs = children.filter((c) => c.type === 'delegation_specifier');
+
+    // Finish the object after its header. A constructor argument may itself
+    // be an object, so queue it on the same walk instead of recursing. Outside
+    // a function body the header needs the ordinary declaration visitor.
+    const work = pending ?? [];
+    work.push({ node, body, specs });
+    pushChildren(work, node, specs);
+    if (!pending) this.walkPending(work, (child) => this.dispatchNode(child, work));
+    return true;
+  }
+
+  private finishKotlinObjectLiteral(node: SyntaxNode, body: SyntaxNode, specs: SyntaxNode[]): SyntaxNode[] | undefined {
     const supertypes: Array<{ name: string; at: SyntaxNode; built: boolean }> = [];
     for (const spec of specs) {
       const holder = spec.namedChildren.find((c: SyntaxNode) => c.type === 'constructor_invocation' || c.type === 'explicit_delegation');
@@ -7951,7 +8153,6 @@ export class TreeSitterExtractor {
         });
       }
     }
-    for (const spec of specs) walkHeader(spec);
     // The class it builds (`object : Base(), Runnable`), else its first
     // supertype, names the object and is what the code around instantiates —
     // as written (`mockwebserver3.Dispatcher`, `Detector.Listener`), which
@@ -7969,10 +8170,7 @@ export class TreeSitterExtractor {
       });
     }
     const classNode = this.createNode('class', `<${shortName}$anon@${node.startPosition.row + 1}>`, node, {});
-    if (!classNode) {
-      for (const child of body.namedChildren) walkHeader(child);
-      return true;
-    }
+    if (!classNode) return body.namedChildren;
     for (const supertype of supertypes) {
       this.unresolvedReferences.push({
         fromNodeId: classNode.id,
@@ -7985,7 +8183,7 @@ export class TreeSitterExtractor {
     this.nodeStack.push(classNode.id);
     for (const child of body.namedChildren) this.visitNode(child);
     this.nodeStack.pop();
-    return true;
+    return undefined;
   }
 
   /**
@@ -8437,6 +8635,15 @@ export class TreeSitterExtractor {
       return;
     }
 
+    const pending: PendingVisit[] = [{ node: body }];
+    const queueNamedBodies = this.language === 'typescript' || this.language === 'tsx';
+    const queueBody: QueueFunctionBody | undefined = queueNamedBodies ? (nestedBody, defaults) => {
+      // Visit defaults and body in the new scope, then restore the enclosing scope.
+      pending.push(null, { node: nestedBody });
+      for (let i = defaults.length - 1; i >= 0; i--) {
+        pending.push({ node: defaults[i]! });
+      }
+    } : undefined;
     // Return children for the walk to visit when no structural handler owns them.
     const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): SyntaxNode[] | undefined => {
       const nodeType = node.type;
@@ -8476,7 +8683,9 @@ export class TreeSitterExtractor {
         this.extractImport(node);
       }
 
-      if (this.extractor!.callTypes.includes(nodeType)) {
+      if (this.language === 'cfscript' && nodeType === 'query_text') {
+        this.collectCfmlQueryExpressions(node);
+      } else if (this.extractor!.callTypes.includes(nodeType)) {
         this.extractCall(node);
       } else if (INSTANTIATION_KINDS.has(nodeType) || this.isVbnetConstructorShapedArrayCreation(node)) {
         // `new Foo()` inside a function body — emit an `instantiates`
@@ -8661,7 +8870,7 @@ export class TreeSitterExtractor {
       // `new Listener() { … }` (extractKotlinObjectLiteral). Its header
       // (constructor arguments, a delegate) is still this body's code.
       if (this.language === 'kotlin' && nodeType === 'object_literal' &&
-        this.extractKotlinObjectLiteral(node, (header) => walk(header, node))) {
+        this.extractKotlinObjectLiteral(node, pending)) {
         return;
       }
 
@@ -8671,11 +8880,11 @@ export class TreeSitterExtractor {
       // helpers). Anonymous arrows/expressions fall through to the default
       // recursion below, keeping their inner calls attributed to the enclosing
       // function: this bounds the new nodes to NAMED functions only (no explosion,
-      // no lost edges). extractFunction walks the nested body itself, so we return.
+      // no lost edges). extractFunction handles the nested body, so we return.
       if (this.extractor!.functionTypes.includes(nodeType)) {
         const nestedName = extractName(node, this.source, this.extractor!);
         if (nestedName && nestedName !== '<anonymous>') {
-          this.extractFunction(node);
+          this.extractFunction(node, undefined, queueBody);
           return;
         }
         // `const handleSubmit = useCallback(() => {…}, [deps])` — React's
@@ -8712,7 +8921,7 @@ export class TreeSitterExtractor {
         // the declarator; a destructuring or otherwise unnamed binding stays
         // anonymous and falls through.
         if (this.declaratorBoundFunction(node)) {
-          this.extractFunction(node);
+          this.extractFunction(node, undefined, nodeType === 'arrow_function' ? queueBody : undefined);
           return;
         }
         // `Ctor.prototype.m = function () {…}` in a body — a module wrapper,
@@ -8755,22 +8964,24 @@ export class TreeSitterExtractor {
       return node.namedChildren;
     };
 
-    const walk = (root: SyntaxNode, parent?: SyntaxNode): void => {
-      // Carry parents forward because reading node.parent walks from the tree root.
-      const pending: Array<{ node: SyntaxNode; parent?: SyntaxNode }> = [{ node: root, parent }];
-      while (pending.length > 0) {
-        const { node, parent } = pending.pop()!;
-        const children = visitForCallsAndStructure(node, parent);
-        if (!children) continue;
-        // Push in reverse so the depth-first walk visits siblings in source order.
-        for (let i = children.length - 1; i >= 0; i--) {
-          const child = children[i];
-          if (child) pending.push({ node: child, parent: node });
-        }
-      }
-    };
+    this.walkPending(pending, visitForCallsAndStructure);
+  }
 
-    walk(body);
+  private walkPending(
+    pending: PendingVisit[],
+    visit: (node: SyntaxNode, parent?: SyntaxNode) => SyntaxNode[] | undefined,
+  ): void {
+    while (pending.length > 0) {
+      const step = pending.pop();
+      if (!step) {
+        this.nodeStack.pop();
+        continue;
+      }
+      const children = 'body' in step
+        ? this.finishKotlinObjectLiteral(step.node, step.body, step.specs)
+        : visit(step.node, step.parent);
+      if (children) pushChildren(pending, step.node, children);
+    }
   }
 
   /**
@@ -9413,7 +9624,8 @@ export class TreeSitterExtractor {
     } else {
       const params = getChildByField(node, this.extractor.paramsField || 'parameters');
       if (params) {
-        this.extractTypeRefsFromSubtree(params, nodeId);
+        const cacheNestedParameters = this.language === 'typescript' || this.language === 'tsx';
+        this.extractTypeRefsFromSubtree(params, nodeId, cacheNestedParameters);
       }
     }
 
@@ -9686,52 +9898,99 @@ export class TreeSitterExtractor {
     }
   }
 
+  /** The parts of an `import("./m").A.B<T>` type, in source order, each name of ./m with the names before it. */
+  private importTypeParts(node: SyntaxNode): PendingTypeRef[] {
+    const quoted = node.namedChildren.find((c: SyntaxNode) => c.type === 'string');
+    const module = quoted ? importTypeModule(quoted.hasError ? null : getNodeText(quoted, this.source)) : null;
+    const parts: PendingTypeRef[] = [];
+    for (const child of node.namedChildren) {
+      if (module !== null && child.type === 'type_identifier') {
+        parts.push({ importedName: child, module, qualifier: [] });
+      } else if (module !== null && child.type === 'nested_type_identifier') {
+        const qualifier: string[] = [];
+        for (const part of child.namedChildren) {
+          if (part.type === 'type_identifier') parts.push({ importedName: part, module, qualifier: [...qualifier] });
+          else this.collectQualifierNames(part, qualifier);
+        }
+      } else {
+        parts.push(child);
+      }
+    }
+    return parts;
+  }
+
   /**
-   * Recursively walk a subtree and extract all type_identifier references.
+   * Walk a subtree in source order and extract all type_identifier references.
    * Handles unions, intersections, generics, arrays, etc.
    */
-  private extractTypeRefsFromSubtree(node: SyntaxNode, fromNodeId: string, importType?: { module: string; qualifier: string[] }): void {
-    if (node.type === 'type_identifier') {
-      const typeName = getNodeText(node, this.source);
-      if (typeName && !this.BUILTIN_TYPES.has(typeName)) {
-        this.unresolvedReferences.push({
-          fromNodeId,
-          referenceName: typeName,
-          referenceKind: 'references',
-          line: node.startPosition.row + 1,
-          column: node.startPosition.column,
-          ...(importType ? { candidates: importTypeRecord(importType.module, importType.qualifier, typeName) } : {}),
-        });
+  private extractTypeRefsFromSubtree(root: SyntaxNode, fromNodeId: string, cacheNestedParameters = false): void {
+    const pending: PendingTypeRef[] = [root];
+    while (pending.length > 0) {
+      const next = pending.pop()!;
+      if ('parameterId' in next) {
+        this.nestedParameterTypeRefs ??= new Map();
+        this.nestedParameterTypeRefs.set(next.parameterId, { start: next.start, end: this.unresolvedReferences.length });
+        continue;
       }
-      return; // type_identifier is a leaf
-    }
 
-    // `import("./m").A.B`: the name it ends with is module ./m's, which the
-    // reference records (import-type-record.ts). Its type arguments are read
-    // as any others.
-    if (node.type === 'import_type') {
-      const quoted = node.namedChildren.find((c: SyntaxNode) => c.type === 'string');
-      const module = quoted ? importTypeModule(quoted.hasError ? null : getNodeText(quoted, this.source)) : null;
-      for (const child of node.namedChildren) {
-        if (module !== null && child.type === 'type_identifier') {
-          this.extractTypeRefsFromSubtree(child, fromNodeId, { module, qualifier: [] });
-        } else if (module !== null && child.type === 'nested_type_identifier') {
-          const qualifier: string[] = [];
-          for (const part of child.namedChildren) {
-            if (part.type === 'type_identifier') this.extractTypeRefsFromSubtree(part, fromNodeId, { module, qualifier });
-            else this.collectQualifierNames(part, qualifier);
+      if ('importedName' in next) {
+        const typeName = getNodeText(next.importedName, this.source);
+        if (typeName && !this.BUILTIN_TYPES.has(typeName)) {
+          this.unresolvedReferences.push({
+            fromNodeId,
+            referenceName: typeName,
+            referenceKind: 'references',
+            line: next.importedName.startPosition.row + 1,
+            column: next.importedName.startPosition.column,
+            candidates: importTypeRecord(next.module, next.qualifier, typeName),
+          });
+        }
+        continue;
+      }
+
+      const nodeType = next.type;
+      if (nodeType === 'type_identifier') {
+        const typeName = getNodeText(next, this.source);
+        if (typeName && !this.BUILTIN_TYPES.has(typeName)) {
+          this.unresolvedReferences.push({
+            fromNodeId,
+            referenceName: typeName,
+            referenceKind: 'references',
+            line: next.startPosition.row + 1,
+            column: next.startPosition.column,
+          });
+        }
+        continue;
+      }
+
+      // `import("./m").A.B`: the name it ends with is module ./m's, which the
+      // reference records (import-type-record.ts). Its type arguments are read
+      // as any others.
+      if (nodeType === 'import_type') {
+        const parts = this.importTypeParts(next);
+        for (let i = parts.length - 1; i >= 0; i--) pending.push(parts[i]!);
+        continue;
+      }
+
+      if (cacheNestedParameters && nodeType === 'formal_parameters') {
+        // A named function in a default contributes its parameter types to
+        // the enclosing scan, then gets those same references as its own.
+        const cached = this.nestedParameterTypeRefs?.get(next.id);
+        if (cached) {
+          for (let i = cached.start; i < cached.end; i++) {
+            this.unresolvedReferences.push({ ...this.unresolvedReferences[i]!, fromNodeId });
           }
-        } else {
-          this.extractTypeRefsFromSubtree(child, fromNodeId);
+          continue;
+        }
+        if (next !== root) {
+          pending.push({ parameterId: next.id, start: this.unresolvedReferences.length });
         }
       }
-      return;
-    }
 
-    // Recurse into children (handles union_type, intersection_type, generic_type, etc.)
-    for (const child of node.namedChildren) {
-      if (child) {
-        this.extractTypeRefsFromSubtree(child, fromNodeId);
+      const children = next.namedChildren;
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (child) pending.push(child);
       }
     }
   }
