@@ -163,16 +163,20 @@ fn main() {
     // Swift grammar — vendored C (fifth vendored-grammar-C language): the
     // crates.io tree-sitter-swift 0.7.6 tarball's src/, the same sources the
     // vendored wasm is built from (swift checklist §Grammar prep), with
-    // docs/grammars/tree-sitter-swift.patch applied: two rules of
-    // grammar.json, from which parser.c is generated. A backslash before a
-    // carriage return is an escape, as one before a line feed is, and a regex
-    // literal over several lines may open before one too. scanner.c is the
-    // tarball's own, compiled through cg_swift_scanner.c, which has the
+    // docs/grammars/tree-sitter-swift.patch applied. To three rules of
+    // grammar.json, from which parser.c is generated: a backslash before a
+    // carriage return is an escape, as one before a line feed is, a regex
+    // literal over several lines may open before one too, and a regex literal
+    // on one line ends at its first unescaped `/#`. And to scanner.c: it keeps
+    // a count of `#` for each raw string that is suspended at an
+    // interpolation, and reads a one-line regex literal with two or more `#`.
+    // scanner.c is compiled through cg_swift_scanner.c, which has the
     // wide-character functions it calls answer from the wasm runtime's tables
     // (grammars/cfml/cg_wctype.h, below), not from the platform's C library.
     //   parser.c  2e29835536a1a466960a18296ae6051910b9aa2e4aec273971df4a3b39c6fd5e
-    //   parser.c  d82c900d52c055cacc419f9f32ee772bfde7822bad47d879e7fff1d65e08e253 (generated from the patched grammar.json)
+    //   parser.c  c2e9674a066dbc3e61421aa9b2f10895cc24635c9a12da1fe3695d7bb1b3356c (generated from the patched grammar.json)
     //   scanner.c 4171bfc4d3054f095d57fc122692b2ffd2ece326422e5148572f735acfb3a810
+    //   scanner.c f739f9a5af94d0186a7d44c089264730ff49ddb8c852b1c7bc5171308265ec7c (patched)
     // Flags crib the tarball's own bindings/rust/build.rs (c11). parser.c is
     // ~36 MB.
     let mut swift = c_build();
