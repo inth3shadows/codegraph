@@ -89,6 +89,19 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Java: a call on what a static factory returns, such as `Option.builder("a").get()`, now links the method of the type the factory's class declares under that name, such as `Option.Builder`, instead of another class's nested type of the same name (#3729).
 - Java: `new Outer.Inner(...)` now links the `Inner` that `Outer` declares, instead of another class named `Inner` in the same package, an imported one or another type's nested one; an `Inner` that `Outer` only inherits, or an `Outer` from outside the project, gets no link rather than a wrong one (#3722).
 - `codegraph implementations` no longer counts a type more than once when over 400 types implement or extend the one you asked about, such as a generic Rust struct that implements a trait for several type arguments. (#3872)
+- Liquid templates now follow the right sections and snippets after a theme marker appears or disappears, even when the template itself hasn’t changed.
+- A Python subclass with an explicitly imported base now uses functions imported directly into its class body ahead of inherited methods with the same name.
+- Shopify templates and section groups no longer link to the wrong theme when a folder has the name of a theme file.
+- Sync removes stale symbols and links when a directory replaces a source file at the same path.
+- `codegraph_node` and `codegraph_explore` no longer show the wrong symbol's code when an edit moves symbols without changing the file size or modification time.
+- When a TypeScript or JavaScript file becomes unreadable during sync after a path alias change, CodeGraph reports the file and keeps its last known links until it can read the file again.
+- Python class method calls follow explicitly imported base classes, so they no longer point to methods on unrelated classes with the same name.
+- Sync keeps JavaScript and TypeScript calls linked to their definitions when the calling file loses read access during an update, reports the affected file, and retries when access returns.
+- A restarting CodeGraph daemon keeps its writer lock if its launcher releases the lock at the same time.
+- Live updates can resume after a database write lock clears and catch up on edits made while watching was paused.
+- Read commands now explain when the index needs recovery after an interruption and how to retry with write access.
+- Reinstalling or refreshing CodeGraph preserves your custom server settings, and uninstalling it leaves the surrounding JSON intact.
+- `codegraph init` can retry after an early interruption without failing on a duplicate database entry.
 - CodeGraph's fallback reader now indexes deeply nested expressions without dropping calls or later declarations in the file.
 - Sync now refreshes links when configuration files used during parallel indexing change.
 - Suggestions for including ignored repositories treat question marks in folder names literally, so similarly named repositories stay excluded.
@@ -98,6 +111,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sync keeps untracked files and their call links in the index when directory permissions prevent Git from listing them.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
 - Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
+- Sync updates Shopify JSON section links when a template or section group moves under a different theme.
 - CodeGraph no longer overwrites or deletes existing files when an MCP session starts watching a project or hands it over to another session.
 - `codegraph uninit` now asks you to retry if another process is building or updating the project index.
 - Checking MCP status during an index rebuild no longer interrupts the rebuild.
