@@ -1,93 +1,82 @@
-tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies to src/scanner.c and
+tree-sitter-swift 0.7.6 (the crates.io tarball): the changes CodeGraph applies to src/scanner.c and
 src/grammar.json. src/parser.c is generated from the patched src/grammar.json
 (docs/grammars/tree-sitter-swift.md has the hashes, the reasons and the rebuild).
 
-1. tree_sitter_swift_external_scanner_create returns calloc's result instead of reporting a
-   failed allocation with fprintf(stderr, ...) and exit(1): a wasm parser has no stdio, and
-   tree-sitter-cli refuses to build a scanner that imports them. CodeGraph's own change.
-
-2. Upstream's commit 0c5444e4f179f34efda0ed2b35958cfabdacfe3d, "Fix out-of-bounds read when a
-   compiler directive ends the input" (2026-10-10, the first commit after the 0.7.4 tag, in no
-   release yet), verbatim: find_possible_compiler_directive drops a directive that has matched
-   in full. Upstream's message covers the end of the input; the same lines also cover a NUL
-   character in the text right after #if, #elseif, #else or #endif, where the scanner read past
-   the directive's string in the same way.
-
-3. A backslash before a carriage return is an escaped character, as one before a line feed is: the
+1. A backslash before a carriage return is an escaped character, as one before a line feed is: the
    class of the rule _escaped_identifier in src/grammar.json. In a file with CRLF line endings a
    line of a multi-line string that ends in a backslash broke the string. CodeGraph's own change;
-   upstream has the same rule.
+   upstream's rule in 0.7.6 is still the line feed's alone.
 
-4. An extended regex literal over several lines may open before a carriage return, as before a line
+2. An extended regex literal over several lines may open before a carriage return, as before a line
    feed: the first pattern of the rule _multiline_regex_literal in src/grammar.json. In a file with
-   CRLF line endings such a literal broke at its first line. CodeGraph's own change.
+   CRLF line endings such a literal broke at its first line. CodeGraph's own change; the same in
+   0.7.6.
 
-5. Upstream's commit 40735af9c8f50ff420963866186882ab583d2336 fixes raw strings with
-   many delimiters by reading each saved byte as unsigned before widening it.
-   CodeGraph also keeps one count for each suspended nested interpolation.
-   Its continuation state restores the innermost count when the parser returns
-   to that string.
+3. Keep one count of `#`, and whether the string is a multi-line one, for each raw string that is
+   suspended at an interpolation (src/scanner.c). 0.7.6 keeps one, so a raw string inside the
+   interpolation of another was not read. The continuation state restores the innermost one when
+   the parser returns to that string. CodeGraph's own change. (Upstream's 40735af9, which reads
+   each saved byte as unsigned, is in 0.7.6.)
 
-6. Stop a single-line extended regex at the first unescaped /#. A longer
-   match can hide a later declaration on the line. When the pattern starts
-   with a slash, a line comment also competes for the token. CodeGraph's own change.
+4. Stop a single-line extended regex at the first unescaped /#: the pattern of the rule
+   _extended_regex_literal in src/grammar.json. A longer match can hide a later declaration on the
+   line. When the pattern starts with a slash, a line comment also competes for the token.
+   CodeGraph's own change; the rule in 0.7.6 is the one 0.7.4 had.
 
-7. Scan single-line regex literals with two or more opening hashes as one token.
-   A shorter run after a slash stays in the pattern. The external scanner can emit
-   the existing _oneline_regex_literal token. CodeGraph's own change.
+5. Scan single-line regex literals with two or more opening hashes as one token (src/scanner.c).
+   A shorter run after a slash stays in the pattern. The external scanner can emit the existing
+   _oneline_regex_literal token, which src/grammar.json lists last in `externals`. CodeGraph's own
+   change.
 
 --- a/src/scanner.c
 +++ b/src/scanner.c
-@@ -4,7 +4,7 @@
+@@ -3,7 +3,7 @@
  #include <string.h>
  #include <wctype.h>
-
--#define TOKEN_COUNT 34
-+#define TOKEN_COUNT 35
-
+ 
+-#define TOKEN_COUNT 36
++#define TOKEN_COUNT 37
+ 
  enum TokenType {
      BLOCK_COMMENT,
-@@ -40,7 +40,8 @@
-     DIRECTIVE_ELSEIF,
-     DIRECTIVE_ELSE,
+@@ -41,7 +41,8 @@
      DIRECTIVE_ENDIF,
--    FAKE_TRY_BANG
-+    FAKE_TRY_BANG,
+     FAKE_TRY_BANG,
+     IN_STRING_LITERAL,
+-    MODIFIER_MARKER
++    MODIFIER_MARKER,
 +    ONELINE_REGEX_LITERAL
  };
-
+ 
  #define OPERATOR_COUNT 20
-@@ -275,17 +276,15 @@
+@@ -278,10 +279,15 @@
      STOP_PARSING_END_OF_FILE
  };
-
-+enum { RAW_STR_STACK_CAPACITY = TREE_SITTER_SERIALIZATION_BUFFER_SIZE / 4 };
+ 
++// A raw string that is suspended at an interpolation is saved in five bytes.
++enum { RAW_STR_STACK_CAPACITY = TREE_SITTER_SERIALIZATION_BUFFER_SIZE / 5 };
 +
  struct ScannerState {
 -    uint32_t ongoing_raw_str_hash_count;
+-    // Whether the ongoing raw string is delimited by `"""`, and so may contain line breaks.
+-    bool ongoing_raw_str_is_multiline;
++    // The raw strings that are suspended at an interpolation, the innermost last.
 +    unsigned raw_str_depth;
 +    uint32_t raw_str_hash_counts[RAW_STR_STACK_CAPACITY];
++    // Whether each of them is delimited by `"""`, and so may contain line breaks.
++    bool raw_str_is_multiline[RAW_STR_STACK_CAPACITY];
  };
-
- void *tree_sitter_swift_external_scanner_create() {
--    void *payload = calloc(1, sizeof(struct ScannerState));
--    if (!payload) {
--        fprintf(stderr, "tree-sitter-swift: out of memory allocating scanner state\n");
--        exit(1);
--    }
--    return payload;
-+    return calloc(1, sizeof(struct ScannerState));
- }
-
- void tree_sitter_swift_external_scanner_destroy(void *payload) {
-@@ -294,17 +293,24 @@
-
+ 
+ // How far to look for the rest of a raw string during error recovery.
+@@ -305,19 +311,25 @@
+ 
  void tree_sitter_swift_external_scanner_reset(void *payload) {
      struct ScannerState *state = (struct ScannerState *)payload;
 -    state->ongoing_raw_str_hash_count = 0;
+-    state->ongoing_raw_str_is_multiline = false;
 +    state->raw_str_depth = 0;
  }
-
+ 
  unsigned tree_sitter_swift_external_scanner_serialize(void *payload, char *buffer) {
 -    struct ScannerState *state = (struct ScannerState *)payload;
 -    uint32_t hash_count = state->ongoing_raw_str_hash_count;
@@ -95,71 +84,65 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
 -    buffer[1] = (hash_count >> 16) & 0xff;
 -    buffer[2] = (hash_count >> 8) & 0xff;
 -    buffer[3] = (hash_count) & 0xff;
--    return 4;
+-    buffer[4] = state->ongoing_raw_str_is_multiline;
+-    return 5;
 +    const struct ScannerState *state = payload;
 +    if (state->raw_str_depth == 0) {
-+        memset(buffer, 0, 4);
-+        return 4;
++        memset(buffer, 0, 5);
++        return 5;
 +    }
 +
-+    for (unsigned i = 0; i < state->raw_str_depth; i++, buffer += 4) {
++    for (unsigned i = 0; i < state->raw_str_depth; i++, buffer += 5) {
 +        uint32_t hash_count = state->raw_str_hash_counts[i];
 +        buffer[0] = (hash_count >> 24) & 0xff;
 +        buffer[1] = (hash_count >> 16) & 0xff;
 +        buffer[2] = (hash_count >> 8) & 0xff;
-+        buffer[3] = hash_count & 0xff;
++        buffer[3] = (hash_count) & 0xff;
++        buffer[4] = state->raw_str_is_multiline[i];
 +    }
-+    return state->raw_str_depth * 4;
++    return state->raw_str_depth * 5;
  }
-
+ 
  void tree_sitter_swift_external_scanner_deserialize(
-@@ -312,18 +318,21 @@
+@@ -325,19 +337,24 @@
      const char *buffer,
      unsigned length
  ) {
--    if (length < 4) {
-+    if (length < 4 || length % 4 != 0 || length / 4 > RAW_STR_STACK_CAPACITY) {
+-    if (length < 5) {
++    if (length < 5 || length % 5 != 0 || length / 5 > RAW_STR_STACK_CAPACITY) {
          return;
      }
-
+ 
 -    uint32_t hash_count = (
--                              (((uint32_t) buffer[0]) << 24) |
--                              (((uint32_t) buffer[1]) << 16) |
--                              (((uint32_t) buffer[2]) << 8) |
--                              (((uint32_t) buffer[3]))
+-                              (((uint32_t) (uint8_t) buffer[0]) << 24) |
+-                              (((uint32_t) (uint8_t) buffer[1]) << 16) |
+-                              (((uint32_t) (uint8_t) buffer[2]) << 8) |
+-                              (((uint32_t) (uint8_t) buffer[3]))
 -                          );
 -    struct ScannerState *state = (struct ScannerState *)payload;
 -    state->ongoing_raw_str_hash_count = hash_count;
+-    state->ongoing_raw_str_is_multiline = buffer[4];
 +    struct ScannerState *state = payload;
-+    state->raw_str_depth = length / 4;
-+    for (unsigned i = 0; i < state->raw_str_depth; i++, buffer += 4) {
-+        state->raw_str_hash_counts[i] = (((uint32_t) (uint8_t) buffer[0]) << 24) |
-+                                        (((uint32_t) (uint8_t) buffer[1]) << 16) |
-+                                        (((uint32_t) (uint8_t) buffer[2]) << 8) |
-+                                        ((uint32_t) (uint8_t) buffer[3]);
++    state->raw_str_depth = length / 5;
++    for (unsigned i = 0; i < state->raw_str_depth; i++, buffer += 5) {
++        state->raw_str_hash_counts[i] = (
++                                            (((uint32_t) (uint8_t) buffer[0]) << 24) |
++                                            (((uint32_t) (uint8_t) buffer[1]) << 16) |
++                                            (((uint32_t) (uint8_t) buffer[2]) << 8) |
++                                            (((uint32_t) (uint8_t) buffer[3]))
++                                        );
++        state->raw_str_is_multiline[i] = buffer[4];
 +    }
 +    if (state->raw_str_hash_counts[0] == 0) {
 +        state->raw_str_depth = 0;
 +    }
  }
-
+ 
  static void advance(TSLexer *lexer) {
-@@ -924,6 +933,11 @@
-             if (expected_char == '\0') {
-                 full_match = dir_idx;
-                 lexer->mark_end(lexer);
-+                // The directive has matched in full. Stop considering it: at the
-+                // end of input the lookahead is 0 as well, and comparing it with
-+                // the terminator would carry the match past the end of the string.
-+                possible_directives[dir_idx] = false;
-+                continue;
-             }
-
-             if (expected_char != lexer->lookahead) {
-@@ -955,17 +969,50 @@
+@@ -1305,6 +1322,33 @@
      return DIRECTIVE_SYMBOLS[full_match];
  }
-
+ 
 +// The opening hashes have already been counted. A shorter run after a slash
 +// belongs to the pattern. Consume escapes in pairs so an escaped slash cannot close it.
 +static bool eat_multi_hash_regex(TSLexer *lexer, uint32_t hash_count) {
@@ -187,30 +170,37 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
 +    return false;
 +}
 +
- static bool eat_raw_str_part(
-     struct ScannerState *state,
-     TSLexer *lexer,
+ // The longest delimiter that Swift's compiler supports.
+ #define MAX_RAW_STR_HASH_COUNT 255
+ 
+@@ -1314,13 +1358,23 @@
      const bool *valid_symbols,
      enum TokenType *symbol_result
  ) {
 -    uint32_t hash_count = state->ongoing_raw_str_hash_count;
-     if (!valid_symbols[RAW_STR_PART]) {
-         return false;
--    } else if (hash_count == 0) {
--        // If this is a raw_str_part, it's the first one - look for hashes
-+    }
-+
+-    bool is_multiline = state->ongoing_raw_str_is_multiline;
 +    // Only the continuation state follows the closing parenthesis of an interpolation.
 +    // A new raw string can start inside that interpolation while the outer string is suspended.
 +    bool resuming = state->raw_str_depth > 0 && valid_symbols[RAW_STR_CONTINUING_INDICATOR];
 +    uint32_t hash_count = 0;
-+    if (resuming) {
++    bool is_multiline = false;
+     // The last quote consumed while reading the opening delimiter, which may also start the closing one.
+     uint8_t opening_quote = '\0';
+     if (!valid_symbols[RAW_STR_PART]) {
+         return false;
+-    } else if (hash_count == 0) {
++    } else if (resuming) {
++        // This is the end of an interpolation - now it's another raw_str_part. This is a synthetic
++        // marker to tell us that the grammar just consumed a `(` symbol to close a raw
++        // interpolation (since we don't want to fire on every `(` in existence). We don't have
++        // anything to do except continue.
 +        hash_count = state->raw_str_hash_counts[state->raw_str_depth - 1];
++        is_multiline = state->raw_str_is_multiline[state->raw_str_depth - 1];
 +    } else {
-         while (lexer->lookahead == '#') {
-             hash_count += 1;
-             advance(lexer);
-@@ -981,17 +1028,12 @@
+         // If this is a raw_str_part, it's the first one - look for hashes
+         // Every symbol is valid during error recovery, which calls this again from each character that it skips.
+         // Counting all of a long run of `#` each time would take time quadratic in its length, so give up on a
+@@ -1358,24 +1412,19 @@
              lexer->mark_end(lexer);
              *symbol_result = find_possible_compiler_directive(lexer);
              return true;
@@ -229,9 +219,17 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
 -    } else {
 -        return false;
      }
-
+ 
+     // Every symbol is valid during error recovery, which calls this again from each character that it skips. A string
+     // that is still open after an interpolation is searched for each time, and searching all of the rest of the file
+     // would take time quadratic in its length, so limit how far to look then. A string that starts here is searched
+     // for in full, so that a long one next to an error is still read.
+-    bool limit_search = state->ongoing_raw_str_hash_count > 0 && valid_symbols[IMPLICIT_SEMI];
++    bool limit_search = resuming && valid_symbols[IMPLICIT_SEMI];
+     uint32_t distance = 0;
+ 
      // We're in a state where anything other than `hash_count` hash symbols in a row should be eaten
-@@ -1031,14 +1073,21 @@
+@@ -1427,16 +1476,23 @@
          if (current_hash_count == hash_count) {
              if (last_char == '\\' && lexer->lookahead == '(') {
                  // Interpolation case! Don't consume those chars; they get saved for grammar.js.
@@ -239,16 +237,20 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
 +                    if (state->raw_str_depth == RAW_STR_STACK_CAPACITY) {
 +                        return false;
 +                    }
-+                    state->raw_str_hash_counts[state->raw_str_depth++] = hash_count;
++                    state->raw_str_hash_counts[state->raw_str_depth] = hash_count;
++                    state->raw_str_is_multiline[state->raw_str_depth] = is_multiline;
++                    state->raw_str_depth++;
 +                }
                  *symbol_result = RAW_STR_PART;
 -                state->ongoing_raw_str_hash_count = hash_count;
+-                state->ongoing_raw_str_is_multiline = is_multiline;
                  return true;
              } else if (last_char == '"') {
                  // The string is finished! Mark the end here, on the very last hash symbol.
                  lexer->mark_end(lexer);
                  *symbol_result = RAW_STR_END_PART;
 -                state->ongoing_raw_str_hash_count = 0;
+-                state->ongoing_raw_str_is_multiline = false;
 +                if (resuming) {
 +                    state->raw_str_depth--;
 +                }
@@ -257,7 +259,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
              // Nothing special happened - let the string continue.
 --- a/src/grammar.json
 +++ b/src/grammar.json
-@@ -1114,7 +1114,7 @@
+@@ -1246,7 +1246,7 @@
      },
      "_escaped_identifier": {
        "type": "PATTERN",
@@ -266,7 +268,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
      },
      "multi_line_str_text": {
        "type": "PATTERN",
-@@ -1146,7 +1146,7 @@
+@@ -1278,7 +1278,7 @@
          },
          {
            "type": "PATTERN",
@@ -275,7 +277,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
          }
        ]
      },
-@@ -1159,7 +1159,7 @@
+@@ -1291,7 +1291,7 @@
          },
          {
            "type": "PATTERN",
@@ -284,10 +286,10 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
          },
          {
            "type": "PATTERN",
-@@ -12069,6 +12069,10 @@
+@@ -14648,6 +14648,10 @@
      {
        "type": "SYMBOL",
-       "name": "_fake_try_bang"
+       "name": "_modifier_marker"
 +    },
 +    {
 +      "type": "SYMBOL",

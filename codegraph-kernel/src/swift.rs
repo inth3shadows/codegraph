@@ -47,6 +47,7 @@ use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use crate::tree::{Node, Parser};
@@ -138,10 +139,9 @@ fn is_type_path(s: &str) -> bool {
 }
 
 /// isSwiftCallWrapper (tree-sitter.ts): a wrapper that leaves a call's target
-/// the same — `try`/`await`/`unsafe`, which before a chain bind to the part
-/// before its last call (`try! A().b()` is `(try! A()).b()`), or a prefix
-/// operator, which binds to the leftmost operand (`!isReady()` is
-/// `(!isReady)()`). An implicit member's leading `.` (`.success(x)`) is part
+/// the same — `try`/`await`/`unsafe` or a prefix operator, which can bind to
+/// the part before a call (`!xs.contains { … }` is `(!xs.contains) { … }`,
+/// `try xs[i].run()` is `(try xs[i]).run()`). An implicit member's leading `.` (`.success(x)`) is part
 /// of the name.
 fn is_call_wrapper(node: Node, src: &str) -> bool {
     match node.kind() {
@@ -171,7 +171,9 @@ fn peel_call_wrappers<'t>(node: Node<'t>, src: &str) -> Node<'t> {
 /// swiftUnwrappedText: a receiver's text from its innermost wrapped operand
 /// on — the wrappers sit on the chain's left edge, so `!Settings.Defaults`
 /// reads `Settings.Defaults` and `try! Foo.make().bar` reads `Foo.make().bar`.
-fn unwrapped_text<'s>(node: Node, src: &'s str) -> &'s str {
+/// So do a type's arguments at the head of the chain, a `user_type`:
+/// `Room<Int>.Box` reads `Room.Box`.
+fn unwrapped_text<'s>(node: Node, src: &'s str) -> Cow<'s, str> {
     let mut start = node.start_byte();
     let mut cur = Some(node);
     while let Some(n) = cur {
@@ -182,11 +184,23 @@ fn unwrapped_text<'s>(node: Node, src: &'s str) -> &'s str {
             }
         } else if matches!(n.kind(), "navigation_expression" | "call_expression") {
             cur = n.named_child(0);
+        } else if n.kind() == "user_type" {
+            return Cow::Owned(type_segments(n, src).join(".") + &src[n.end_byte()..node.end_byte()]);
         } else {
             break;
         }
     }
-    &src[start..node.end_byte()]
+    Cow::Borrowed(&src[start..node.end_byte()])
+}
+
+/// swiftTypeSegments: the names of a type's path, without their type
+/// arguments: `Room.Box<Int>` gives `Room`, `Box`.
+fn type_segments<'s>(node: Node, src: &'s str) -> Vec<&'s str> {
+    (0..node.named_child_count())
+        .filter_map(|i| node.named_child(i))
+        .filter(|c| c.kind() == "type_identifier")
+        .map(|c| &src[c.byte_range()])
+        .collect()
 }
 
 struct Scope {
@@ -1110,9 +1124,9 @@ impl<'t> Walker<'t> {
             .child_by_field_name("function")
             .or_else(|| node.named_child(0));
         let Some(func) = func else { return };
-        // `-(a + b)`: an operator token applied to a parenthesized value leaves
-        // the call with no callee node, only its arguments (tree-sitter.ts).
-        // `!(x)` keeps its `bang` callee: a project may declare `prefix func !`.
+        // `-(a + b)`: an operator token applied to a parenthesized value left
+        // the call with no callee node, only its arguments, until
+        // tree-sitter-swift 0.7.6 (tree-sitter.ts).
         if func.kind() == "call_suffix" {
             return;
         }
@@ -1177,7 +1191,7 @@ impl<'t> Walker<'t> {
                     let written = inner.map(|n| unwrapped_text(n, self.src)).unwrap_or_default();
                     let inner_callee = match inner {
                         Some(n) if is_deep_chain(n, self.src) => strip_js_ws(&chain_text(n, self.src)),
-                        _ => strip_js_ws(written),
+                        _ => strip_js_ws(&written),
                     };
                     let reencode = written
                         .as_bytes()
@@ -1191,13 +1205,17 @@ impl<'t> Walker<'t> {
                     };
                 } else if let Some(path) = receiver
                     .filter(|r| r.kind() == "navigation_expression")
-                    .map(|r| strip_js_ws(unwrapped_text(r, self.src)))
+                    .map(|r| strip_js_ws(&unwrapped_text(r, self.src)))
                     .filter(|p| is_type_path(p))
                 {
                     // A type path, `API.PackageController.GetRoute.query(on:)`:
                     // keep it for the resolver (tree-sitter.ts SWIFT_TYPE_PATH_RECEIVER),
                     // without a prefix operator on its head (`!Settings.Defaults.isOn()`).
                     callee_name = format!("{path}.{method_name}");
+                } else if let Some(r) = receiver.filter(|r| r.kind() == "user_type") {
+                    // A type written with its arguments, `Box<Int>.run()`: the
+                    // type's path without them, `Box.run` (tree-sitter.ts).
+                    callee_name = format!("{}.{method_name}", type_segments(r, self.src).join("."));
                 } else {
                     // self_expression / super_expression / instance nav /
                     // postfix / multi_line_string_literal → bare method name.
@@ -1259,6 +1277,11 @@ impl<'t> Walker<'t> {
             let text = self.text(recv);
             if capitalized_re().is_match(text) {
                 self.push_ref_at(owner, &text.to_string(), edge_kind_index("references").unwrap(), recv);
+            }
+        } else if recv.kind() == "user_type" {
+            // `Box<Int>.shared` reads the type `Box.shared` reads.
+            if let Some(text) = type_segments(recv, self.src).first().filter(|t| capitalized_re().is_match(t)) {
+                self.push_ref_at(owner, text, edge_kind_index("references").unwrap(), recv);
             }
         }
     }

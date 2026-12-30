@@ -797,14 +797,14 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // tarball. Replaces the ^0.22 tree-sitter-wasms build (ABI 14 → 15). NOT
   // graph-neutral — the classified delta list lives in the php checklist doc.
   'php',
-  // R7b (Swift kernel port prep): tree-sitter-swift crate tarball, 0.7.4
-  // since #3212 (0.7.3 read the body of `if try await f() {` as a trailing
-  // closure). Built from the CRATE TARBALL's src/ (NOT a tag sha-match:
+  // R7b (Swift kernel port prep): tree-sitter-swift crate tarball, 0.7.6
+  // (0.7.4 read `n + size()` as a call of `n + size`, and `()` as a syntax
+  // error). Built from the CRATE TARBALL's src/ (NOT a tag sha-match:
   // alex-pinkus keeps generated files off main), and the kernel compiles the
   // same tarball's src/ (codegraph-kernel/grammars/swift) — table identity by
   // construction. Both builds apply docs/grammars/tree-sitter-swift.patch
-  // for allocation failures, compiler directives, raw string delimiters and
-  // nested interpolation, and CRLF in string escapes and multiline regexes.
+  // for CRLF in string escapes and multiline regexes, raw strings nested in
+  // an interpolation, and where a regex literal on one line ends.
   // See docs/grammars/tree-sitter-swift.md for the sources and build steps.
   'swift',
   // fwcd/tree-sitter-kotlin main@d6af96d2e23e (untagged; 0.3.8, the newest

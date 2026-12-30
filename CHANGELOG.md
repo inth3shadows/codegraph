@@ -210,6 +210,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Looking up a function again right after an edit no longer shows another function’s code under its name.
 - Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
 - In Python, a class whose base is a name the file assigns or a function takes as a parameter (`Base = declarative_base()`, `def build(Base):`) is no longer shown as extending an unrelated class of that name in another file; re-index such projects to pick it up. (#3917)
+- In Swift, a call on the right of an operator, like `n + size()` or `total - item.cost()`, now links to what it calls, a call on a type with its arguments, like `Box<Int>.make()`, links to that type's member, and `()` used as a value, like `.success(())`, no longer counts as a syntax error, so callers and impact are more complete; re-index Swift projects to pick it up.
 
 ## [1.6.7] - 2026-11-30
 

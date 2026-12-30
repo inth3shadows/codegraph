@@ -161,32 +161,33 @@ fn main() {
     println!("cargo:rerun-if-changed=grammars/dart");
 
     // Swift grammar — vendored C (fifth vendored-grammar-C language): the
-    // crates.io tree-sitter-swift 0.7.4 tarball's src/ (#3212), the same
-    // sources the vendored wasm is built from (swift checklist §Grammar prep),
-    // with docs/grammars/tree-sitter-swift.patch applied. To scanner.c: its
-    // out-of-memory report uses stdio, which a wasm parser lacks, and it
-    // carries upstream's 0c5444e4 (in no release yet): a directive word at
-    // the end of the input or before a NUL made the scanner read past the end
-    // of the word's string; both are built from one scanner. And to two rules
-    // of grammar.json, from which parser.c is generated: a backslash before a
-    // carriage return is an escape, as one before a line feed is, and a regex
-    // literal over several lines may open before one too. (0.7.4 also carries
-    // the `1ULL << FAKE_TRY_BANG` fix the previous patch added for MSVC's
-    // `try!`.)
-    //   parser.c  1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08
-    //   parser.c  88317a165007d85b979fa6856ca10696872fc6a9b891b894c5adc01ac8d64f4f (generated from the patched grammar.json)
-    //   scanner.c b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1
-    //   scanner.c c4f30429af024fbb1f5641bf98c1dfcf1857f390a9699634e4d4baba80c222c5 (patched)
+    // crates.io tree-sitter-swift 0.7.6 tarball's src/, the same sources the
+    // vendored wasm is built from (swift checklist §Grammar prep), with
+    // docs/grammars/tree-sitter-swift.patch applied. To three rules of
+    // grammar.json, from which parser.c is generated: a backslash before a
+    // carriage return is an escape, as one before a line feed is, a regex
+    // literal over several lines may open before one too, and a regex literal
+    // on one line ends at its first unescaped `/#`. And to scanner.c: it keeps
+    // a count of `#` for each raw string that is suspended at an
+    // interpolation, and reads a one-line regex literal with two or more `#`.
+    // scanner.c is compiled through cg_swift_scanner.c, which has the
+    // wide-character functions it calls answer from the wasm runtime's tables
+    // (grammars/cfml/cg_wctype.h, below), not from the platform's C library.
+    //   parser.c  2e29835536a1a466960a18296ae6051910b9aa2e4aec273971df4a3b39c6fd5e
+    //   parser.c  c2e9674a066dbc3e61421aa9b2f10895cc24635c9a12da1fe3695d7bb1b3356c (generated from the patched grammar.json)
+    //   scanner.c 4171bfc4d3054f095d57fc122692b2ffd2ece326422e5148572f735acfb3a810
+    //   scanner.c f739f9a5af94d0186a7d44c089264730ff49ddb8c852b1c7bc5171308265ec7c (patched)
     // Flags crib the tarball's own bindings/rust/build.rs (c11). parser.c is
-    // ~20 MB.
+    // ~36 MB.
     let mut swift = c_build();
     swift.std("c11");
     swift.include("grammars/swift");
     swift.file("grammars/swift/parser.c");
-    swift.file("grammars/swift/scanner.c");
+    swift.file("grammars/swift/cg_swift_scanner.c");
     swift.flag_if_supported("-Wno-unused-parameter");
     swift.flag_if_supported("-Wno-unused-but-set-variable");
     swift.flag_if_supported("-Wno-trigraphs");
+    swift.flag_if_supported("-Wno-unused-function"); // of cg_wctype.h
     swift.flag_if_supported("-utf-8"); // msvc
     swift.compile("tree-sitter-swift");
     println!("cargo:rerun-if-changed=grammars/swift");

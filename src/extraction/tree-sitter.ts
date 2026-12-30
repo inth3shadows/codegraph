@@ -643,11 +643,11 @@ function goBuiltinNamedType(call: SyntaxNode, source: string): string | null {
 }
 
 /**
- * Swift wrappers that leave a call's target the same. tree-sitter-swift binds
- * a prefix operator to the leftmost operand, so `!isReady()` parses as
- * `(!isReady)()` and `!store.contains(x)` as `(!store).contains(x)`; and
- * `try`/`await` (and Swift 6.2's `unsafe`) before a chain bind to the part
- * before its last call, so `try! A().b()` parses as `(try! A()).b()`. An
+ * Swift wrappers that leave a call's target the same. tree-sitter-swift can
+ * bind a prefix operator, `try`, `await` or Swift 6.2's `unsafe` to the part
+ * before a call instead of to the call: `!xs.contains { … }` parses as
+ * `(!xs.contains) { … }`, `try xs[i].run()` as `(try xs[i]).run()`. (Until
+ * 0.7.6 it did so for most calls: `!isReady()` was `(!isReady)()`.) An
  * implicit member's leading `.` (`.success(x)`) is part of the name, not a
  * wrapper. Mirrored in the kernel's swift.rs.
  */
@@ -741,7 +741,10 @@ function rustReceiverChain(node: SyntaxNode, source: string): string | null {
 /**
  * A Swift receiver's text from its innermost wrapped operand on: the wrappers
  * sit on the chain's left edge, so `!Settings.Defaults` reads
- * `Settings.Defaults` and `try! Foo.make().bar` reads `Foo.make().bar`.
+ * `Settings.Defaults` and `try! Foo.make().bar` reads `Foo.make().bar`. A
+ * type's arguments at the head of the chain go too: tree-sitter-swift 0.7.6
+ * gives that type as a `user_type`, and `Room<Int>.Box` names what `Room.Box`
+ * does. Mirrored in the kernel's unwrapped_text (swift.rs).
  */
 function swiftUnwrappedText(node: SyntaxNode, source: string): string {
   let start = node.startIndex;
@@ -752,11 +755,18 @@ function swiftUnwrappedText(node: SyntaxNode, source: string): string {
       if (cur) start = cur.startIndex;
     } else if (cur.type === 'navigation_expression' || cur.type === 'call_expression') {
       cur = cur.namedChild(0);
+    } else if (cur.type === 'user_type') {
+      return swiftTypeSegments(cur, source).join('.') + source.substring(cur.endIndex, node.endIndex);
     } else {
       break;
     }
   }
   return source.substring(start, node.endIndex);
+}
+
+/** The names of a Swift type's path, without their type arguments: `Room.Box<Int>` gives `Room`, `Box`. */
+function swiftTypeSegments(type: SyntaxNode, source: string): string[] {
+  return type.namedChildren.filter((c) => c.type === 'type_identifier').map((c) => getNodeText(c, source));
 }
 
 /**
@@ -7037,9 +7047,9 @@ export class TreeSitterExtractor {
 
       if (func && this.language === 'swift') {
         // `-(a + b)`: an operator token applied to a parenthesized value
-        // leaves the call with no callee node, only its arguments — which
-        // must not be read as a callee name. (`!(x)` keeps its `bang` callee:
-        // a project may declare a `prefix func !` for its own types.)
+        // left the call with no callee node, only its arguments — which
+        // must not be read as a callee name. (Until tree-sitter-swift 0.7.6,
+        // which reads it, and `!(x)`, as a prefix operator and its operand.)
         // Mirrored in the kernel's extract_call (swift.rs).
         if (func.type === 'call_suffix') return;
         func = peelSwiftCallWrappers(func, this.source);
@@ -7307,6 +7317,15 @@ export class TreeSitterExtractor {
               // (`!Settings.Defaults.isOn()`). Mirrored in the kernel's
               // extract_call (swift.rs).
               calleeName = `${swiftUnwrappedText(receiver, this.source).replace(/\s+/g, '')}.${methodName}`;
+            } else if (this.language === 'swift' && receiver && receiver.type === 'user_type') {
+              // Swift call on a type written with its arguments,
+              // `Box<Int>.run()`: tree-sitter-swift 0.7.6 gives the receiver as
+              // a type, not an expression. The type is what `Box.run()` names,
+              // so it is recorded the same way (`Room.Box<Int>.run()` as
+              // `Room.Box.run`): the bare `run` would go to whichever type's
+              // `run` came first. Mirrored in the kernel's extract_call
+              // (swift.rs).
+              calleeName = [...swiftTypeSegments(receiver, this.source), methodName].join('.');
             } else if (this.language === 'cfscript' && receiver && (constructed = cfmlConstructedComponent(receiver, this.source))) {
               // CFML call on the component the receiver constructs —
               // `createObject("component", "a.b.Batch").init()`, `new
@@ -7900,6 +7919,10 @@ export class TreeSitterExtractor {
       t === 'name' || t === 'scoped_type_identifier'
     ) {
       const text = getNodeText(recv, this.source);
+      if (/^[A-Z][A-Za-z0-9_]*$/.test(text)) this.pushStaticMemberRef(text, ownerId, recv);
+    } else if (this.language === 'swift' && t === 'user_type') {
+      // `Box<Int>.shared` reads the type `Box.shared` reads.
+      const text = swiftTypeSegments(recv, this.source)[0] ?? '';
       if (/^[A-Z][A-Za-z0-9_]*$/.test(text)) this.pushStaticMemberRef(text, ownerId, recv);
     }
   }

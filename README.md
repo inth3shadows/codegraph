@@ -162,6 +162,14 @@
 >   type `import("m").T` links that module's `T`, not a namesake. Re-index TypeScript projects after
 >   updating (upstream's grammar reads variance only, as #3520; see
 >   `docs/grammars/tree-sitter-typescript.md`).
+> - **Swift links calls on the right of an operator.** The bundled Swift grammar is
+>   [alex-pinkus/tree-sitter-swift](https://github.com/alex-pinkus/tree-sitter-swift) 0.7.6 with our
+>   patches, where upstream still has 0.7.4. `n + size()` and `Box<Int>.make()` now link, and `()` as
+>   a value, like `.success(())`, is no longer a syntax error. On 870 real files checked against
+>   Swift's own parser, missed calls drop from 570 to 129 and files with a parse error from 50 to 8.
+>   Two known costs: in JavaScriptKit, 346 calls that linked to `Int`'s method now link to a
+>   same-named one on `String`, and `docs/grammars/tree-sitter-swift.md` names a comment
+>   placement 0.7.6 misreads. Re-index Swift projects after updating (fork feature).
 > - **A JavaScript template takes a bare `\u` or `\x`.** ``String.raw`\usepackage{x}` `` in a `.js` or
 >   `.jsx` file parses as it does in TypeScript, so the tag is recorded as a call (fork fix for fork #23, PR #47; upstream #3807, PR #3808).
 > - **A TSX file with a broken JSX attribute no longer stalls indexing.** One such as `<a {{b:>c:d(e f)`

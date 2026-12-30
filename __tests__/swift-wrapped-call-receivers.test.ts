@@ -2,10 +2,11 @@
  * A Swift call keeps its name and receiver through a prefix operator, `try`
  * and `await`.
  *
- * tree-sitter-swift binds a prefix operator to the leftmost operand:
- * `!isReady()` parses as `(!isReady)()` and `!store.contains(id)` as
- * `(!store).contains(id)`. `try` and `await` before a chain bind to the part
- * before its last call: `try! Reader().read(s)` is `(try! Reader()).read(s)`.
+ * tree-sitter-swift bound a prefix operator to the leftmost operand until 0.7.6:
+ * `!isReady()` parsed as `(!isReady)()` and `!store.contains(id)` as
+ * `(!store).contains(id)`. `try` and `await` before a chain bound to the part
+ * before its last call: `try! Reader().read(s)` was `(try! Reader()).read(s)`.
+ * Before a trailing closure or after a subscript they still do.
  * The call came out named `!isReady`, which links nothing, or lost its
  * receiver and name-matched whichever `contains` came first. Every target
  * here has a namesake on another type, so a guess can't pass.

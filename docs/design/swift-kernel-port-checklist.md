@@ -49,14 +49,11 @@ at survey time: exactly 348) ride it (§Dedicated property branch).
 > `try!` on Windows (`docs/grammars/tree-sitter-swift.md`). The wasm below is
 > unchanged.
 >
-> **Later:** the grammar is now the 0.7.4 tarball (#3212), and the patch
-> carries four changes, all in the kernel's copy and in the wasm's: in the
-> scanner, the out-of-memory report without stdio, and upstream's unreleased
-> commit `0c5444e4`: a compiler directive's word ends at its terminator (a
-> directive at the end of the input, or a NUL right after `#endif`, made the
-> scanner read past the word's string); and in the grammar's rules, a backslash
+> **Later:** the grammar is now the 0.7.6 tarball (0.7.4 since #3212), and the
+> patch carries two changes, in the kernel's copy and in the wasm's: a backslash
 > before a carriage return is an escape, as one before a line feed is, and a
-> regex literal over several lines may open before one too. The
+> regex literal over several lines may open before one too. The two scanner
+> changes the 0.7.4 patch carried are in the release. The
 > hashes and the rebuild are in
 > `docs/grammars/tree-sitter-swift.md`; the ones below are 0.7.3's.
 
@@ -700,6 +697,8 @@ full observed matrix (every row probed via the built extractor):
 | `y!.forced()` | nav, target postfix_expression | fallthrough | `calls forced` |
 | `Foo.make().draw()` | nav, target call_expression | **#750 re-encode :4408-4442**: swift-gated; innerNav = receiver.namedChild(0) (`Foo.make` nav or bare identifier), text ws-stripped; `/^[A-Z]/` gate | `calls Foo.make().draw` + (recursion) `calls Foo.make` |
 | `foo.bar().baz()` | same | innerCallee `foo.bar` lowercase → reencode false | `calls baz` + `calls foo.bar` |
+| `Box<Int>.make(3).open()` / `Outer<Int>.Box.make(3)` | a chain that starts on a `user_type` | the head without its arguments (`swiftUnwrappedText` / `unwrapped_text`), then as any chain; a value read (`Box<Int>.shared`) references the type likewise | `calls Box.make().open` / `calls Outer.Box.make`, as without the arguments |
+| `Box<Int>.make()` | nav, target `user_type` (since tree-sitter-swift 0.7.6; two comparisons before) | the type's `type_identifier` children, joined with `.` | `calls Box.make`, as `Box.make()` gives (`Room.Box<Int>.make()` → `Room.Box.make`) |
 | `"lit".upper()` | nav, target line_string_literal | LITERAL_RECEIVER_TYPES :4397 (`line_string_literal` ∈ set :377) | **NOTHING** |
 | `"""…""".trimmed()` | nav, target multi_line_string_literal | **NOT in the literal set** | `calls trimmed` (bare) — PRESERVE |
 | `5.times()` / `[1,2].reduce(…)` | integer_literal / array_literal | literal set | NOTHING |
