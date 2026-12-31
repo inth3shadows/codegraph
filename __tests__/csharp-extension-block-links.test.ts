@@ -276,6 +276,12 @@ describe('a method that an `extension` block declares another of the same name b
     'an ordinary method, on a receiver of unknown type': [{
       'Use.cs': `${ORDER}public class Plain { public void Mix(int n) { } }\n${inClass(BLOCK)}${use('var q = Make(); q.Mix(3);')}`,
     }, ['13 Plain::Mix@3']],
+    'a receiver named after the block\'s class, with arguments its member does not take': [{
+      'Use.cs': ORDER + inClass(BLOCK, 'MarkTools') + inClass(CLASSIC) + use('var mark = Make(); mark.Mix();'),
+    }, ['16 E::Mix@12']],
+    'an ordinary method, on a receiver named after the block\'s class': [{
+      'Use.cs': `${ORDER}public class Plain { public void Mix() { } }\n${inClass(BLOCK, 'MarkTools')}${use('var mark = Make(); mark.Mix();')}`,
+    }, ['13 Plain::Mix@3']],
   };
 
   it.each(Object.keys(CASES))('is what a call links to, as before: %s', async (title) => {

@@ -42,8 +42,8 @@ failed review again and again.
    words.
 3. If that tree has no error, and declares no `union`, it is the file's tree, and `newerCsharp` is set on the extractor.
    Everything the extractor does differently for 0.25.2 asks for that flag.
-4. If not, or if 0.25.2 was not asked or ran out of time, the tree is freed and 0.23.5 parses the same text with the full budget. The flag is not
-   set, so the result is exactly what 0.23.5 alone gives.
+4. If not, or if 0.25.2 was not asked or ran out of time, the tree is freed and 0.23.5 parses the same text with the full
+   budget. The flag is not set, so the result is exactly what 0.23.5 alone gives.
 
 The choice depends on the file's text and nothing else, but for the time limit. A class without its `{` is what needs the
 limit: 0.25.2 takes time out of proportion to its size there (2.4 s for 4,000 methods).
@@ -72,9 +72,15 @@ A file it hands back (one with an error and a character outside ASCII) is then r
 ## Known limits
 
 - A call of a member an `extension` block declares (`order.Ship(3)` for `extension(Order x) { void Ship(int n) … }`) is not
-  linked by the receiver's type. It links where no other method has the name, where the receiver is named after the block's
-  class, or, for a bare name, inside a block. Elsewhere the call stays the other method's, as if the block were not there
-  (`withoutCsharpBlockMembers` in `src/resolution/name-matcher.ts`), even when its arguments fit the block's member.
+  linked by the receiver's type. It links where no other method in the project has the name. Where another has, it links only
+  - through the block's class (`OrderTools.Ship(order, 3)`), or by its bare name in that class, when the class has no other
+    method of the name;
+  - by its bare name inside a block;
+  - on a receiver whose name shares a word with the block's class (`order` and `OrderTools`), when that class has no other
+    method of the name, the member takes the arguments, and no classic extension method for the receiver's type does.
+
+  Every other call stays the other method's, as if the block were not there (`withoutCsharpBlockMembers` in
+  `src/resolution/name-matcher.ts`), even when its arguments fit the block's member.
 - A directive after a no-break space, an ideographic space or a form feed is not blanked, and 0.25.2 then reads the file
   without an error and skips the `#else` branch; none of 7,062 real files has one.
 - `Repo.Query<(int Id, string N)>(s)`, `Repo.Get<T>(c)!(3)` and `Repo.Load<T>(s)!["a"]` no longer make a reference to the

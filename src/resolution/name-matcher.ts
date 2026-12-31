@@ -33411,15 +33411,16 @@ function matchMethodCallOn(
     const pythonChain = ref.language === 'python' && objectOrClass!.includes('.');
 
     // A member of a C# `extension` block, only for a receiver named after its
-    // class, and only where that class has no other method of the name:
-    // aspnet-api-versioning's `annotation.IsVisible(…)` is
-    // `IAnnotationExtensions`', not another class's private one.
+    // class, only where that class has no other method of the name, and only
+    // for arguments it takes: aspnet-api-versioning's `annotation.IsVisible(…)`
+    // is `IAnnotationExtensions`', not another class's private one.
     if (ref.language === 'csharp') {
       const others = withoutCsharpBlockMembers(targetMethods, context);
       if (others !== targetMethods) {
         const beside = new Set(others.map((m) => m.qualifiedName));
         const kept = new Set(others);
-        targetMethods = targetMethods.filter((m) => kept.has(m) || (!beside.has(m.qualifiedName) && sharesReceiverWord(objectOrClass!, m)));
+        targetMethods = targetMethods.filter((m) => kept.has(m) ||
+          (!beside.has(m.qualifiedName) && sharesReceiverWord(objectOrClass!, m) && csharpCallFits(m, ref, context)));
       }
     }
 
@@ -34142,6 +34143,14 @@ function csharpArgumentsFit(params: CsharpParameter[], args: string[]): boolean 
     if (written === 'in') return passing === 'in' || passing === 'ref readonly';
     return passing !== 'out' && passing !== 'ref';
   });
+}
+
+/** Whether the arguments at a C# call site can bind to `method`'s own parameters; false for what is no call or can't be read. */
+function csharpCallFits(method: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const list = cppParenListAfter(ref.filePath, ref.line, Math.max(0, ref.column), method.name, context);
+  const params = csharpParameters(method, context);
+  return list !== null && params !== null &&
+    csharpArgumentsFit(params, list.trim() === '' ? [] : splitCppTopLevel(cppWithoutComments(list)));
 }
 
 /**
