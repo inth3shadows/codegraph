@@ -124,7 +124,8 @@ difference is found in the function that makes it.
 not a document) the route hands the kernel the source as written and does not call the TypeScript
 hook; for any other language, and for a binary with no list, it hoists as before
 (`preParsedSource`). `CODEGRAPH_KERNEL=0` and `CODEGRAPH_KERNEL_LANGS` behave as before
-(`kernelAppliesPreParse` is false under the kill switch).
+(`kernelAppliesPreParse` is false under the kill switch). C# and Razor take the route only when
+`CODEGRAPH_KERNEL_LANGS` names them (since 2026-12-31).
 
 The one-slot defer memo holds the hoisted text when there is one, and none when the kernel applied
 the hook: `kernelDeferred` answers "already deferred" (the kernel is never asked twice for a file,

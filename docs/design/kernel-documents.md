@@ -69,7 +69,8 @@ On the TypeScript side (`src/extraction/kernel/index.ts`):
   (deferral, timeout) hold the kind, so a document that deferred never answers its own part.
 - A document is routed by its **language**, like any file: `svelte` and `vue` are in `DEFAULT_ROUTED`, can be
   named in `CODEGRAPH_KERNEL_LANGS`, and `CODEGRAPH_KERNEL=0` turns it off with everything else. A
-  Delphi form goes where `pascal` goes.
+  Delphi form goes where `pascal` goes. `razor` left `DEFAULT_ROUTED` on 2026-12-31 with `csharp`,
+  whose code its blocks hold: the kernel reads a view only when `CODEGRAPH_KERNEL_LANGS` names it.
 - A document is read from its text as written: the language's `preParse` hook is never applied to
   it (Pascal's would be, to a form, and the form's extractor reads the text it is given).
 - With a binary that does not read a document's kind, the kernel steps aside for the file on both
@@ -126,8 +127,8 @@ only under the guards (the arena budget, pinned by a test with a form whose name
 it).
 
 For Razor (`.cshtml` views, `.razor` Blazor components) the kind and the language are both
-`razor` (`razor → razor` in `DOCUMENT_KINDS`, `razor` in `DEFAULT_ROUTED`, its parts read with
-C#, JavaScript and TypeScript). The classes read the same, with four things of its own:
+`razor` (`razor → razor` in `DOCUMENT_KINDS`, not in `DEFAULT_ROUTED`: only by name, its parts read
+with C#, JavaScript and TypeScript). The classes read the same, with four things of its own:
 
 - C#'s `preParse` hook (`blankCsharpPreprocessorDirectives`) is applied by the kernel
   (`preparse/csharp.rs`, first ported in `parts.rs` for Razor): a C# part is read from the text the

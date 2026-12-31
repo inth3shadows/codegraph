@@ -140,6 +140,12 @@ function kernelCalls<T>(fn: () => T): { value: T; calls: number } {
   }
 }
 
+/** C# goes to the kernel only by name (kernel/index.ts), so its cases name it; any other language takes the default route. */
+function routeFor(language: Language): void {
+  if (language === 'csharp') process.env.CODEGRAPH_KERNEL_LANGS = language;
+  else delete process.env.CODEGRAPH_KERNEL_LANGS;
+}
+
 function reference(file: string, text: string, language: Language): ExtractionResult {
   process.env.CODEGRAPH_KERNEL = '0';
   try {
@@ -171,7 +177,10 @@ describe.skipIf(!kernelBuilt)('a text that is not well-formed UTF-16 is the refe
   });
 
   it('every case is routed to the kernel', () => {
-    for (const { language } of CASES) expect(kernelRoutes(language), language).toBe(true);
+    for (const { language } of CASES) {
+      routeFor(language);
+      expect(kernelRoutes(language), language).toBe(true);
+    }
   });
 
   it.each([...ILL_FORMED, ['a whole pair', WHOLE_PAIR] as const])('passes a path containing %s losslessly', (what, units) => {
@@ -202,6 +211,8 @@ describe.skipIf(!kernelBuilt)('a text that is not well-formed UTF-16 is the refe
 
   for (const { language, file, text: template } of CASES) {
     describe(language, () => {
+      beforeEach(() => routeFor(language));
+
       for (const [what, units] of ILL_FORMED) {
         it(`${what}: the kernel is not asked, and the result is the reference's`, () => {
           // A path of its own per case, so no memo slot of another case can answer.

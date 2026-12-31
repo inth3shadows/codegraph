@@ -4,7 +4,11 @@
 all gates passed (parity sweeps 0-diff on serilog 211/216 / Newtonsoft.Json
 914/945 / jellyfin 2104/2105 — every deferral matching §arch-6's predictions;
 full-init dump gates byte-identical ×3; kernel-csharp-parity suite + grammar
-row; suite ×2 under CODEGRAPH_KERNEL_EXPECT=1; DEFAULT_ROUTED += csharp). This
+row; suite ×2 under CODEGRAPH_KERNEL_EXPECT=1; DEFAULT_ROUTED += csharp).
+**Not routed by default since 2026-12-31:** the walker is unchanged and at
+parity, but C# goes to it only when `CODEGRAPH_KERNEL_LANGS` names it (or is
+`all`), because the TypeScript extractor chooses the grammar a C# file is read
+with and the kernel has 0.23.5 alone (`src/extraction/kernel/index.ts`). This
 doc remains the quirk reference for the walker. Survey basis: every
 TS-side branch a `.cs` file exercises, with file:line anchors as of **`f1ca991`**
 (HEAD at survey time, clean main). Every grammar-shape claim below was **probed
@@ -863,8 +867,8 @@ AspNetCore refs / Program.cs / Startup.cs / controller-source scan.
   1342 `C# Extraction`, 2548 `C# imports`, 8924 `C# records`) and
   `__tests__/resolution.test.ts` — full suite green ×2 with
   `CODEGRAPH_KERNEL_EXPECT=1`.
-- **`DEFAULT_ROUTED += csharp`** (src/extraction/kernel/index.ts:37) only
-  after ALL of the above; changelog rides the existing kernel entry.
+- **`DEFAULT_ROUTED += csharp`** (src/extraction/kernel/index.ts:37; taken out
+  again 2026-12-31, see Status) only after ALL of the above; changelog rides the existing kernel entry.
 - Post-route perf sanity: §arch-2 — measure library repos (serilog/
   Newtonsoft.Json) for the raw-buffer win; ASP.NET repos take the decoded
   path by design.

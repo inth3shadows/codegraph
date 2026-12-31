@@ -79,15 +79,18 @@ public class Consumer
 `,
 };
 
-describe.each(['default', 'wasm'])('C# extension methods match the receiver by the `this` type (%s)', (backend) => {
+describe.each(['kernel', 'wasm'])('C# extension methods match the receiver by the `this` type (%s)', (backend) => {
   let root = '';
   let cg: CodeGraph | undefined;
   let kernel: string | undefined;
+  let langs: string | undefined;
 
   beforeAll(async () => {
     kernel = process.env.CODEGRAPH_KERNEL;
+    langs = process.env.CODEGRAPH_KERNEL_LANGS;
     if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
     else delete process.env.CODEGRAPH_KERNEL;
+    process.env.CODEGRAPH_KERNEL_LANGS = 'csharp'; // the kernel reads C# only by name
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cs-ext-'));
     for (const [rel, content] of Object.entries(FILES)) {
       fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
@@ -101,6 +104,8 @@ describe.each(['default', 'wasm'])('C# extension methods match the receiver by t
     if (root) fs.rmSync(root, { recursive: true, force: true });
     if (kernel === undefined) delete process.env.CODEGRAPH_KERNEL;
     else process.env.CODEGRAPH_KERNEL = kernel;
+    if (langs === undefined) delete process.env.CODEGRAPH_KERNEL_LANGS;
+    else process.env.CODEGRAPH_KERNEL_LANGS = langs;
   });
 
   /** `<line> <owner>::<method>` for every call the Consumer method `name` makes. */
