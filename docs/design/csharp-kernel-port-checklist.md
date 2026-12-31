@@ -8,7 +8,8 @@ row; suite ×2 under CODEGRAPH_KERNEL_EXPECT=1; DEFAULT_ROUTED += csharp).
 **Not routed by default since 2026-12-31:** the walker is unchanged and at
 parity, but C# goes to it only when `CODEGRAPH_KERNEL_LANGS` names it (or is
 `all`), because the TypeScript extractor chooses the grammar a C# file is read
-with and the kernel has 0.23.5 alone (`src/extraction/kernel/index.ts`). This
+with and the kernel has 0.23.5 alone (`docs/grammars/tree-sitter-c-sharp.md`).
+Its parity tests set `CODEGRAPH_CSHARP_GRAMMAR=0.23.5`. This
 doc remains the quirk reference for the walker. Survey basis: every
 TS-side branch a `.cs` file exercises, with file:line anchors as of **`f1ca991`**
 (HEAD at survey time, clean main). Every grammar-shape claim below was **probed

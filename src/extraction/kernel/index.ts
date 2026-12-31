@@ -15,7 +15,8 @@
  *
  * C# and Razor are NOT default-routed (2026-12-31), though the kernel reads
  * both: which grammar a C# file is read with is the TypeScript extractor's
- * choice, and the kernel has one, 0.23.5. Its walker is at parity with the
+ * choice (docs/grammars/tree-sitter-c-sharp.md), and the kernel has one,
+ * 0.23.5. Its walker is at parity with the
  * extractor on that grammar: C# swept 0-diff on serilog/Newtonsoft.Json/
  * jellyfin (3,229 files, 2026-07-20) with full-init dump-diffs byte-identical
  * ×3, files with parse errors included where their text is all ASCII

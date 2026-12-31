@@ -170,6 +170,14 @@
 >   Two known costs: in JavaScriptKit, 346 calls that linked to `Int`'s method now link to a
 >   same-named one on `String`, and `docs/grammars/tree-sitter-swift.md` names a comment
 >   placement 0.7.6 misreads. Re-index Swift projects after updating (fork feature).
+> - **C# reads today's syntax.** A C# file, or a C# block in a Razor view, is read with
+>   [tree-sitter-c-sharp](https://github.com/tree-sitter/tree-sitter-c-sharp) 0.25.2 wherever that
+>   reads it without an error, where upstream has 0.23.5. Members of `extension` blocks are now indexed,
+>   and a `?.` call after an operator (`name ?? item?.GetName()`) links. The other files, about 1 in 70 in
+>   our sample and mostly ones with `#if … #else` inside a statement, are read exactly as before. The
+>   native engine has 0.23.5 alone, so C# and Razor go through the TypeScript engine and take longer to
+>   index than upstream. `CODEGRAPH_CSHARP_GRAMMAR=0.23.5` goes back. Re-index C# projects after updating (fork
+>   feature, see `docs/grammars/tree-sitter-c-sharp.md`).
 > - **A JavaScript template takes a bare `\u` or `\x`.** ``String.raw`\usepackage{x}` `` in a `.js` or
 >   `.jsx` file parses as it does in TypeScript, so the tag is recorded as a call (fork fix for fork #23, PR #47; upstream #3807, PR #3808).
 > - **A TSX file with a broken JSX attribute no longer stalls indexing.** One such as `<a {{b:>c:d(e f)`

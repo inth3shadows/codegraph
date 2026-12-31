@@ -70,6 +70,9 @@ const valuesCalls = (r: ExtractionResult): string[] => calls(r).filter((name) =>
 const size = (names: string[]): number => names.reduce((sum, name) => sum + name.length, 0);
 
 const saved = { kernel: process.env.CODEGRAPH_KERNEL, langs: process.env.CODEGRAPH_KERNEL_LANGS };
+// The kernel has C# grammar 0.23.5 alone, so that is what TypeScript reads C# with here
+// (docs/grammars/tree-sitter-c-sharp.md); csharp-two-grammars.test.ts has the default.
+process.env.CODEGRAPH_CSHARP_GRAMMAR = '0.23.5';
 const restore = (name: string, value: string | undefined): void => {
   if (value === undefined) delete process.env[name];
   else process.env[name] = value;

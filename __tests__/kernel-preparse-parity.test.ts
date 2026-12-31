@@ -202,6 +202,9 @@ const VARIANTS: Array<[string, (t: string) => string]> = [
 ];
 
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS', 'CODEGRAPH_PARSE_TIMEOUT_MS'] as const;
+// The kernel has C# grammar 0.23.5 alone, so that is what TypeScript reads C# with here
+// (docs/grammars/tree-sitter-c-sharp.md); csharp-two-grammars.test.ts has the default.
+process.env.CODEGRAPH_CSHARP_GRAMMAR = '0.23.5';
 let savedEnv: Record<string, string | undefined> = {};
 
 /** The reference: the engine with the kill switch on. */

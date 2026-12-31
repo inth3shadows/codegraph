@@ -462,6 +462,9 @@ const { blankRazorComments } = await import(pathToFileURL(dist('extraction/razor
 await initGrammars();
 // `cfml`: the tag-based CFML grammar the CFML extractor walks itself (not a
 // kernel language), so a tag-based file's parts reach the kernel at all.
+// The kernel has C# grammar 0.23.5 alone; compare it with the same grammar's
+// result, not with the newer one the TypeScript extractor uses by default.
+process.env.CODEGRAPH_CSHARP_GRAMMAR = '0.23.5';
 await loadGrammarsForLanguages([...KERNEL_LANGS, 'cfml', ...DOC_EXTS.values()]);
 
 /**

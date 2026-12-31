@@ -1,0 +1,145 @@
+{
+ "3F/DllExport@cf6666ea3e911ecff6204dbc00b844c0e981c4ed": [
+  "src/DllExport/MetaFx/DllExportAttribute.cs"
+ ],
+ "App-vNext/Polly@63b0c8b820679e060cfa7414ad91a85805643cb9": [
+  "src/Polly/Utilities/KeyHelper.cs"
+ ],
+ "AutoMapper/AutoMapper@6fb123e235695267d63355a5871773c206db200b": [
+  "src/AutoMapper/Configuration/MemberConfigurationExpression.cs"
+ ],
+ "DapperLib/Dapper@a0407f36ec3feaeee5619b8aab4db7407646618e": [
+  "Dapper/SqlMapper.cs"
+ ],
+ "ForNeVeR/xaml-math@f92a77318544a2b35fc2e06f8f04f059dad1f4a5": [
+  "api/WpfMath.net462.verified.cs",
+  "api/WpfMath.net8.0.verified.cs",
+  "api/XamlMath.Shared.net462.verified.cs",
+  "api/XamlMath.Shared.net8.0.verified.cs",
+  "api/XamlMath.Shared.netstandard2.0.verified.cs"
+ ],
+ "HavenDV/H.Pipes@e243fee5af58e7c4e95382ef9f8cb47127086c8f": [
+  "src/libs/H.Pipes.AccessControl/Utilities/ProcessUtilities.cs"
+ ],
+ "JKorf/CryptoExchange.Net@73e9de9b1402ad155e6295b187bb8f8e721ccb73": [
+  "CryptoExchange.Net/Converters/SystemTextJson/CommaSplitEnumConverter.cs",
+  "CryptoExchange.Net/Objects/Options/RestExchangeOptions.cs"
+ ],
+ "JamesNK/Newtonsoft.Json@52fa3aef1f2cadcd3a3f874251eddc98d3efbbaa": [
+  "Src/Newtonsoft.Json.Tests/Serialization/SerializationErrorHandlingTests.cs",
+  "Src/Newtonsoft.Json.Tests/TestFixtureBase.cs",
+  "Src/Newtonsoft.Json/JsonReader.cs"
+ ],
+ "Pathoschild/FluentHttpClient@82e9fab5df73ae0d3a685ec1a54822973615edb6": [
+  "Tests/Client/RequestTests.cs"
+ ],
+ "SharpAdb/AdvancedSharpAdbClient@7cd58f3d6aca5bc50ff2ed62bc326bfb3d265746": [
+  "AdvancedSharpAdbClient/AdbCommandLineClient.Async.cs",
+  "AdvancedSharpAdbClient/AdbCommandLineClient.cs",
+  "AdvancedSharpAdbClient/DeviceMonitor.cs",
+  "AdvancedSharpAdbClient/Polyfills/Extensions/OperatingSystemExtensions.cs",
+  "AdvancedSharpAdbClient/Polyfills/Extensions/TaskExExtensions.cs",
+  "AdvancedSharpAdbClient/SyncService.Async.cs",
+  "AdvancedSharpAdbClient/SyncService.cs"
+ ],
+ "SimonCropp/Polyfill@849838f9dfd9d317438c5f9aafabb01657b0b6f2": [
+  "src/Polyfill/ArgumentExceptions/ArgumentOutOfRangeExceptionPolyfill.cs",
+  "src/Polyfill/ConvertPolyfill.cs",
+  "src/Polyfill/Ensure/Ensure_NotNegative.cs",
+  "src/Polyfill/Ensure/Ensure_NotNegativeOrZero.cs",
+  "src/Polyfill/Ensure/Ensure_NotZero.cs",
+  "src/Polyfill/IPEndPointPolyfill.cs",
+  "src/Polyfill/Numbers/BytePolyfill.cs",
+  "src/Polyfill/Numbers/ComplexPolyfill.cs",
+  "src/Polyfill/Numbers/Int32Polyfill.cs"
+ ],
+ "Taritsyn/WebMarkupMin@584445cb6c347eb663e645377c726986bbb968a5": [
+  "src/WebMarkupMin.AspNetCoreLatest/Internal/WebMarkupMinServicesHelper.cs",
+  "src/WebMarkupMin.AspNetCoreLatest/WebMarkupMinBuilderExtensions.cs",
+  "src/WebMarkupMin.AspNetCoreLatest/WebMarkupMinServiceCollectionExtensions.cs"
+ ],
+ "TylerBrinkley/Enums.NET@d78084c58ca279d90465343186facdf293971b41": [
+  "Src/Enums.NET/EnumCache.cs"
+ ],
+ "UiPath/CoreWF@bc3fc2f1882c5a6625eaba821499882e50050461": [
+  "src/System.Xaml/ms/Internal/CriticalExceptions.cs",
+  "src/Test/System.Xaml.TestCases/System.Xaml.Schema/XamlTypeNameTest.cs"
+ ],
+ "belav/csharpier@f228d9aa27133c898af0c834b519d8d8aabc5ba9": [
+  "Src/CSharpier.Benchmarks/CodeSamples/Code.cs"
+ ],
+ "dadhi/FastExpressionCompiler@da14580f10fd19ae2361a8e91cfad4b2dfec182a": [
+  "src/FastExpressionCompiler/FastExpressionCompiler.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue127_Switch_is_supported.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue146_bool_par_error.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue147_int_try_parse.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue150_New_AttemptToReadProtectedMemory.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue159_NumericConversions.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue174_NullReferenceInSetter.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue179_Add_something_like_LambdaExpression_CompileToMethod.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue181_TryEmitIncDecAssign_InvalidCastException.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue190_Inc_Dec_Assign_Parent_Block_Var.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue197_Operation_could_destabilize_the_runtime.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue204_Operation_could_destabilize_the_runtime__AutoMapper.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue209_AutoMapper_Operation_could_destabilize_the_runtime.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue215_Assign_to_member_test.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue222_Make_AutoMapper_FEC_branch_to_pass_all_the_tests.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue237_Trying_to_implement_For_Foreach_loop_but_getting_an_InvalidProgramException_thrown.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue243_Pass_Parameter_By_Ref_is_supported.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue251_Bad_code_gen_for_byRef_parameters.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue281_Index_Out_of_Range.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue284_Invalid_Program_after_Coalesce.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue293_Recursive_Methods.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue300_Bad_label_content_in_ILGenerator_in_the_Mapster_benchmark_with_FEC_V3.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue302_Error_compiling_expression_with_array_access.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue305_CompileFast_generates_incorrect_code_with_arrays_and_printing.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue307_Switch_with_fall_through_throws_InvalidProgramException.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue308_Wrong_delegate_type_returned_with_closure.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue309_InvalidProgramException_with_MakeBinary_liftToNull_true.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue310_InvalidProgramException_ignored_nullable.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue314_LiftToNull_ToExpressionString.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue316_in_parameter.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue320_Bad_label_content_in_ILGenerator_when_creating_through_DynamicModule.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue321_Call_with_out_parameter_to_field_type_that_is_not_value_type_fails.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue333_AccessViolationException_and_other_suspicious_behavior_on_invoking_result_of_CompileFast.cs",
+  "test/FastExpressionCompiler.IssueTests/Issue476_System_ExecutionEngineException_with_nullables_on_repeated_calls_to_ConcurrentDictionary.cs",
+  "test/FastExpressionCompiler.IssueTests/Nested_lambdas_assigned_to_vars.cs",
+  "test/FastExpressionCompiler.UnitTests/AssignTests.cs",
+  "test/FastExpressionCompiler.UnitTests/ClosureConstantTests.cs",
+  "test/FastExpressionCompiler.UnitTests/CoalesceTests.cs",
+  "test/FastExpressionCompiler.UnitTests/DefaultTests.cs",
+  "test/FastExpressionCompiler.UnitTests/GotoTests.cs",
+  "test/FastExpressionCompiler.UnitTests/ListInitTests.cs",
+  "test/FastExpressionCompiler.UnitTests/LoopTests.cs",
+  "test/FastExpressionCompiler.UnitTests/NestedBindingNullReceiversTests.cs",
+  "test/FastExpressionCompiler.UnitTests/NestedBindingSpillsTests.cs",
+  "test/FastExpressionCompiler.UnitTests/NestedLambdaTests.cs",
+  "test/FastExpressionCompiler.UnitTests/ToCSharpStringTests.cs",
+  "test/FastExpressionCompiler.UnitTests/TryCatchTests.cs",
+  "test/FastExpressionCompiler.UnitTests/TypeBinaryExpressionTests.cs",
+  "test/FastExpressionCompiler.UnitTests/ValuePropertyBindingValidationTests.cs"
+ ],
+ "dotnet/aspnet-api-versioning@1a22bb4281c03d44f387169eefa46765a6219118": [
+  "src/Common/test/Common.Acceptance.Tests/HttpContentExtensions.cs"
+ ],
+ "kekekeks/XamlX@f28a1415b91e1161e78f3caeee4705ba38e4f730": [
+  "src/XamlX/IL/SreTypeSystem.cs"
+ ],
+ "marcominerva/SimpleAuthentication@24361b8dccab9534d9a332a7ee7f27a2a6d9bf51": [
+  "src/SimpleAuthentication/OpenApi/AuthenticationDocumentTransformer.cs",
+  "src/SimpleAuthentication/OpenApi/AuthenticationOperationTransformer.cs",
+  "src/SimpleAuthentication/OpenApiExtensions.cs"
+ ],
+ "martincostello/sqllocaldb@d81d1c09098838695ebf5e55d45db2b7cc9ff183": [
+  "src/SqlLocalDb/Interop/SafeLibraryHandle.cs"
+ ],
+ "serilog/serilog@f951c20cbccf2154eb09920437bd95e8b37f75c0": [
+  "src/Serilog.Sinks.File/Sinks/File/RollingFileSink.cs",
+  "src/Serilog.Sinks.OpenTelemetry/OpenTelemetryLoggerConfigurationExtensions.cs",
+  "src/Serilog/Capturing/MessageTemplateProcessor.cs",
+  "src/Serilog/Capturing/PropertyBinder.cs",
+  "src/Serilog/Core/IBatchedLogEventSink.cs",
+  "src/Serilog/ILogger.cs",
+  "test/Serilog.Tests/MethodOverloadConventionTests.cs"
+ ]
+}

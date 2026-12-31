@@ -70,7 +70,8 @@ On the TypeScript side (`src/extraction/kernel/index.ts`):
 - A document is routed by its **language**, like any file: `svelte` and `vue` are in `DEFAULT_ROUTED`, can be
   named in `CODEGRAPH_KERNEL_LANGS`, and `CODEGRAPH_KERNEL=0` turns it off with everything else. A
   Delphi form goes where `pascal` goes. `razor` left `DEFAULT_ROUTED` on 2026-12-31 with `csharp`,
-  whose code its blocks hold: the kernel reads a view only when `CODEGRAPH_KERNEL_LANGS` names it.
+  whose code its blocks hold (`docs/grammars/tree-sitter-c-sharp.md` says why): the kernel reads a view
+  only when `CODEGRAPH_KERNEL_LANGS` names it.
 - A document is read from its text as written: the language's `preParse` hook is never applied to
   it (Pascal's would be, to a form, and the form's extractor reads the text it is given).
 - With a binary that does not read a document's kind, the kernel steps aside for the file on both

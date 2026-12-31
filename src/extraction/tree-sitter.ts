@@ -4,7 +4,7 @@
  * Handles parsing source code and extracting structural information.
  */
 
-import { Node as SyntaxNode, Tree } from 'web-tree-sitter';
+import { Node as SyntaxNode, Parser, Tree } from 'web-tree-sitter';
 import * as path from 'path';
 import {
   Language,
@@ -15,7 +15,7 @@ import {
   ExtractionError,
   UnresolvedReference,
 } from '../types';
-import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
+import { getNewerCsharpParser, getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded, newerCsharpWanted } from './grammars';
 import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
@@ -1293,7 +1293,11 @@ export class TreeSitterExtractor {
     }
 
     const parser = getParser(this.language);
-    if (!parser) {
+    // C# has two grammars, and a missing one is a missing grammar: reading the
+    // file with the other would quietly change its graph.
+    const newerCsharp = this.language === 'csharp' && newerCsharpWanted();
+    const newerParser = newerCsharp ? getNewerCsharpParser() : null;
+    if (!parser || (newerCsharp && !newerParser)) {
       return {
         nodes: [],
         edges: [],
@@ -1341,7 +1345,8 @@ export class TreeSitterExtractor {
       }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
-      this.tree = parseWithinBudget(parser, parsed, this.language, budgetMs);
+      if (newerParser) this.tree = this.readWithNewerCsharp(newerParser, parsed, budgetMs / 4);
+      this.tree ??= parseWithinBudget(parser, parsed, this.language, budgetMs);
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
       }
@@ -1470,6 +1475,26 @@ export class TreeSitterExtractor {
       errors: this.errors,
       durationMs: Date.now() - startTime,
     };
+  }
+
+  /**
+   * The newer C# grammar's tree of `text`, or null for a file that is
+   * 0.23.5's to read, and is then read exactly as with that grammar alone: one
+   * the newer grammar reports an error in (it recovers worse from an `#if`
+   * whose branches are kept side by side, or a missing brace, and loses the
+   * class around them), one that declares a `union`, which nothing here reads
+   * yet, and one it does not finish in `budgetMs` (a class without its `{`
+   * takes it time out of proportion).
+   */
+  private readWithNewerCsharp(parser: Parser, text: string, budgetMs: number): Tree | null {
+    const tree = parseWithinBudget(parser, text, this.language, budgetMs);
+    if (!tree) return null;
+    if (tree.rootNode.hasError || (/\bunion\b/.test(text) && tree.rootNode.descendantsOfType('union_declaration').length > 0)) {
+      tree.delete();
+      return null;
+    }
+    this.newerCsharp = true;
+    return tree;
   }
 
   /**

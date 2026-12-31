@@ -3200,7 +3200,8 @@ tests passed, 0 failed. Speed was not measured on Linux.
 ## C# (policy `Ascii`)
 
 (Since 2026-12-31 the kernel reads C# and Razor only where
-`CODEGRAPH_KERNEL_LANGS` names them; what follows is what it does then.)
+`CODEGRAPH_KERNEL_LANGS` names them, see `docs/grammars/tree-sitter-c-sharp.md`;
+what follows is what it does then.)
 
 tree-sitter-c-sharp's scanner asks the platform about characters, so `csharp`
 is on `Ascii`, as C++, Rust and the TypeScript family are: a C# file with a
