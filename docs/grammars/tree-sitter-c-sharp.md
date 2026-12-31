@@ -38,14 +38,22 @@ failed review again and again.
 `TreeSitterExtractor.extract()` (`src/extraction/tree-sitter.ts`), for a C# file and for each C# block of a Razor view:
 
 1. The text is prepared as it always was (`blankCsharpPreprocessorDirectives`).
-2. 0.25.2 parses it, in at most a quarter of the file's time budget.
+2. 0.25.2 parses it, in at most a quarter of the file's time budget. It is not given a text with more than 1,000 `is`
+   words.
 3. If that tree has no error, and declares no `union`, it is the file's tree, and `newerCsharp` is set on the extractor.
    Everything the extractor does differently for 0.25.2 asks for that flag.
-4. If not, or if the time ran out, the tree is freed and 0.23.5 parses the same text with the full budget. The flag is not
+4. If not, or if 0.25.2 was not asked or ran out of time, the tree is freed and 0.23.5 parses the same text with the full budget. The flag is not
    set, so the result is exactly what 0.23.5 alone gives.
 
 The choice depends on the file's text and nothing else, but for the time limit. A class without its `{` is what needs the
 limit: 0.25.2 takes time out of proportion to its size there (2.4 s for 4,000 methods).
+
+The limit on `is` words is there because 0.25.2 crashes on a long unbroken chain of type tests, `v is A || v is B || …`
+(also with `&&`, `|`, or longer operands). 2,030 terms are read in 0.9 s; 2,040 end in "memory access out of bounds" in the
+wasm runtime. No time budget stops that, and a crash is not a tree with an error, so without the limit the file was lost, and
+a sync that read it on the main thread stopped. Of 38 long shapes tried, only the bare `is` chain crashes. The words are counted
+in the whole text, comments and strings too, which takes about 1 ms for a megabyte; the most in any of 7,047 real files is
+532. 0.23.5 reads such a chain slowly (11 s for 2,060 terms, out of time at 2,500), as before.
 
 A `union` declaration (C# 15) falls back because nothing in the extractor or the resolver reads one yet.
 

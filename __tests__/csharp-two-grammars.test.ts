@@ -140,6 +140,46 @@ describe('a Razor view\'s C# blocks follow the same rule, each on its own', () =
   });
 });
 
+describe('a C# text with more than 1,000 `is` words', () => {
+  // `v is A || v is B || …` crashes the newer grammar from about 2,040 terms on
+  // ("memory access out of bounds"). The words count wherever they stand.
+  const tests = (count: number): string => `    void T(object o) {\n${'        F(o is C);\n'.repeat(count)}    }\n`;
+  const file = (count: number): string => CLEAN.replace('    int H', `${tests(count)}    int H`);
+  const view = (count: number): string => `@page "/p"\n@code {\n${tests(count)}    void Go(C? m) { m?.V = H(3); }\n}\n@code {\n    void On(C? m) { m?.V = H(4); }\n}\n`;
+  /** The calls of `V` and `H`, which tell the grammars apart, and how often the newer one parsed. */
+  const read = (source: string, name: string, language: Language): [string[], number] => {
+    const newer = getNewerCsharpParser()!;
+    const parse = newer.parse.bind(newer);
+    let parses = 0;
+    newer.parse = ((...args: Parameters<Parser['parse']>) => {
+      parses++;
+      return parse(...args);
+    }) as Parser['parse'];
+    try {
+      return [callsOf(extract(source, name, language)).filter((c) => c !== 'F'), parses];
+    } finally {
+      delete (newer as unknown as Record<string, unknown>).parse;
+    }
+  };
+
+  it('is never given to the newer grammar, and gives what 0.23.5 gives', () => {
+    expect(read(file(1_000), 'src/A.cs', 'csharp')).toEqual([['H'], 1]);
+    expect(read(file(1_001), 'src/A.cs', 'csharp')).toEqual([['m.V'], 0]);
+    expect(whole(extract(file(1_001)))).toBe(whole(with0235(() => extract(file(1_001)))));
+  });
+
+  it('nor is a Razor block, and the view\'s next block is still read with it', () => {
+    expect(read(view(1_000), 'Pages/P.razor', 'razor')).toEqual([['H', 'H'], 2]);
+    expect(read(view(1_001), 'Pages/P.razor', 'razor')).toEqual([['m.V', 'H'], 1]);
+  });
+
+  it('counts the word alone', () => {
+    const source = file(1_000).replace('int V', '/* this island is_ _is isIs */ int V');
+    expect(read(source, 'src/A.cs', 'csharp')).toEqual([['H'], 1]);
+    expect(read(source.replace('isIs', 'is'), 'src/A.cs', 'csharp')).toEqual([['m.V'], 0]);
+  });
+});
+
 describe('the newer C# grammar out of time', () => {
   /** `run` with the newer grammar's `parse` replaced. */
   function withNewerParse<T>(parse: Parser['parse'], run: () => T): T {

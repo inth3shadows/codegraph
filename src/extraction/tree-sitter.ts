@@ -1065,6 +1065,23 @@ interface CfmlQuerySite {
   refs: UnresolvedReference[];
 }
 
+/** The most `is` words a C# text may hold and still be given to the newer grammar. */
+const NEWER_CSHARP_IS_WORDS = 1_000;
+
+/**
+ * Whether a C# text holds more `is` words than that. The newer grammar crashes
+ * the wasm runtime ("memory access out of bounds") on about 2,040 type tests in
+ * one unbroken chain, `v is A || v is B || …`, and no time budget stops it.
+ * Every `is` counts, in a comment or a string too, so that this stays one quick
+ * pass over the text: the most in any of 7,047 real files is 532.
+ */
+function holdsTooManyIsWords(text: string): boolean {
+  const word = /\bis\b/g;
+  let count = 0;
+  while (word.test(text)) if (++count > NEWER_CSHARP_IS_WORDS) return true;
+  return false;
+}
+
 export class TreeSitterExtractor {
   /**
    * The node's prose, from either place it can live: a preceding comment
@@ -1484,9 +1501,11 @@ export class TreeSitterExtractor {
    * whose branches are kept side by side, or a missing brace, and loses the
    * class around them), one that declares a `union`, which nothing here reads
    * yet, and one it does not finish in `budgetMs` (a class without its `{`
-   * takes it time out of proportion).
+   * takes it time out of proportion). It is not given a text that could crash
+   * it (holdsTooManyIsWords).
    */
   private readWithNewerCsharp(parser: Parser, text: string, budgetMs: number): Tree | null {
+    if (holdsTooManyIsWords(text)) return null;
     const tree = parseWithinBudget(parser, text, this.language, budgetMs);
     if (!tree) return null;
     if (tree.rootNode.hasError || (/\bunion\b/.test(text) && tree.rootNode.descendantsOfType('union_declaration').length > 0)) {
