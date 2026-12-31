@@ -69,6 +69,17 @@ A file it hands back (one with an error and a character outside ASCII) is then r
 
 **The viewer** asks for `getParser('csharp')`, which is 0.23.5: its conditions and highlighting are as they were.
 
+## Known limits
+
+- A call of a member an `extension` block declares (`order.Ship(3)` for `extension(Order x) { void Ship(int n) … }`) is not
+  linked by the receiver's type. It links where no other method has the name, where the receiver is named after the block's
+  class, or, for a bare name, inside a block. Elsewhere the call stays the other method's, as if the block were not there
+  (`withoutCsharpBlockMembers` in `src/resolution/name-matcher.ts`), even when its arguments fit the block's member.
+- A directive after a no-break space, an ideographic space or a form feed is not blanked, and 0.25.2 then reads the file
+  without an error and skips the `#else` branch; none of 7,062 real files has one.
+- `Repo.Query<(int Id, string N)>(s)`, `Repo.Get<T>(c)!(3)` and `Repo.Load<T>(s)!["a"]` no longer make a reference to the
+  class `Repo`; the call itself is read.
+
 ## Going back to one grammar
 
 `CODEGRAPH_CSHARP_GRAMMAR=0.23.5` reads every C# file with 0.23.5 alone; 0.25.2 is then not loaded and not needed. It does

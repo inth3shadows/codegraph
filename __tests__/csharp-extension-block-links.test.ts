@@ -14,7 +14,7 @@ import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
 
-/** Each file's calls, `<line> <owner>::<method>@<line>`, from an index of `files`. */
+/** Each file's calls and method groups, `<line> <owner>::<method>@<line>`, from an index of `files`. */
 async function linksOf(files: Record<string, string>, grammar?: string): Promise<Record<string, string[]>> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cs-block-'));
   const saved = process.env.CODEGRAPH_CSHARP_GRAMMAR;
@@ -26,7 +26,7 @@ async function linksOf(files: Record<string, string>, grammar?: string): Promise
     try {
       return Object.fromEntries(Object.keys(files).map((file) => [file, cg.getNodesInFile(file)
         .flatMap((n) => cg.getOutgoingEdges(n.id))
-        .filter((e) => e.kind === 'calls')
+        .filter((e) => e.kind === 'calls' || (e.kind === 'references' && cg.getNode(e.target)?.kind === 'method'))
         .map((e) => {
           const to = cg.getNode(e.target)!;
           return `${e.line} ${to.qualifiedName.split('::').slice(-2).join('::')}@${to.startLine}`;
@@ -224,5 +224,123 @@ public static class TextExtensions { public static void Shout(this string s) { }
 
   it.each(Object.keys(BETTER))('never links to the first block\'s type: %s', (title) => {
     expect(now[name(Object.keys(BETTER).indexOf(title), 'Better')]).toEqual(BETTER[title]![1]);
+  });
+});
+
+describe('a method that an `extension` block declares another of the same name beside', () => {
+  const ORDER = 'namespace App;\npublic class Order { }\n';
+  const CLASSIC = '    public static void Mix(this Order o) { }\n';
+  const CLASSIC_INT = '    public static void Mix(this Order o, int n) { }\n';
+  const STATIC = '    public static void Mix(int n) { }\n';
+  const BLOCK = '    extension(Order x)\n    {\n        public void Mix(int n) { }\n    }\n';
+  const inClass = (body: string, name = 'E'): string => `public static partial class ${name}\n{\n${body}}\n`;
+  const use = (call: string, parameter = 'Order o'): string => `public class Use\n{\n    void Go(${parameter}) { ${call} }\n}\n`;
+
+  /** Files, and the links of `Use.cs` (or the only file), which are 0.23.5's. */
+  const CASES: Record<string, [Record<string, string>, string[]]> = {
+    'the classic method first': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('o.Mix(3);') }, ['13 E::Mix@5']],
+    'the block first': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('o.Mix(3);') }, ['13 E::Mix@9']],
+    'the same arity': [{ 'Use.cs': ORDER + inClass(CLASSIC_INT + BLOCK) + use('o.Mix(3);') }, ['13 E::Mix@5']],
+    'the same arity, the block first': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC_INT) + use('o.Mix(3);') }, ['13 E::Mix@9']],
+    'through `?.`': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('o?.Mix(3);') }, ['13 E::Mix@5']],
+    'a receiver of unknown type': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('var q = Make(); q.Mix(3);') }, ['13 E::Mix@9']],
+    'a receiver named after the class': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('e.Mix(3);', 'Order e') }, ['13 E::Mix@5']],
+    'a receiver named after the class, the block first': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('e.Mix(3);', 'Order e') }, ['13 E::Mix@9']],
+    'another class': [{ 'Use.cs': ORDER + inClass(CLASSIC) + inClass(BLOCK, 'F') + use('o.Mix(3);') }, ['16 E::Mix@5']],
+    'another file': [{
+      'Order.cs': ORDER, 'A.cs': `namespace App;\n${inClass(BLOCK, 'F')}`, 'B.cs': `namespace App;\n${inClass(CLASSIC)}`,
+      'Use.cs': `namespace App;\n${use('o.Mix(3);')}`,
+    }, ['4 E::Mix@4']],
+    'another part of the class': [{
+      'Order.cs': ORDER, 'A.cs': `namespace App;\n${inClass(BLOCK)}`, 'B.cs': `namespace App;\n${inClass(CLASSIC)}`,
+      'Use.cs': `namespace App;\n${use('o.Mix(3); E.Mix(o);')}`,
+    }, ['4 E::Mix@4', '4 E::Mix@4']],
+    'through the class': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('E.Mix(o);') }, ['13 E::Mix@9']],
+    'through the class, with one argument more': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('E.Mix(o, 3);') }, ['13 E::Mix@5']],
+    'bare, in the class': [{ 'Use.cs': ORDER + inClass(`${CLASSIC}${BLOCK}    static void In(Order o) { Mix(o); }\n`) }, ['10 E::Mix@5']],
+    'a static method, bare in the class': [{ 'Use.cs': ORDER + inClass(`${STATIC}${BLOCK}    static void In() { Mix(3); }\n`) }, ['10 E::Mix@5']],
+    'a bare call through `using static`': [{
+      'Order.cs': ORDER, 'A.cs': `namespace App;\n${inClass(BLOCK, 'F')}`, 'B.cs': `namespace App;\n${inClass(CLASSIC)}`,
+      'Use.cs': `using static App.E;\nusing static App.F;\nnamespace App;\n${use('Mix(o);')}`,
+    }, ['6 E::Mix@4']],
+    'what a call returns': [{
+      'Use.cs': `${ORDER}public class Leaf { public void Pay() { } }\npublic class Twig { public void Pay() { } }\n${inClass(`    extension(Order x)
+    {
+        public Twig Make(int n) => null;
+    }
+    public static Leaf Make(this Order o) => null;
+    static void In(Order o) { Make(o).Pay(); }
+`)}${use('E.Make(o).Pay();')}`,
+    }, ['12 E::Make@11', '12 Leaf::Pay@3', '16 E::Make@11', '16 Leaf::Pay@3']],
+    'a method group': [{ 'Use.cs': ORDER + inClass(`${BLOCK}${CLASSIC}    static void In() { Run(Mix); }\n`) + use('Run(E.Mix);') }, ['10 E::Mix@9', '14 E::Mix@9']],
+    'an ordinary method, on a receiver of unknown type': [{
+      'Use.cs': `${ORDER}public class Plain { public void Mix(int n) { } }\n${inClass(BLOCK)}${use('var q = Make(); q.Mix(3);')}`,
+    }, ['13 Plain::Mix@3']],
+  };
+
+  it.each(Object.keys(CASES))('is what a call links to, as before: %s', async (title) => {
+    const [files, links] = CASES[title]!;
+    expect((await linksOf(files))['Use.cs']).toEqual(links);
+    expect((await linksOf(files, '0.23.5'))['Use.cs']).toEqual(links);
+  });
+
+  it('is not what a bare call or a method group inside the block means', async () => {
+    const links = await linksOf({
+      'A.cs': `namespace App;\n${inClass('    public static void Read(this Order o, int n) { }\n')}`,
+      'Use.cs': ORDER + inClass(`    extension(Order)
+    {
+        public static void Read(string path) => Read(path, 1, 2);
+        public static void Read(string path, int from, int to) { }
+        public static void All() { Run(Read); }
+    }
+`) + inClass(`    public static void Read(this Order o, int n) { }
+    extension(Order)
+    {
+        public static void Read(string path) => Read(path, 1, 2);
+        public static void Read(string path, int from, int to) { }
+    }
+`, 'F'),
+    });
+    expect(links['Use.cs']).toEqual(['7 E::Read@8', '9 E::Read@7', '17 F::Read@18']);
+  });
+
+  it('is no rival where it is the only method of the name, whatever type from outside the block extends', async () => {
+    const links = await linksOf({
+      'Use.cs': `namespace App;\n${inClass(`    extension(Order x)
+    {
+        public void A() { x.Send(); }
+    }
+    extension( HttpRequest x )
+    {
+        public void Send() { }
+        public void B() { x.Send(); }
+    }
+`)}`,
+    });
+    expect(links['Use.cs']).toEqual(['6 E::Send@10', '11 E::Send@10']);
+  });
+
+  it('is not what a receiver named after the block\'s class calls, when it is another class\'s', async () => {
+    const links = await linksOf({
+      'Use.cs': `${ORDER}public class Plain { private void Seen(int n) { } }\n${inClass(`    extension(Order x)
+    {
+        public bool Seen(int n, int m) => true;
+    }
+`, 'IMarkExtensions')}${use('var mark = Make(); mark.Seen(3, 4);')}`,
+    });
+    expect(links['Use.cs']).toEqual(['13 IMarkExtensions::Seen@8']);
+  });
+
+  it.each(['classic method', 'block'])('is what a Razor file\'s or a Visual Basic file\'s bare call links to, as before: the %s first', async (first) => {
+    const files = {
+      'E.cs': ORDER + inClass(first === 'block' ? BLOCK + CLASSIC : CLASSIC + BLOCK),
+      'Use.razor': '@using static App.E\n@code {\n    void Go(Order o) { Mix(o); }\n}\n',
+      'Use.vb': 'Imports App.E\nPublic Class U\n    Sub Go(o As Order)\n        Mix(o)\n    End Sub\nEnd Class\n',
+    };
+    const line = first === 'block' ? 9 : 5;
+    for (const links of [await linksOf(files), await linksOf(files, '0.23.5')]) {
+      expect(links['Use.razor']).toEqual([`3 E::Mix@${line}`]);
+      expect(links['Use.vb']).toEqual([`4 E::Mix@${line}`]);
+    }
   });
 });

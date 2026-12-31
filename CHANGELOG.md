@@ -29,7 +29,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Liquid templates and Shopify theme files are now read by the native engine, with the same results as before.
 - Delphi form files are now read by the native engine, with the same results as before.
 - Razor views and Blazor components are now read by the native engine, with the same results as before.
-- C# code that uses newer syntax is read correctly: members of `extension` blocks are indexed, and a `?.` call after an operator (`name ?? item?.GetName()`), or in the value given to `item?.Name`, links to what it calls. Set `CODEGRAPH_CSHARP_GRAMMAR=0.23.5` to keep the earlier reading; run `codegraph index` to apply either to a project already indexed.
+- C# code that uses newer syntax is read correctly: members of `extension` blocks are indexed, and a `?.` call after an operator (`name ?? item?.GetName()`), or in the value given to `item?.Name`, links to what it calls. A call of a method that an `extension` block declares usually links to it only when no other method has that name. Set `CODEGRAPH_CSHARP_GRAMMAR=0.23.5` to keep the earlier reading; run `codegraph index` to apply either to a project already indexed.
 - C# files, Razor views and Blazor components are the exception to what this list says of the native engine: they are read by the TypeScript engine unless `CODEGRAPH_KERNEL_LANGS` names them (`csharp`, `razor` or `all`), so indexing a C# project takes longer where the native engine is installed.
 - Svelte, Vue, Astro and Razor files whose TypeScript uses variance annotations (`in` / `out`) or `export type *` are now read by the native engine.
 - The handling of macros and annotations in C files now runs in the native Rust engine, so indexing C projects is faster.

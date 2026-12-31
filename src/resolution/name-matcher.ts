@@ -3158,7 +3158,7 @@ export function matchFunctionRef(
     };
   }
 
-  const named = context
+  const named = withoutCsharpBlockMembers(context
     .getNodesByName(ref.referenceName)
     .filter(
       (n) =>
@@ -3167,7 +3167,7 @@ export function matchFunctionRef(
           (bareClassOk && n.kind === 'class')) &&
         sameLanguageFamily(n.language, ref.language) &&
         n.id !== ref.fromNodeId // a function registering itself is not a dependency edge
-    );
+    ), context, ref);
   // A function declared inside another is in scope only in there: httpx's
   // `self._build_auth(auth)` passes its own parameter, not the `auth` a test
   // defines inside `test_custom_auth`. Those still count against a lone
@@ -10576,7 +10576,7 @@ function matchCsharpCallResultCall(inner: string, method: string, ref: Unresolve
   if (!/^[A-Za-z_]\w*$/.test(name)) return null;
   const statics = self ? new Set<string>() : csharpStaticUsings(ref.filePath, context);
   const returnTypes = new Set<string>();
-  for (const n of context.getNodesByName(name)) {
+  for (const n of withoutCsharpBlockMembers(context.getNodesByName(name), context, ref)) {
     if (n.language !== 'csharp' || n.kind !== 'method' || !n.returnType) continue;
     const cut = n.qualifiedName.lastIndexOf('::');
     if (cut < 0) continue;
@@ -18823,7 +18823,9 @@ export function matchByExactName(
     : kotlinBare ? lexicalKotlinMembers(filtered, ref, context)
     : rubyBare ? rubyMethodsOfCallerKind(filtered, ref, context)
     : ref.language === 'ruby' ? rubyConstantPool(filtered, ref, context)
-    : objcDeclaredType ? objcTypeDeclarations(filtered, ref) : cppSpecializationPool(filtered, ref, context);
+    : objcDeclaredType ? objcTypeDeclarations(filtered, ref)
+    // (A Razor or VB file calls C# methods by their bare names too.)
+    : cppSpecializationPool(withoutCsharpBlockMembers(filtered, context, ref), ref, context);
   // (Above the ceiling below nothing is picked, so no translation unit is read.)
   const candidates = ranked.length <= AMBIGUOUS_NAME_CEILING ? withinCppTranslationUnit(ranked, ref, context, true) : ranked;
 
@@ -21249,6 +21251,8 @@ export function resolveMethodOnType(
       matches = inherent;
     }
   }
+
+  if (ref.language === 'csharp') matches = withoutCsharpBlockMembers(matches, context);
 
   if (matches.length > 1 && preferredFqn && ES_IMPORT_LANGUAGES.has(ref.language)) {
     const chosen = matches.find((m) => m.filePath === preferredFqn);
@@ -25275,12 +25279,12 @@ function lookupCalleeReturnType(
     method = parts[parts.length - 1] ?? callee;
     cls = parts.slice(0, -1).join('::');
   }
-  const candidates = context.getNodesByName(method).filter(
+  const candidates = withoutCsharpBlockMembers(context.getNodesByName(method).filter(
     (n) =>
       (n.kind === 'method' || n.kind === 'function') &&
       n.language === ref.language &&
       !!n.returnType,
-  );
+  ), context);
   if (cls) {
     const want = `${cls}::${method}`;
     // The call site may name the class with MORE namespace qualification than
@@ -29021,6 +29025,21 @@ function csharpExtensionBlockOf(header: string, start: number): CsharpExtensionB
   const bound = written !== null && new RegExp(`(?:^|,)\\s*(?:\\[[^\\]]*\\]\\s*)?${written}\\s*(?:,|$)`).test(m[1] ?? '')
     ? new RegExp(`\\bwhere\\s+${written}\\s*:\\s*(?:(?:class|struct|notnull|unmanaged)\\b\\??\\s*,\\s*)?([A-Z][\\w.]*)`).exec(m[3]!)?.[1] : undefined;
   return { start, receiver, written, type: bound === undefined ? written : normalizeInferredTypeName(bound) };
+}
+
+/**
+ * `methods`, of one name, without the members of C# `extension` blocks, or all
+ * of them when there is nothing else. Such a member has the class and the name
+ * a classic extension method beside it has (`E::Mix`), and nothing here tells
+ * which of the two a call means: the call stays the other method's, which is
+ * what it was when blocks were not read. Not for a `bare` name written inside
+ * a block, which its own members are in scope for.
+ */
+function withoutCsharpBlockMembers(methods: Node[], context: ResolutionContext, bare?: UnresolvedRef): Node[] {
+  if (methods.length < 2 || !methods.some((m) => m.language === 'csharp')) return methods;
+  if (bare?.language === 'csharp' && csharpExtensionBlocks(bare.filePath, context)[bare.line]) return methods;
+  const others = methods.filter((m) => m.language !== 'csharp' || csharpExtensionBlocks(m.filePath, context)[m.startLine] === undefined);
+  return others.length > 0 && others.length < methods.length ? others : methods;
 }
 
 /**
@@ -33391,6 +33410,19 @@ function matchMethodCallOn(
     // the name: `self.a.b.go()` is no `Leaf.go` the receiver says nothing of.
     const pythonChain = ref.language === 'python' && objectOrClass!.includes('.');
 
+    // A member of a C# `extension` block, only for a receiver named after its
+    // class, and only where that class has no other method of the name:
+    // aspnet-api-versioning's `annotation.IsVisible(…)` is
+    // `IAnnotationExtensions`', not another class's private one.
+    if (ref.language === 'csharp') {
+      const others = withoutCsharpBlockMembers(targetMethods, context);
+      if (others !== targetMethods) {
+        const beside = new Set(others.map((m) => m.qualifiedName));
+        const kept = new Set(others);
+        targetMethods = targetMethods.filter((m) => kept.has(m) || (!beside.has(m.qualifiedName) && sharesReceiverWord(objectOrClass!, m)));
+      }
+    }
+
     // If only one same-language method with this name exists, use it —
     // except in Ruby, where nothing types a receiver: there the one method
     // must also belong to something the receiver is named after
@@ -34125,9 +34157,17 @@ function csharpArgumentsFit(params: CsharpParameter[], args: string[]): boolean 
  */
 function csharpExtensionOverload(picked: Node, ref: UnresolvedRef, context: ResolutionContext): Node | null | undefined {
   if (picked.language !== 'csharp' || picked.kind !== 'method' || ref.referenceKind !== 'calls') return undefined;
+  // A member of an `extension` block gives way to the class's own method of the name.
+  const bare = ref.referenceName.includes('.') ? undefined : ref;
+  const own = withoutCsharpBlockMembers(context.getNodesByQualifiedName(picked.qualifiedName).filter((n) => n.kind === 'method'), context, bare);
+  const beside = own.some((n) => n.id === picked.id) ? undefined : own.find((n) => n.filePath === picked.filePath) ?? own[0];
+  if (beside) {
+    const overload = csharpExtensionOverload(beside, ref, context);
+    return overload === undefined ? beside : overload;
+  }
   const owner = picked.qualifiedName.slice(0, Math.max(0, picked.qualifiedName.lastIndexOf('::')));
-  const overloads = (context.getNodesInFileNamed?.(picked.filePath, picked.name) ?? nodesNamed(context, picked.filePath, picked.name).filter((n) => n.name === picked.name))
-    .filter((n) => n.kind === 'method' && n.qualifiedName === picked.qualifiedName);
+  const overloads = withoutCsharpBlockMembers((context.getNodesInFileNamed?.(picked.filePath, picked.name) ?? nodesNamed(context, picked.filePath, picked.name).filter((n) => n.name === picked.name))
+    .filter((n) => n.kind === 'method' && n.qualifiedName === picked.qualifiedName), context, bare);
   if (overloads.length < 2 || !isCsharpExtensionMethod(picked, context)) return undefined;
   // The receiver is written before the name, unless it is the class itself.
   const cut = ref.referenceName.lastIndexOf('.');
@@ -42210,9 +42250,12 @@ function overloadSetOf(id: string, context: ResolutionContext): { name: string; 
   if (!self || (self.kind !== 'method' && self.kind !== 'function')) return null;
   const name = self.name;
   const owner = self.qualifiedName.slice(0, Math.max(0, self.qualifiedName.lastIndexOf('::')));
-  const siblings = (context.getNodesInFileNamed?.(self.filePath, name) ?? nodesNamed(context, self.filePath, name).filter((n) => n.name === name))
-    .filter((n) => n.id !== self.id && (n.kind === 'method' || n.kind === 'function') &&
+  const every = (context.getNodesInFileNamed?.(self.filePath, name) ?? nodesNamed(context, self.filePath, name).filter((n) => n.name === name))
+    .filter((n) => (n.kind === 'method' || n.kind === 'function') &&
       n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))) === owner);
+  // (A call of another method never moves to a member of a C# `extension` block.)
+  const others = withoutCsharpBlockMembers(every, context);
+  const siblings = (others.some((n) => n.id === self.id) ? others : every).filter((n) => n.id !== self.id);
   if (siblings.length === 0) return null;
   const arity = (n: Node): Arity => {
     const list = cppParenListAfter(n.filePath, n.startLine, 0, name, context);
