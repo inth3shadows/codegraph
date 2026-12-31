@@ -29347,11 +29347,15 @@ export function inferLocalReceiverType(
       return own !== null || ownFrom <= startIdx ? own : scan(key, startIdx, ownFrom - 1);
     }
     const found = scan(key, startIdx, callIdx);
-    // A type the project declares nothing of leaves `x` untyped where no line of
-    // the member types it, as before: `request.CreateResponse(…)` in a block on
-    // `HttpRequestMessage` is the one `CreateResponse` of the project.
-    return block?.receiver === scanReceiver && (found === null || found === block.written) &&
-      (block.type === null || context.getNodesByName(block.type).some(isMethodOwnerKind)) ? block.type : found;
+    if (!block || block.receiver !== scanReceiver || (found !== null && found !== block.written)) return found;
+    // A type the project declares nothing of types `x` for a classic extension
+    // method that takes it (`target.AppendJoin(…)` in a block on
+    // `StringBuilder`). For any other call it leaves `x` untyped where no line
+    // of the member types it, as before: `request.CreateResponse(…)` in a block
+    // on `HttpRequestMessage` is the one `CreateResponse` of the project.
+    const called = ref.referenceName.startsWith(`${scanReceiver}.`) ? ref.referenceName.slice(scanReceiver.length + 1) : '';
+    return block.type === null || context.getNodesByName(block.type).some(isMethodOwnerKind) ||
+      (/^\w+$/.test(called) && matchCsharpExtensionCall(block.type, called, ref, context)) ? block.type : found;
   }
 
   // Nearest declaration wins: scan backward from the call to the scope start.

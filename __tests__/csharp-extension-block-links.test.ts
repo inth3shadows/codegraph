@@ -47,6 +47,9 @@ describe('a call on the parameter of an `extension` block', () => {
 public class Order { public void Pay() { } }
 public class Cart { public void Pay() { } }
 public static class TextExtensions { public static void Shout(this string s) { } }
+public static class BuilderExtensions { public static void Glue(this StringBuilder s, int n) { } public static void Glue(this StringBuilder s, string t) { } }
+public static class QuietExtensions { public static void Hush(this string s) { } }
+public class Room { public void Hush() { } }
 `;
   /** A static class of the given blocks and methods, its first line the file's third. */
   const inClass = (body: string): string => `namespace App;\n\npublic static class E\n{\n${body}}\n`;
@@ -115,6 +118,18 @@ public static class TextExtensions { public static void Shout(this string s) { }
         public void C() { x.Pay(); }
     }
 `), ['7 Order::Pay@2', '11 TextExtensions::Shout@4']],
+    'a library type, whose classic extension method has overloads': [inClass(`${ORDER}    extension(StringBuilder x)
+    {
+        public void B() { x.Glue("a"); }
+        public void Glue(string t, int n) => x.Glue(t);
+        public void Glue(string t, char c) => x.Pay();
+    }
+`), ['7 Order::Pay@2', '11 BuilderExtensions::Glue@5', '12 BuilderExtensions::Glue@5']],
+    'a keyword type, whose extension method has a namesake': [inClass(`${ORDER}    extension(string x)
+    {
+        public void B() { x.Hush(); }
+    }
+`), ['7 Order::Pay@2', '11 QuietExtensions::Hush@6']],
     'a type with no such method': [inClass(`${ORDER}    extension(List<Cart> x)
     {
         public void B() { x.Pay(); }
