@@ -102,7 +102,9 @@ in 84 of the 130.
 - `x is Mode.On` is an `is_expression` with a type on its right, and `(T)Json.Read<T>(s)` a cast around a generic call:
   the type each starts with is still referenced.
 - `extension(T x) { … }` is a block of its own with a `receiver_parameter`. It makes no node; the class around it
-  references `T`.
+  references `T`. So the resolver reads the header from the file's text to know what a member's `x` is
+  (`csharpExtensionBlocks` in `src/resolution/name-matcher.ts`): its own block's `T`, or the bound of a type parameter.
+  When the project declares no such type, `x` stays untyped, as it was.
 - `///` lines in a row are one `documentation_comment`, not a `comment` each; the extractor splits it at its lines.
 - `namespace A.B;` holds the rest of the file; the symbol still ends at its `;`.
 

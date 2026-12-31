@@ -28007,6 +28007,8 @@ function inferMemberReceiver(receiver: string, ref: UnresolvedRef, context: Reso
   const cls = ref.line >= 0 ? classes[ref.line] : undefined;
   const fn = ref.line >= 0 ? functions[ref.line] : undefined;
   if (!cls) return null;
+  // The `x` of the C# `extension(T x)` block around the call is no member of the class.
+  if (ref.language === 'csharp' && csharpExtensionBlocks(ref.filePath, context)[ref.line]?.receiver === name) return null;
   let found = memberTypeThroughHierarchy(cls, name, context);
   // A Kotlin object expression's code sees the class it is written in, as
   // inferJavaFieldReceiverType walks; its `this` is the object.
@@ -28944,6 +28946,84 @@ function enclosingScopeStartLine(ref: UnresolvedRef, context: ResolutionContext)
 const fileScan = pythonNameScan;
 
 /**
+ * A C# `extension(T x) { … }` block: the line its header starts on, `x` ('' for
+ * `extension(T)`), `T` as a receiver's type is read (null when it can't be),
+ * and what `x` is by it: `T` again, or its bound when it is a type parameter.
+ */
+type CsharpExtensionBlock = { start: number; receiver: string; written: string | null; type: string | null };
+
+/** What the reader of a C# file's `extension` blocks stops at or steps over: a comment, a directive, a string, a character, the word, a brace, a `;`. */
+const CSHARP_BLOCK_TOKEN = /\/\/.*|(?<![^\n])[ \t]*#.*|\/\*[\s\S]*?(?:\*\/|$)|("""+)[\s\S]*?(?:\1|$)|(?:@\$?|\$@)"(?:[^"]|"")*"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)+'|\bextension\b|[{};]/g;
+
+/**
+ * The C# `extension(T x) { … }` block on each line of a file. The block has no
+ * node, so nothing else says what its members' `x` is. None in a file grammar
+ * 0.23.5 read: there the block is a method named `extension`, or, with type
+ * parameters, ends the class around it.
+ */
+function csharpExtensionBlocks(filePath: string, context: ResolutionContext): ReadonlyArray<CsharpExtensionBlock | undefined> {
+  return fileScan(context, `csharp-extension-blocks\0${filePath}`, () => {
+    const at: Array<CsharpExtensionBlock | undefined> = [];
+    const text = context.readFile(filePath) ?? '';
+    if (!/\bextension\s*[<(]/.test(text)) return at;
+    const nodes = context.getNodesInFile(filePath);
+    if (nodes.some((n) => n.kind === 'method' && n.name === 'extension')) return at;
+    const classes = nodes.filter((n) => n.kind === 'class');
+    let line = 1;
+    let counted = 0;
+    const lineAt = (index: number): number => {
+      for (; counted < index; counted++) if (text.charCodeAt(counted) === 10) line++;
+      return line;
+    };
+    let past = 0; // the end of the token before
+    let head = -1; // where a header being read starts
+    let block: CsharpExtensionBlock | undefined;
+    let depth = 0;
+    for (const m of text.matchAll(CSHARP_BLOCK_TOKEN)) {
+      const [token] = m;
+      if (block) {
+        if (token === '{') depth++;
+        else if (token === '}' && --depth === 0) {
+          const end = lineAt(m.index);
+          const column = m.index - text.lastIndexOf('\n', m.index);
+          const { start } = block;
+          if (classes.some((n) => n.startLine <= start && (n.endLine > end || (n.endLine === end && n.endColumn > column)))) {
+            for (let i = start; i <= end; i++) at[i] = block;
+          }
+          block = undefined;
+        }
+      } else if (token === 'extension') {
+        // A declaration starts its line, or follows the token before it.
+        if (head < 0 && /(?:^|\n)\s*$/.test(text.slice(past, m.index))) head = m.index;
+      } else if (token === '{' && head >= 0) {
+        block = csharpExtensionBlockOf(text.slice(head, m.index).replace(CSHARP_BLOCK_TOKEN, (t) => (t === 'extension' ? t : ' ')), lineAt(head));
+        depth = 1;
+        head = -1;
+      } else if (/[{};]/.test(token[0]!)) {
+        head = -1;
+      }
+      past = m.index + token.length;
+    }
+    return at;
+  });
+}
+
+/** The block a C# header, `extension<T>(T x) where T : Cart`, opens; undefined when it is no such header. */
+function csharpExtensionBlockOf(header: string, start: number): CsharpExtensionBlock | undefined {
+  const m = /^extension\s*(?:<([\s\S]*?)>)?\s*\(([\s\S]*?)\)\s*((?:where\b[\s\S]*)?)$/.exec(header);
+  if (!m || m[2]!.split('(').length !== m[2]!.split(')').length) return undefined;
+  const parameter = m[2]!.replace(/\s+/g, ' ').trim();
+  const receiver = /[\w>\])?] ?@?\b([A-Za-z_]\w*)$/.exec(parameter)?.[1] ?? '';
+  const raw = receiver === '' ? undefined
+    : buildLocalReceiverTypePatterns('csharp', receiver).map((p) => p.exec(`${parameter})`)?.[1]).find((t) => t !== undefined);
+  const written = raw === undefined ? null : normalizeInferredTypeName(raw);
+  // (The header is no declaration `typeParameterBound` reads.)
+  const bound = written !== null && new RegExp(`(?:^|,)\\s*(?:\\[[^\\]]*\\]\\s*)?${written}\\s*(?:,|$)`).test(m[1] ?? '')
+    ? new RegExp(`\\bwhere\\s+${written}\\s*:\\s*(?:(?:class|struct|notnull|unmanaged)\\b\\??\\s*,\\s*)?([A-Z][\\w.]*)`).exec(m[3]!)?.[1] : undefined;
+  return { start, receiver, written, type: bound === undefined ? written : normalizeInferredTypeName(bound) };
+}
+
+/**
  * For each line, the one of `nodes` that holds it and starts latest, and of
  * those that start together the last: what a pass over `nodes` that keeps
  * each one starting no earlier than the one it has picks, read for every
@@ -29102,9 +29182,12 @@ export function inferLocalReceiverType(
   if (!lines || lines.length === 0) return null;
 
   const callIdx = Math.max(0, Math.min(lines.length - 1, ref.line - 1));
+  // A member of a C# `extension(T x) { … }` block calls on the block's `x`, and
+  // a property there, which is no function, sees nothing above the block.
+  const block = ref.language === 'csharp' ? csharpExtensionBlocks(ref.filePath, context)[ref.line] : undefined;
   const startIdx = componentScoped
     ? 0
-    : Math.max(0, enclosingScopeStartLine(ref, context) - 1);
+    : Math.max(0, Math.max(enclosingScopeStartLine(ref, context), block?.start ?? 1) - 1);
   // A Pascal routine nested in another declares its names for itself, and the
   // calling routine's own declarations name a receiver in a name list too
   // (`Doc, Doc2: TDocVariantData`), unlike another routine's above it (#2550).
@@ -29244,7 +29327,12 @@ export function inferLocalReceiverType(
       const own = scan(`${key}|${ownFrom}`, ownFrom, callIdx);
       return own !== null || ownFrom <= startIdx ? own : scan(key, startIdx, ownFrom - 1);
     }
-    return scan(key, startIdx, callIdx);
+    const found = scan(key, startIdx, callIdx);
+    // A type the project declares nothing of leaves `x` untyped where no line of
+    // the member types it, as before: `request.CreateResponse(…)` in a block on
+    // `HttpRequestMessage` is the one `CreateResponse` of the project.
+    return block?.receiver === scanReceiver && (found === null || found === block.written) &&
+      (block.type === null || context.getNodesByName(block.type).some(isMethodOwnerKind)) ? block.type : found;
   }
 
   // Nearest declaration wins: scan backward from the call to the scope start.
