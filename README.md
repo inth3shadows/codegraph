@@ -170,6 +170,16 @@
 >   Two known costs: in JavaScriptKit, 346 calls that linked to `Int`'s method now link to a
 >   same-named one on `String`, and `docs/grammars/tree-sitter-swift.md` names a comment
 >   placement 0.7.6 misreads. Re-index Swift projects after updating (fork feature).
+> - **C# reads today's syntax.** A C# file, or a C# block in a Razor view, is read with
+>   [tree-sitter-c-sharp](https://github.com/tree-sitter/tree-sitter-c-sharp) 0.25.2 wherever that
+>   reads it without an error, where upstream has 0.23.5. Members of `extension` blocks are now indexed,
+>   calls of them link as calls of other extension methods do, and a `?.` call after an operator
+>   (`name ?? item?.GetName()`) links. The other files, about 1 in 70 in our sample and mostly ones with
+>   `#if … #else` inside a statement, are read exactly as before, and a call in one of them, or in Visual
+>   Basic or F#, links to no member of an `extension` block. The native engine has 0.23.5 alone, so C# and
+>   Razor go through the TypeScript engine and take longer to index than upstream.
+>   `CODEGRAPH_CSHARP_GRAMMAR=0.23.5` goes back. Re-index C# projects after updating (fork feature, see
+>   `docs/grammars/tree-sitter-c-sharp.md`).
 > - **A JavaScript template takes a bare `\u` or `\x`.** ``String.raw`\usepackage{x}` `` in a `.js` or
 >   `.jsx` file parses as it does in TypeScript, so the tag is recorded as a call (fork fix for fork #23, PR #47; upstream #3807, PR #3808).
 > - **A TSX file with a broken JSX attribute no longer stalls indexing.** One such as `<a {{b:>c:d(e f)`
@@ -487,7 +497,7 @@ With the index available, the agent answers from one to four `codegraph_explore`
 
 ## Built for speed — the Rust kernel
 
-CodeGraph's parsing engine is a **native Rust kernel**: 20 languages — TypeScript, JavaScript, Java, Python, Go, C, C++, Rust, C#, Ruby, PHP, Swift, Kotlin, Scala, Dart, R, Lua, Luau (Metal and CUDA ride the C++ path) — parse in compiled code with one boundary crossing per file. Every language shipped only after its graphs proved **byte-for-byte identical** to the reference engine on real repositories, from small libraries up to the Linux kernel; platforms without a prebuilt binary and files with syntax errors fall back per-file automatically, same graph either way.
+CodeGraph's parsing engine is a **native Rust kernel**: 19 languages — TypeScript, JavaScript, Java, Python, Go, C, C++, Rust, Ruby, PHP, Swift, Kotlin, Scala, Dart, R, Lua, Luau (Metal and CUDA ride the C++ path) — parse in compiled code with one boundary crossing per file. Every language shipped only after its graphs proved **byte-for-byte identical** to the reference engine on real repositories, from small libraries up to the Linux kernel; platforms without a prebuilt binary and files with syntax errors fall back per-file automatically, same graph either way.
 
 **And it scales itself to the machine it's on.** Worker pools, parallel resolution, and analysis caches are sized from what the system actually has — real core counts (container/cgroup-aware, so a VPS that grants 2 cores gets sized for 2, not the host's 64), honestly-measured available RAM on macOS and Linux, and the measured cost of *your* project's resolution work:
 

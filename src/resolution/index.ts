@@ -47,6 +47,7 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
+import { csharpCallCanBeOf } from './name-matcher';
 import { csharpHeadersIn } from './csharp-parameters';
 import { readFileFacts } from '../extraction/languages/fsharp-store';
 import { fsharpConfigFiles, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
@@ -73,6 +74,8 @@ import { syncPassesWorthWorkers, synthesizeCallbackEdges } from './callback-synt
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
+import { isCsharpBlockMember } from '../extraction/csharp-head-record';
+import { csharpRecordedArguments } from '../extraction/csharp-call-record';
 import { IMPORT_TYPE_RECORDS_KEY, isResolverRecord, recordedImportType, resolverCandidates } from '../extraction/import-type-record';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
@@ -133,6 +136,10 @@ const SCOPED_CHAIN_LANGUAGES = new Set(['rust']);
 
 /** Languages whose `this.m()` the extractor records by the bare method name (isJsThisCall). */
 const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro']);
+/** The languages whose calls carry a record the resolver reads (isResolverRecord) in their reference, which the edge keeps. */
+const CALL_RECORD_LANGUAGES: ReadonlySet<string> = new Set(['crystal', 'tcl', 'haskell', 'csharp', 'razor']);
+/** The languages that call C# methods. */
+const DOTNET_LANGUAGES: ReadonlySet<string> = new Set(['csharp', 'razor', 'vbnet', 'fsharp']);
 
 /** The extractor's chained-receiver encoding: `<inner>().<method>`. */
 const CHAIN_SHAPE = /^(.+)\(\)\.(\w+)$/;
@@ -949,6 +956,10 @@ export class ReferenceResolver {
     this.tclFreeFileViews = new WeakMap();
     this.tclFreeBases = new WeakMap();
     this.tclNames = undefined;
+    this.csharpBlockFreeViews = new WeakMap();
+    this.csharpBlockFreeFileViews = new WeakMap();
+    this.csharpBlockFreeBases = new WeakMap();
+    this.csharpBlocks = undefined;
     this.classExpressionIndex = undefined;
     this.classExpressionOnlyNameSet = null;
     this.nodeCache.clear();
@@ -1985,16 +1996,27 @@ export class ReferenceResolver {
     // every strategy below reads the graph through this.context, so it
     // answers for that view.
     // Any other language's reference is resolved as if the project's Tcl
-    // were not indexed (tclFreeContextFor).
-    const outer = this.tclFreeBases.get(this.context) ?? this.context;
+    // were not indexed (tclFreeContextFor), and a .NET call that can't be told
+    // from one of a C# `extension` block's members as if those were not
+    // (lookPastCsharpBlocks).
+    const whole = this.csharpBlockFreeBases.get(this.context) ?? this.context;
+    const outer = this.tclFreeBases.get(whole) ?? whole;
     const unviewed = this.classExpressionFreeBases.get(outer) ?? outer;
     const base = unviewed === this.mocklessContext && this.mocklessBase ? this.mocklessBase : unviewed;
     const mockless = this.mocklessContextFor(ref, base) ?? base;
     const viewed = this.classExpressionFreeContextFor(ref, mockless) ?? mockless;
-    const context = this.tclFreeContextFor(ref, viewed) ?? viewed;
-    this.lastResolved = { ref, context };
+    const tclFree = this.tclFreeContextFor(ref, viewed) ?? viewed;
+    const deferred = this.deferredChainRefs.length;
     // The native route's switches are read once for the whole reference.
-    return withRouteMode(() => this.resolveOneWith(context, ref));
+    return withRouteMode(() => this.lookPastCsharpBlocks(ref, tclFree, (context) => {
+      // A look before this one may have put the call off for the second pass.
+      if (this.deferredChainRefs.length > deferred) {
+        this.deferredChainRefs.length = deferred;
+        if (ref.rowId != null) this.deferredRowIds.delete(ref.rowId);
+      }
+      this.lastResolved = { ref, context };
+      return this.resolveOneWith(context, ref);
+    }));
   }
 
   /** The reference resolveOne read last and the context it read it through, for parkable. */
@@ -2795,7 +2817,9 @@ export class ReferenceResolver {
           // receiver and its arguments, and a Tcl call's lookup chain
           // (extraction/tcl-chain.ts), and where a Haskell call's local definition
           // starts: without it the call links nothing, or another definition.
-          ...(recordedImportType(ref.original) || ((ref.original.language === 'crystal' || ref.original.language === 'tcl' || ref.original.language === 'haskell') && isResolverRecord(ref.original.candidates)) ? { refCandidates: ref.original.candidates } : {}),
+          // And what a C# call passes (csharp-call-record.ts), also in a Razor
+          // page's `@code`, which the C# extractor reads.
+          ...(recordedImportType(ref.original) || (CALL_RECORD_LANGUAGES.has(ref.original.language) && isResolverRecord(ref.original.candidates)) ? { refCandidates: ref.original.candidates } : {}),
           // Uniform marker for function-as-value edges (#756), regardless of
           // which strategy resolved them (import vs matchFunctionRef) — lets
           // tooling label "callback registration" and lets validation diff
@@ -3094,7 +3118,7 @@ export class ReferenceResolver {
         ? matchNewReceiverCall(ref, this.context)
         : SCOPED_CHAIN_LANGUAGES.has(ref.language)
         ? matchScopedCallChain(ref, this.context)
-        : matchDottedCallChain(ref, this.context);
+        : this.lookPastCsharpBlocks(ref, this.context, (context) => matchDottedCallChain(ref, context));
       let match = this.gateLanguage(chainMatch, ref);
       // Java picks among the overloads of the class it builds by the arguments,
       // as for any other call: `new Builder().append(a, b)` is not the first
@@ -5617,6 +5641,90 @@ export class ReferenceResolver {
   private tclFreeFileViews = new WeakMap<ResolutionContext, ResolutionContext>();
   private tclFreeBases = new WeakMap<ResolutionContext, ResolutionContext>();
   private tclNames: Set<string> | null | undefined;
+
+  /**
+   * What `look` finds for a reference, asked again without the members of C#
+   * `extension` blocks where one of them is no answer. Such a member is named
+   * like a method of its class, and only the arguments recorded for a call
+   * tell which of them it can be of. So a .NET call with none (an older
+   * grammar read the file, or it is Visual Basic or F#) is looked up as if the
+   * blocks were not indexed, and one that gets a member it can't be of, or
+   * nothing though a member has its name, is looked up that way once more.
+   */
+  private lookPastCsharpBlocks(ref: UnresolvedRef, base: ResolutionContext, look: (context: ResolutionContext) => ResolvedRef | null): ResolvedRef | null {
+    if (ref.referenceKind !== 'calls' || !DOTNET_LANGUAGES.has(ref.language)) return look(base);
+    const blocks = this.csharpBlockMembers();
+    if (!blocks) return look(base);
+    if (!csharpRecordedArguments(ref)) return look(this.csharpBlockFreeContext(base, blocks, false));
+    const found = look(base);
+    if (found ? csharpCallCanBeOf(found, ref, base) : !blocks.names.has(ref.referenceName.split('.').pop()!)) return found;
+    const other = look(this.csharpBlockFreeContext(base, blocks, true));
+    return other && csharpCallCanBeOf(other, ref, base) ? other : null;
+  }
+
+  /** `base` without the members of C# `extension` blocks; `keepFiles` leaves them in their file's list, which the type of a block's `x` is read from. */
+  private csharpBlockFreeContext(base: ResolutionContext, blocks: { names: Set<string>; files: Set<string> }, keepFiles: boolean): ResolutionContext {
+    const views = keepFiles ? this.csharpBlockFreeFileViews : this.csharpBlockFreeViews;
+    let view = views.get(base);
+    if (!view) {
+      view = this.csharpBlockFreeView(base, blocks, keepFiles);
+      if (this.kernelSession) bindKernelContext(view, this.kernelSession);
+      views.set(base, view);
+      this.csharpBlockFreeBases.set(view, base);
+    }
+    return view;
+  }
+
+  /** Only a name or a file some member has can lose one; those answers are kept, one list for each, as classExpressionFreeView keeps one for a file. */
+  private csharpBlockFreeView(base: ResolutionContext, { names, files }: { names: Set<string>; files: Set<string> }, keepFiles: boolean): ResolutionContext {
+    const keep = (nodes: Node[]): Node[] => (nodes.some(isCsharpBlockMember) ? nodes.filter((n) => !isCsharpBlockMember(n)) : nodes);
+    const keptBy = <K>(get: (key: K) => Node[]): ((key: K) => Node[]) => {
+      const kept = new Map<K, Node[]>();
+      return (key) => {
+        let nodes = kept.get(key);
+        if (!nodes) kept.set(key, (nodes = keep(get(key))));
+        return nodes;
+      };
+    };
+    const byName = keptBy(base.getNodesByName);
+    const byLowerName = keptBy(base.getNodesByLowerName);
+    const inFile = keptBy(base.getNodesInFile);
+    const lowerNames = new Set([...names].map((n) => n.toLowerCase()));
+    const { getMethodMatches, iterateNodesByKind, getExportedNodesInFile, getNodesInFileNamed } = base;
+    return {
+      ...base,
+      getNodesByName: (name) => (names.has(name) ? byName(name) : base.getNodesByName(name)),
+      getNodesByLowerName: (lowerName) => (lowerNames.has(lowerName) ? byLowerName(lowerName) : base.getNodesByLowerName(lowerName)),
+      getNodesByQualifiedName: (qualifiedName) => keep(base.getNodesByQualifiedName(qualifiedName)),
+      getNodesInFile: (filePath) => (!keepFiles && files.has(filePath) ? inFile(filePath) : base.getNodesInFile(filePath)),
+      getExportedNodesInFile: getExportedNodesInFile ? (filePath) => keep(getExportedNodesInFile(filePath)) : undefined,
+      getNodesInFileNamed: getNodesInFileNamed ? (filePath, name) => keep(getNodesInFileNamed(filePath, name)) : undefined,
+      getNodesByKind: keptBy(base.getNodesByKind),
+      getMethodMatches: getMethodMatches
+        ? (typeName, methodName, language) => keep(getMethodMatches(typeName, methodName, language))
+        : undefined,
+      iterateNodesByKind: iterateNodesByKind
+        ? function* (kind) {
+          for (const n of iterateNodesByKind(kind)) if (!isCsharpBlockMember(n)) yield n;
+        }
+        : undefined,
+    };
+  }
+
+  /** The names of the members of the project's C# `extension` blocks and the files they are in, null when it has none; read once per cache window. */
+  private csharpBlockMembers(): { names: Set<string>; files: Set<string> } | null {
+    if (this.csharpBlocks === undefined) {
+      const members = this.queries.getCsharpBlockMembers();
+      this.csharpBlocks = members.length > 0 ? { names: new Set(members.map((m) => m.name)), files: new Set(members.map((m) => m.filePath)) } : null;
+    }
+    return this.csharpBlocks;
+  }
+
+  /** csharpBlockFreeContext's views by the context each hides from (without and with the members in their file's list), and each view's context; clearCaches drops them. */
+  private csharpBlockFreeViews = new WeakMap<ResolutionContext, ResolutionContext>();
+  private csharpBlockFreeFileViews = new WeakMap<ResolutionContext, ResolutionContext>();
+  private csharpBlockFreeBases = new WeakMap<ResolutionContext, ResolutionContext>();
+  private csharpBlocks: { names: Set<string>; files: Set<string> } | null | undefined;
 
   /** classExpressionFreeContextFor's views, by the context each hides from and what it hides, and each view's context; clearCaches drops both. */
   private classExpressionFreeViews = new WeakMap<ResolutionContext, ResolutionContext>();

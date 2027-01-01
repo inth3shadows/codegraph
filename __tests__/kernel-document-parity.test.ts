@@ -133,6 +133,9 @@ function expectSame(label: string, actual: ExtractionResult, expected: Extractio
 }
 
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
+// The kernel has C# grammar 0.23.5 alone, so that is what TypeScript reads C# with here
+// (docs/grammars/tree-sitter-c-sharp.md); csharp-two-grammars.test.ts has the default.
+process.env.CODEGRAPH_CSHARP_GRAMMAR = '0.23.5';
 let savedEnv: Record<string, string | undefined>;
 
 /** A budget no test reaches by the clock (the timeout pin passes 0). */
@@ -2947,7 +2950,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Razor', () => {
   beforeEach(() => {
     savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
     delete process.env.CODEGRAPH_KERNEL;
-    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all'; // the default set leaves Razor out
     resetKernelForTests();
     kernel = getKernel()!;
   });
@@ -3229,7 +3232,12 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Razor', () => {
   describe('routing', () => {
     const text = '@model Foo\n<Comp />\n@code { void F() { G(); } }\n<script>f();</script>\n';
 
-    it('Razor is routed by default, and the contract lists it as a document', () => {
+    it('Razor is not routed by default, is by name, and the contract lists it as a document', () => {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      expect(kernelRoutes('razor')).toBe(false);
+      expect(tryKernelExtract('Pages/R.razor', text, 'razor')).toBeNull();
+      expect(tryKernelExtract('Views/R.cshtml', text, 'razor')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'razor';
       expect(kernelRoutes('razor')).toBe(true);
       const info = kernel.contractInfo();
       expect(info.documents).toContain('razor');

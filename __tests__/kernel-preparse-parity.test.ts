@@ -202,9 +202,18 @@ const VARIANTS: Array<[string, (t: string) => string]> = [
 ];
 
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS', 'CODEGRAPH_PARSE_TIMEOUT_MS'] as const;
+// The kernel has C# grammar 0.23.5 alone, so that is what TypeScript reads C# with here
+// (docs/grammars/tree-sitter-c-sharp.md); csharp-two-grammars.test.ts has the default.
+process.env.CODEGRAPH_CSHARP_GRAMMAR = '0.23.5';
 let savedEnv: Record<string, string | undefined> = {};
 
 /** The reference: the engine with the kill switch on. */
+/** C# and Razor go to the kernel only by name (kernel/index.ts), so a case of either names it; any other language takes the default route. */
+function routeFor(language: string): void {
+  if (language === 'csharp' || language === 'razor') process.env.CODEGRAPH_KERNEL_LANGS = language;
+  else delete process.env.CODEGRAPH_KERNEL_LANGS;
+}
+
 function reference(filePath: string, text: string, language: Language): ExtractionResult {
   process.env.CODEGRAPH_KERNEL = '0';
   try {
@@ -528,6 +537,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         ['cpp', 'src/a.cpp', CPP_TEXT],
         ['objc', 'src/A.m', OBJC_TEXT],
       ] as const) {
+        routeFor(language);
         expect(hook(language, filePath, text), `${language}: the hook changes the text`).not.toBe(text);
         const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
         expect(direct.calls, language).toEqual([{ fn: 'extractFileAsWritten', language, content: text }]);
@@ -574,6 +584,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
           ['cpp', 'src/a.cpp', CPP_TEXT],
           ['objc', 'src/A.m', OBJC_TEXT],
         ] as const) {
+          routeFor(language);
           const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
           expect(direct.calls, language).toEqual([{ fn: 'extractFile', language, content: hook(language, filePath, text) }]);
           expectSame(`${language} hoisted`, direct.value!, reference(filePath, text, language));
@@ -638,6 +649,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         ['swift', 'src/Defer.swift', 'struct É {\n  typealias C = A\n    & B\n  func f( {\n}\n'],
         ['vbnet', 'src/Defer.vb', 'Module É\n  Sub F(\nEnd Module'],
       ] as const) {
+        routeFor(language);
         for (const entry of ['tryKernelExtract', 'tryKernelExtractRaw'] as const) {
           const file = `${entry}/${filePath}`;
           const first = kernelCalls(() => (entry === 'tryKernelExtract' ? tryKernelExtract : tryKernelExtractRaw)(file, text, language));
@@ -689,6 +701,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
           ['vue', 'src/J.vue', vueJsx],
           ['razor', 'Pages/J.razor', razorJs],
         ] as const) {
+          routeFor(language);
           const routed = kernelCalls(() => tryKernelExtract(filePath, text, language));
           expect(routed.calls.map((c) => c.fn), language).toEqual(['extractDocument']);
           expect(routed.calls[0]!.content === text, `${language}: the document as written`).toBe(true);
@@ -791,6 +804,8 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
   // --- 2. C# --------------------------------------------------------------------
 
   describe('2. C#', () => {
+    beforeEach(() => routeFor('csharp'));
+
     const SHAPES: Array<[string, string]> = [
       ['each directive', '#if A\nclass A {}\n#elif B\nclass B {}\n#else\nclass C {}\n#endif\n'],
       ['#if in an enum', 'enum E\n{\n    A,\n#if DEBUG\n    B,\n#endif\n    C,\n}\n'],
@@ -2224,7 +2239,10 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         return own.apply(kernel, args);
       }) as KernelModule['extractFileAsWritten'];
       try {
-        for (const language of [...LANGS, 'arkts', 'csharp'] as const) tryKernelExtract(`src/ask.${language}`, 'const a = require("./a");\n', language);
+        for (const language of [...LANGS, 'arkts', 'csharp'] as const) {
+          routeFor(language);
+          tryKernelExtract(`src/ask.${language}`, 'const a = require("./a");\n', language);
+        }
       } finally {
         kernel.extractFileAsWritten = own;
       }

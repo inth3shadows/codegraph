@@ -13,6 +13,19 @@
  *   CODEGRAPH_KERNEL_LANGS=<langs|all>  (replaces the default set), or
  *   CODEGRAPH_KERNEL=0                  (kill switch, everything → wasm).
  *
+ * C# and Razor are NOT default-routed (2026-12-31), though the kernel reads
+ * both: which grammar a C# file is read with is the TypeScript extractor's
+ * choice (docs/grammars/tree-sitter-c-sharp.md), and the kernel has one,
+ * 0.23.5. Its walker is at parity with the
+ * extractor on that grammar: C# swept 0-diff on serilog/Newtonsoft.Json/
+ * jellyfin (3,229 files, 2026-07-20) with full-init dump-diffs byte-identical
+ * ×3, files with parse errors included where their text is all ASCII
+ * (2026-12-03, docs/design/kernel-error-trees.md) and its preParse (the `#if`
+ * directives blanked) applied by the kernel itself (2026-12-08); Razor, whose
+ * `@code` / `@functions` / `@{` blocks are C# parts, in emission order on real
+ * projects, damaged, scrambled and random texts.
+ * CODEGRAPH_KERNEL_LANGS=csharp (razor, all) still routes them.
+ *
  * Documents (docs/design/kernel-documents.md): a file of a template format is
  * a document, read whole by the kernel (`codegraph-kernel/src/doc/`,
  * `extractDocument`) by its KIND and the file's language, two things: the
@@ -211,17 +224,6 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // outside ASCII still defers (the compiler's and rust-analyzer's broken
   // test inputs, newer syntax than the grammar's).
   'rust',
-  // R7b (2026-07-20): parity swept 0-diff on serilog/Newtonsoft.Json/jellyfin
-  // (3,229 files byte-parity) + full-init dump-diffs byte-identical ×3. C#
-  // reads its all-ASCII files with parse errors natively too (2026-12-03), on
-  // the same UTF-16 parse as C++, at parity in emission order
-  // (docs/design/kernel-error-trees.md): its scanner asks the platform about
-  // characters, so only a C# file with a parse error and a character outside
-  // ASCII (as its preParse leaves it) still defers. Its preParse (the `#if`
-  // directives blanked) is applied by the kernel itself where the binary
-  // lists `csharp` in `contractInfo().preParse` (2026-12-08), and hoisted
-  // here otherwise.
-  'csharp',
   // R7b (2026-07-20): parity swept 0-diff on sinatra/jekyll/rails (3,763
   // files byte-parity, 0 deferrals — ruby error incidence is 0.00%) +
   // full-init dump-diffs byte-identical ×3. Ruby reads its all-ASCII files
@@ -539,18 +541,6 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // `pascal` file, routed with `pascal` above, at parity in emission order
   // with DfmExtractor on real projects, damaged and scrambled texts. A form
   // has no parts and never defers but for the walkers' own guards.
-  // Razor (`.cshtml` views, `.razor` Blazor components) is at parity in
-  // emission order with the TypeScript extractor on real projects, damaged,
-  // scrambled and random texts: its `@code` / `@functions` / `@{` blocks are
-  // read as C# parts, its `<script>` blocks as JavaScript or TypeScript parts
-  // after their Razor is blanked. A view the kernel cannot be sure of (a
-  // part's walker deferring, a brace or a bracket the reference rescans to
-  // the end past the work budget, Razor in a script nested too deep) defers
-  // and the TypeScript extractor reads it. Its C# blocks and TypeScript
-  // scripts are read from the text their language's preParse writes, and its
-  // JavaScript scripts as written on the tree of the text JavaScript's
-  // preParse writes, each hook applied by the kernel.
-  'razor',
 ]);
 
 /**

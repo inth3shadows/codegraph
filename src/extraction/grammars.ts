@@ -656,11 +656,23 @@ export function isPlayRoutesFile(filePath: string): boolean {
 }
 
 /**
+ * The newer C# grammar, tree-sitter-c-sharp 0.25.2: what a C# file is read with
+ * where it reads the file cleanly (TreeSitterExtractor, and
+ * docs/grammars/tree-sitter-c-sharp.md for why there are two). It is no language
+ * of its own: every list here leaves it out, `getParser('csharp')` is 0.23.5,
+ * and it is loaded, handed to the workers and reset where `csharp` is.
+ */
+const NEWER_CSHARP = 'csharp-next';
+const NEWER_CSHARP_WASM = 'tree-sitter-c_sharp-next.wasm';
+/** A grammar the loader holds: a language's, or the newer C# one. */
+type GrammarKey = GrammarLanguage | typeof NEWER_CSHARP;
+
+/**
  * Caches for loaded grammars and parsers
  */
-const parserCache = new Map<Language, Parser>();
-const languageCache = new Map<Language, WasmLanguage>();
-const unavailableGrammarErrors = new Map<Language, string>();
+const parserCache = new Map<Language | GrammarKey, Parser>();
+const languageCache = new Map<Language | GrammarKey, WasmLanguage>();
+const unavailableGrammarErrors = new Map<GrammarKey, string>();
 
 let parserInitialized = false;
 
@@ -703,8 +715,10 @@ export async function initGrammars(): Promise<void> {
  * tree-sitter-wasms build (ABI 13) has no primary-constructor support and
  * parses `class Foo(...)` as an ERROR that swallows the whole class (#237); we
  * vendor the upstream ABI-15 tree-sitter-c-sharp 0.23.5 wasm, which parses
- * primary constructors natively. Terraform: tree-sitter-wasms does not ship
- * HCL/Terraform at all, so we vendor the prebuilt tree-sitter-terraform.wasm
+ * primary constructors natively, and 0.25.2 beside it (NEWER_CSHARP) for the
+ * files it reads without an error; the kernel has 0.23.5 alone. Terraform:
+ * tree-sitter-wasms does not ship HCL/Terraform at all, so we vendor the
+ * prebuilt tree-sitter-terraform.wasm
  * from @tree-sitter-grammars/tree-sitter-hcl 1.2.0 (Apache-2.0) —
  * byte-identical to the npm package's artifact. ArkTS: tree-sitter-wasms
  * doesn't ship it either; we vendor the prebuilt tree-sitter-arkts.wasm from
@@ -832,7 +846,8 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
 ]);
 
 /** Absolute path of a language's grammar WASM (vendored or tree-sitter-wasms). */
-function resolveWasmPath(lang: GrammarLanguage): string {
+function resolveWasmPath(lang: GrammarKey): string {
+  if (lang === NEWER_CSHARP) return path.join(__dirname, 'wasm', NEWER_CSHARP_WASM);
   const wasmFile = WASM_GRAMMAR_FILES[lang];
   return VENDORED_WASM_LANGS.has(lang)
     ? path.join(__dirname, 'wasm', wasmFile)
@@ -840,7 +855,8 @@ function resolveWasmPath(lang: GrammarLanguage): string {
 }
 
 /**
- * Expand an index set's languages to the grammars actually needed to parse it.
+ * Expand an index set's languages to the grammars actually needed to parse it,
+ * each once; a language with none is left out.
  * SFC languages (svelte/vue/astro) have no grammar of their own — their
  * extractors delegate <script>/frontmatter content to the TS/JS extractor, so
  * those grammars must be loaded even when no plain .ts/.js file is in the index
@@ -850,7 +866,7 @@ function resolveWasmPath(lang: GrammarLanguage): string {
  * bare-script content, <cfscript> tag bodies, and <cfquery> SQL bodies to the
  * cfscript/cfquery grammars (see injections.scm in tree-sitter-cfml).
  */
-function expandGrammarLanguages(languages: Language[]): Language[] {
+function expandGrammarLanguages(languages: Language[]): GrammarKey[] {
   if (languages.some((l) => l === 'svelte' || l === 'vue' || l === 'astro')) {
     languages = [...languages, 'typescript', 'javascript'];
   }
@@ -865,7 +881,18 @@ function expandGrammarLanguages(languages: Language[]): Language[] {
   if (languages.includes('razor')) {
     languages = [...languages, 'csharp', 'typescript', 'javascript'];
   }
-  return languages;
+  const grammars = [...new Set(languages)].filter((lang): lang is GrammarLanguage => lang in WASM_GRAMMAR_FILES);
+  return grammars.includes('csharp') && newerCsharpWanted() ? [...grammars, NEWER_CSHARP] : grammars;
+}
+
+/**
+ * Whether C# may be read with the newer grammar. `CODEGRAPH_CSHARP_GRAMMAR=0.23.5`
+ * is the way back to one grammar: every C# file is then read with 0.23.5, and
+ * the newer one is neither loaded nor missed. An index built before keeps its
+ * rows, so it takes a forced re-index to apply.
+ */
+export function newerCsharpWanted(): boolean {
+  return process.env.CODEGRAPH_CSHARP_GRAMMAR?.trim() !== '0.23.5';
 }
 
 /**
@@ -880,10 +907,7 @@ function expandGrammarLanguages(languages: Language[]): Language[] {
  */
 export async function readGrammarWasmBytes(languages: Language[]): Promise<Record<string, Uint8Array>> {
   const out: Record<string, Uint8Array> = {};
-  const toRead = [...new Set(expandGrammarLanguages(languages))].filter(
-    (lang): lang is GrammarLanguage => lang in WASM_GRAMMAR_FILES
-  );
-  for (const lang of toRead) {
+  for (const lang of expandGrammarLanguages(languages)) {
     try {
       out[lang] = await fsp.readFile(resolveWasmPath(lang));
     } catch {
@@ -907,14 +931,9 @@ export async function loadGrammarsForLanguages(languages: Language[], wasmBytes?
     await initGrammars();
   }
 
-  languages = expandGrammarLanguages(languages);
-
-  // Deduplicate and filter to languages that have WASM grammars and aren't already loaded
-  const toLoad = [...new Set(languages)].filter(
-    (lang): lang is GrammarLanguage =>
-      lang in WASM_GRAMMAR_FILES &&
-      !languageCache.has(lang) &&
-      !unavailableGrammarErrors.has(lang)
+  // The grammars that aren't already loaded
+  const toLoad = expandGrammarLanguages(languages).filter(
+    (lang) => !languageCache.has(lang) && !unavailableGrammarErrors.has(lang)
   );
 
   // Load grammars sequentially to avoid web-tree-sitter WASM race condition on Node 20+
@@ -926,7 +945,8 @@ export async function loadGrammarsForLanguages(languages: Language[], wasmBytes?
       languageCache.set(lang, language);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.warn(`[CodeGraph] Failed to load ${lang} grammar — parsing will be unavailable: ${message}`);
+      const name = lang === NEWER_CSHARP ? 'the newer csharp' : lang;
+      console.warn(`[CodeGraph] Failed to load ${name} grammar — parsing will be unavailable: ${message}`);
       unavailableGrammarErrors.set(lang, message);
     }
   }
@@ -953,6 +973,15 @@ export function isGrammarsInitialized(): boolean {
  * Returns synchronously from pre-loaded cache.
  */
 export function getParser(language: Language): Parser | null {
+  return parserOf(language);
+}
+
+/** The parser of the newer C# grammar, or null where it is not loaded. */
+export function getNewerCsharpParser(): Parser | null {
+  return parserOf(NEWER_CSHARP);
+}
+
+function parserOf(language: Language | GrammarKey): Parser | null {
   if (parserCache.has(language)) {
     return parserCache.get(language)!;
   }
@@ -1477,13 +1506,15 @@ export function getSupportedLanguages(): Language[] {
  * The tree-sitter WASM runtime accumulates fragmented memory over thousands
  * of parses. Deleting and recreating the Parser instance forces the WASM
  * heap to reset, preventing "memory access out of bounds" crashes in
- * large repos.
+ * large repos. C#'s two parsers go together.
  */
 export function resetParser(language: Language): void {
-  const old = parserCache.get(language);
-  if (old) {
-    old.delete();
-    parserCache.delete(language);
+  for (const key of language === 'csharp' ? [language, NEWER_CSHARP] as const : [language]) {
+    const old = parserCache.get(key);
+    if (old) {
+      old.delete();
+      parserCache.delete(key);
+    }
   }
 }
 
@@ -1501,12 +1532,12 @@ export function clearParserCache(): void {
 }
 
 /**
- * Report grammars that failed to load.
+ * Report grammars that failed to load, by language: either of C#'s under `csharp`.
  */
 export function getUnavailableGrammarErrors(): Partial<Record<Language, string>> {
   const out: Partial<Record<Language, string>> = {};
-  for (const [language, message] of unavailableGrammarErrors.entries()) {
-    out[language] = message;
+  for (const [grammar, message] of unavailableGrammarErrors.entries()) {
+    out[grammar === NEWER_CSHARP ? 'csharp' : grammar] = message;
   }
   return out;
 }

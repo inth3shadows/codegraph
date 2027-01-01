@@ -80,11 +80,13 @@ describe('C# field and property initializers', () => {
   let root = '';
   let cg: CodeGraph | undefined;
   let kernel: string | undefined;
+  let langs: string | undefined;
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cs-initializers-'));
     for (const [rel, content] of Object.entries(FILES)) fs.writeFileSync(path.join(root, rel), content);
     kernel = process.env.CODEGRAPH_KERNEL;
+    langs = process.env.CODEGRAPH_KERNEL_LANGS;
   });
 
   afterEach(() => {
@@ -93,11 +95,14 @@ describe('C# field and property initializers', () => {
     fs.rmSync(root, { recursive: true, force: true });
     if (kernel === undefined) delete process.env.CODEGRAPH_KERNEL;
     else process.env.CODEGRAPH_KERNEL = kernel;
+    if (langs === undefined) delete process.env.CODEGRAPH_KERNEL_LANGS;
+    else process.env.CODEGRAPH_KERNEL_LANGS = langs;
   });
 
-  it.each(['default', 'wasm'])('are walked as the member they initialize (%s)', async (backend) => {
+  it.each(['kernel', 'wasm'])('are walked as the member they initialize (%s)', async (backend) => {
     if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
     else delete process.env.CODEGRAPH_KERNEL;
+    process.env.CODEGRAPH_KERNEL_LANGS = 'csharp'; // the kernel reads C# only by name
     cg = await CodeGraph.init(root, { index: true });
     const graph = cg;
     const member = (qualifiedName: string): Node => {

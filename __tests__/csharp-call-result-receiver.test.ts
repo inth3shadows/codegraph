@@ -85,15 +85,18 @@ public class Unrelated
 `,
 };
 
-describe.each(['default', 'wasm'])('C# calls on a bare call link the declared return type\'s method (%s)', (backend) => {
+describe.each(['kernel', 'wasm'])('C# calls on a bare call link the declared return type\'s method (%s)', (backend) => {
   let root = '';
   let cg: CodeGraph | undefined;
   let kernel: string | undefined;
+  let langs: string | undefined;
 
   beforeAll(async () => {
     kernel = process.env.CODEGRAPH_KERNEL;
+    langs = process.env.CODEGRAPH_KERNEL_LANGS;
     if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
     else delete process.env.CODEGRAPH_KERNEL;
+    process.env.CODEGRAPH_KERNEL_LANGS = 'csharp'; // the kernel reads C# only by name
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cs-callresult-'));
     for (const [rel, content] of Object.entries(FILES)) fs.writeFileSync(path.join(root, rel), content);
     cg = await CodeGraph.init(root, { index: true });
@@ -104,6 +107,8 @@ describe.each(['default', 'wasm'])('C# calls on a bare call link the declared re
     if (root) fs.rmSync(root, { recursive: true, force: true });
     if (kernel === undefined) delete process.env.CODEGRAPH_KERNEL;
     else process.env.CODEGRAPH_KERNEL = kernel;
+    if (langs === undefined) delete process.env.CODEGRAPH_KERNEL_LANGS;
+    else process.env.CODEGRAPH_KERNEL_LANGS = langs;
   });
 
   /** `<caller> -> <callee>` for every call edge from Consumer.cs into a `Send`. */

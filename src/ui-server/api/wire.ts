@@ -151,8 +151,11 @@ export function toNodeDetail(node: Node): WireNodeDetail {
   if (node.isStatic) detail.static = true;
   if (node.isAbstract) detail.abstract = true;
   if (node.decorators?.length) detail.decorators = node.decorators;
-  // A Crystal def's hold the resolver's record of what it takes (extraction/crystal-call-record.ts), a Haskell module's its export list.
-  if (node.typeParameters?.length && node.language !== 'crystal' && node.language !== 'haskell') detail.typeParameters = node.typeParameters;
+  // A Crystal def's hold the resolver's record of what it takes (extraction/crystal-call-record.ts), a Haskell module's its export list,
+  // and a C# `extension` block's member's the head the compiler gives it (extraction/csharp-head-record.ts).
+  if (node.typeParameters?.length && node.language !== 'crystal' && node.language !== 'haskell' && node.language !== 'csharp') {
+    detail.typeParameters = node.typeParameters;
+  }
   if (node.returnType) detail.returnType = node.returnType;
   return detail;
 }

@@ -40,6 +40,9 @@ function canon(result: ExtractionResult) {
 const kernelBuilt = fs.existsSync(path.join(__dirname, '..', 'codegraph-kernel', 'prebuilds',
   `${process.platform}-${process.arch}`, 'codegraph-kernel.node'));
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
+// The kernel has C# grammar 0.23.5 alone, so that is what TypeScript reads C# with here
+// (docs/grammars/tree-sitter-c-sharp.md); csharp-two-grammars.test.ts has the default.
+process.env.CODEGRAPH_CSHARP_GRAMMAR = '0.23.5';
 let savedEnv: Record<string, string | undefined>;
 
 describe.skipIf(!kernelBuilt)('collision-only node identity parity (#1349)', () => {

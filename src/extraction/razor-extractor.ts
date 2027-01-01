@@ -1,7 +1,7 @@
 import { Node, Edge, ExtractionResult, ExtractionError, Language, UnresolvedReference } from '../types';
 import { generateNodeId } from './tree-sitter-helpers';
 import { TreeSitterExtractor } from './tree-sitter';
-import { isLanguageSupported } from './grammars';
+import { hasGrammarLoadFailure, isLanguageSupported } from './grammars';
 import { SFC_SCRIPT_ELEMENT, sfcScriptLanguage } from './sfc-script';
 import { blankRazorComments, blankRazorInScript, isJavaScriptBlock } from './razor-script';
 
@@ -270,7 +270,13 @@ export class RazorExtractor {
           'csharp'
         ).extract();
       } catch {
-        continue; // grammar not loaded / parse failure — skip this block
+        continue; // parse failure — skip this block
+      }
+      // A C# grammar that did not load is the view's failure, as it is a C#
+      // file's: without it the view would be stored with its links gone (#2335).
+      if (hasGrammarLoadFailure(result.errors)) {
+        this.errors.push(...result.errors);
+        return;
       }
       // The synthetic wrapper adds one line before the block content; map ref
       // lines back to the .razor file (display only — coverage is line-agnostic).

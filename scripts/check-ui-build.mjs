@@ -104,7 +104,8 @@ const wasmDir = join(root, 'dist', 'extraction', 'wasm');
 
 /**
  * The grammars the syntax classification is gated on — the eight languages
- * CG-57 measured parity against, plus the two the TS family needs. Every one is
+ * CG-57 measured parity against, plus the two the TS family needs, and the
+ * second C# grammar, without which no C# file is indexed. Every one is
  * vendored (see VENDORED_WASM_LANGS), so all of them must be in this directory
  * rather than resolved out of node_modules.
  */
@@ -117,6 +118,7 @@ const GATE_GRAMMARS = [
   'tree-sitter-rust.wasm',
   'tree-sitter-swift.wasm',
   'tree-sitter-c_sharp.wasm',
+  'tree-sitter-c_sharp-next.wasm',
   'tree-sitter-ruby.wasm',
   'tree-sitter-php.wasm',
 ];

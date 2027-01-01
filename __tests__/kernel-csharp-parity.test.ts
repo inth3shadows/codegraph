@@ -35,7 +35,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { tryKernelExtract, resetKernelForTests } from '../src/extraction/kernel';
+import { kernelRoutes, kernelSupports, resetKernelForTests, tryKernelExtract } from '../src/extraction/kernel';
 import type { ExtractionResult } from '../src/types';
 
 const KERNEL_PATH = path.join(
@@ -63,6 +63,9 @@ function canon(result: ExtractionResult): { nodes: string[]; edges: string[]; re
 }
 
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
+// The kernel has C# grammar 0.23.5 alone, so that is what TypeScript reads C# with here
+// (docs/grammars/tree-sitter-c-sharp.md); csharp-two-grammars.test.ts has the default.
+process.env.CODEGRAPH_CSHARP_GRAMMAR = '0.23.5';
 let savedEnv: Record<string, string | undefined>;
 
 describe.skipIf(!kernelBuilt)('kernel C# extraction parity', () => {
@@ -253,6 +256,21 @@ describe.skipIf(!kernelBuilt)('kernel C# extraction parity', () => {
       assertParity(`micro/${m.name.replace(/[^a-z0-9]+/gi, '-')}.cs`, m.source, m.minNodes);
     });
   }
+
+  it('C# goes to the kernel only by name: the default route is the wasm extractor', () => {
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    expect(kernelSupports('csharp')).toBe(true);
+    expect(kernelRoutes('csharp')).toBe(false);
+    expect(tryKernelExtract('src/A.cs', 'class A { }\n', 'csharp')).toBeNull();
+    for (const langs of ['csharp', 'all']) {
+      process.env.CODEGRAPH_KERNEL_LANGS = langs;
+      expect(kernelRoutes('csharp'), langs).toBe(true);
+      expect(tryKernelExtract('src/A.cs', 'class A { }\n', 'csharp'), langs).not.toBeNull();
+    }
+    process.env.CODEGRAPH_KERNEL_LANGS = 'razor';
+    expect(kernelRoutes('csharp')).toBe(false);
+  });
 
   it('an all-ASCII file with parse errors is read by the kernel at parity; one outside ASCII defers to the wasm extractor', () => {
     // Policy Ascii (docs/design/kernel-error-trees.md): the kernel parses an all-ASCII text with

@@ -211,6 +211,9 @@ export function namedArgCount(argsNode: SyntaxNode | null | undefined): number {
   return argsNode.namedChildren.filter((c) => c.type !== 'comment').length;
 }
 
+/** What ends a line for tree-sitter-c-sharp. */
+const DOC_LINE_BREAK = /\r\n|[\n\r\u0085\u2028\u2029]/;
+
 /**
  * Get the docstring/comment preceding a node
  *
@@ -234,6 +237,9 @@ export function namedArgCount(argsNode: SyntaxNode | null | undefined): number {
  * `//go:embed static` or `//nolint:errcheck`, out of the docstring's text, as
  * go doc does. They still count as comments when the other options decide
  * where the docstring starts. Default: off.
+ *
+ * `lineRuns` reads each line of a `documentation_comment` as a comment of its
+ * own: the newer C# grammar gives a run of `///` lines as one node. Default: off.
  */
 export function getPrecedingDocstring(
   node: SyntaxNode,
@@ -241,7 +247,8 @@ export function getPrecedingDocstring(
   stepOver: readonly string[] = [],
   skipTrailing = false,
   skipDetached = false,
-  skipDirectives = false
+  skipDirectives = false,
+  lineRuns = false
 ): string | undefined {
   // Climb out of any wrapper(s) so a comment preceding the WHOLE construct
   // (export-, decorator-, or const-arrow-wrapped) is reachable as a sibling.
@@ -303,7 +310,14 @@ export function getPrecedingDocstring(
 
   // Strip each comment's syntax markers (language-aware), then join.
   return docComments
-    .map((c) => cleanCommentMarkers(getNodeText(c, source)))
+    .flatMap((c) => {
+      const text = getNodeText(c, source);
+      if (!lineRuns || c.type !== 'documentation_comment') return [text];
+      const lines = text.split(DOC_LINE_BREAK);
+      if (lines[lines.length - 1] === '') lines.pop(); // the node takes in its last line break
+      return lines;
+    })
+    .map(cleanCommentMarkers)
     .join('\n')
     .trim();
 }

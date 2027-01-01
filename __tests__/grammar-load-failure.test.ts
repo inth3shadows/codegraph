@@ -29,6 +29,7 @@ vi.mock('../src/extraction/grammars', async (importOriginal) => {
   return {
     ...actual,
     getParser: (language: Language) => (failing.has(language) ? null : actual.getParser(language)),
+    getNewerCsharpParser: () => (failing.has('csharp-next') ? null : actual.getNewerCsharpParser()),
   };
 });
 
@@ -163,5 +164,34 @@ describe('grammar load failures are never stored (#2335)', () => {
     // symbols gone, with a nonzero node count hiding it.
     expect(cg.getFile('src/Counter.svelte')!.nodeCount).toBe(before.nodeCount);
     expect(names(cg, 'src/Counter.svelte')).toContain('increment');
+  });
+
+  it.each([
+    ['src/Order.cs', 'public class Order\n{\n    public void Pay() { Total(); }\n    int Total() => 1;\n}\n', '// edited\n', ['Order', 'Pay', 'Total']],
+    ['src/Cart.razor', '@code {\n    void Pay() { new Order().Pay(); }\n}\n', '<p>edited</p>\n', ['Cart']],
+  ])('%s keeps its rows when the newer C# grammar failed to load', async (file, source, edit, symbols) => {
+    const calls = (): number => cg.getNodesInFile(file).flatMap((n) => cg.getOutgoingEdges(n.id)).filter((e) => e.kind !== 'contains').length;
+    fs.writeFileSync(path.join(dir, 'src', 'Order.cs'), 'public class Order\n{\n    public void Pay() { }\n}\n');
+    fs.writeFileSync(path.join(dir, file), source);
+    cg = await CodeGraph.init(dir);
+    await cg.indexAll();
+    const before = cg.getFile(file)!;
+    const linked = calls();
+    expect(linked).toBeGreaterThan(0);
+    expect(names(cg, file)).toEqual(expect.arrayContaining(symbols));
+
+    failing.add('csharp-next');
+    fs.appendFileSync(path.join(dir, file), edit);
+    const failed = await cg.sync();
+    expect(failed.failedFilePaths).toContain(file);
+    expect(cg.getFile(file)!.contentHash).toBe(before.contentHash);
+    expect(cg.getFile(file)!.errors ?? []).toEqual([]);
+    expect(names(cg, file)).toEqual(expect.arrayContaining(symbols));
+    expect(calls()).toBe(linked);
+
+    failing.clear();
+    await cg.sync();
+    expect(cg.getFile(file)!.contentHash).not.toBe(before.contentHash);
+    expect(calls()).toBe(linked);
   });
 });

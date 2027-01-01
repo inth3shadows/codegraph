@@ -45,6 +45,9 @@ const DIST_KERNEL = path.join(REPO, 'dist', 'extraction', 'kernel');
 const distBuilt = fs.existsSync(path.join(DIST_KERNEL, 'index.js'));
 
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
+// The kernel has C# grammar 0.23.5 alone, so that is what TypeScript reads C# with here
+// (docs/grammars/tree-sitter-c-sharp.md); csharp-two-grammars.test.ts has the default.
+process.env.CODEGRAPH_CSHARP_GRAMMAR = '0.23.5';
 let savedEnv: Record<string, string | undefined>;
 
 /** Full objects, in emission order: order decides row ids downstream. */

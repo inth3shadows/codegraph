@@ -4,7 +4,7 @@
  * Handles parsing source code and extracting structural information.
  */
 
-import { Node as SyntaxNode, Tree } from 'web-tree-sitter';
+import { Node as SyntaxNode, Parser, Tree } from 'web-tree-sitter';
 import * as path from 'path';
 import {
   Language,
@@ -15,7 +15,7 @@ import {
   ExtractionError,
   UnresolvedReference,
 } from '../types';
-import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
+import { getNewerCsharpParser, getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded, newerCsharpWanted } from './grammars';
 import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
@@ -55,6 +55,8 @@ import { pushAll } from '../utils';
 import { indexedMemberName } from '../search/object-member-names';
 import { importTypeModule, importTypeRecord } from './import-type-record';
 import { crystalCallRecord, crystalDefRecord, recordCrystalTypeHead } from './languages/crystal';
+import { csharpHeadRecord } from './csharp-head-record';
+import { csharpCallRecord } from './csharp-call-record';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -359,24 +361,59 @@ const CHAIN_TEXT_MAX = 1000;
 const CHAIN_STEPS_MAX = 32;
 const CHAIN_TAIL_MAX = 200;
 
+/**
+ * What a C# `?.` applies to, for the side after it. The newer grammar reads
+ * `a?.B(1).C()` as an access on `a` whose other side is `.B(1).C()`: a call
+ * there holds neither its receiver's text nor the place the expression starts.
+ */
+interface CsharpAccess {
+  /** What the `?.` is written after: `a`. */
+  condition: SyntaxNode;
+  /** The first node of the whole expression, past any `?.` further left. */
+  head: SyntaxNode;
+}
+/** Each `?.` of a file, by where the side after it starts. Empty but for C# read with its newer grammar. */
+type CsharpAccesses = ReadonlyMap<number, CsharpAccess>;
+const NO_ACCESSES: CsharpAccesses = new Map();
+/** What a cast's value may be made of around the call it starts with: `-await A.B<T>(x).C[0]!?.D`. */
+const CSHARP_CHAIN_STEPS: ReadonlySet<string> = new Set([
+  'invocation_expression', 'member_access_expression', 'element_access_expression', 'postfix_unary_expression', 'await_expression',
+  'conditional_access_expression', 'prefix_unary_expression',
+]);
+
+/** Where the text of `node`'s chain starts: at `a` for the `.B(1)` of `a?.B(1)`. */
+function chainStart(node: SyntaxNode, accesses: CsharpAccesses): number {
+  return accesses.get(node.startIndex)?.head.startIndex ?? node.startIndex;
+}
+
+/** The step a chain is written on: a node's first, or what a C# `?.` is written after. */
+function chainStep(node: SyntaxNode, accesses: CsharpAccesses): SyntaxNode | null {
+  if (accesses.size > 0 && (node.type === 'member_binding_expression' || node.type === 'element_binding_expression')) {
+    const access = accesses.get(node.startIndex);
+    if (access) return access.condition;
+  }
+  return node.namedChild(0);
+}
+
 /** Whether `node` is a chain too long and too deep to keep: told in at most CHAIN_STEPS_MAX steps, its text unread. */
-function isDeepChain(node: SyntaxNode): boolean {
-  if (node.endIndex - node.startIndex <= CHAIN_TEXT_MAX) return false;
+function isDeepChain(node: SyntaxNode, accesses: CsharpAccesses = NO_ACCESSES): boolean {
+  if (node.endIndex - chainStart(node, accesses) <= CHAIN_TEXT_MAX) return false;
   let cur: SyntaxNode | null = node;
   for (let i = 0; i < CHAIN_STEPS_MAX; i++) {
-    cur = cur.namedChild(0);
+    cur = chainStep(cur, accesses);
     if (!cur) return false;
   }
   return true;
 }
 
 /** The text of a call's receiver or callee as written, or `(...)` and its last steps when it is a deep chain. */
-function chainText(node: SyntaxNode, source: string): string {
-  if (!isDeepChain(node)) return getNodeText(node, source);
+function chainText(node: SyntaxNode, source: string, accesses: CsharpAccesses = NO_ACCESSES): string {
+  const start = chainStart(node, accesses);
+  if (!isDeepChain(node, accesses)) return source.substring(start, node.endIndex);
   let kept = node.endIndex;
-  for (let cur = node.namedChild(0); cur; cur = cur.namedChild(0)) {
+  for (let cur = chainStep(node, accesses); cur; cur = chainStep(cur, accesses)) {
     // In parentheses or behind an operator, a step's end is not the chain's.
-    if (cur.startIndex !== node.startIndex || node.endIndex - cur.endIndex > CHAIN_TAIL_MAX) break;
+    if (chainStart(cur, accesses) !== start || node.endIndex - cur.endIndex > CHAIN_TAIL_MAX) break;
     kept = cur.endIndex;
   }
   return `(...)${source.substring(kept, node.endIndex)}`;
@@ -1030,6 +1067,23 @@ interface CfmlQuerySite {
   refs: UnresolvedReference[];
 }
 
+/** The most `is` words a C# text may hold and still be given to the newer grammar. */
+const NEWER_CSHARP_IS_WORDS = 1_000;
+
+/**
+ * Whether a C# text holds more `is` words than that. The newer grammar crashes
+ * the wasm runtime ("memory access out of bounds") on about 2,040 type tests in
+ * one unbroken chain, `v is A || v is B || …`, and no time budget stops it.
+ * Every `is` counts, in a comment or a string too, so that this stays one quick
+ * pass over the text: the most in any of 7,047 real files is 532.
+ */
+function holdsTooManyIsWords(text: string): boolean {
+  const word = /\bis\b/g;
+  let count = 0;
+  while (word.test(text)) if (++count > NEWER_CSHARP_IS_WORDS) return true;
+  return false;
+}
+
 export class TreeSitterExtractor {
   /**
    * The node's prose, from either place it can live: a preceding comment
@@ -1047,7 +1101,8 @@ export class TreeSitterExtractor {
       this.extractor?.docstringStepOverTypes,
       this.extractor?.docstringSkipsTrailingComments,
       this.extractor?.docstringSkipsDetachedComments,
-      this.extractor?.docstringSkipsDirectives
+      this.extractor?.docstringSkipsDirectives,
+      this.newerCsharp
     );
     const body = this.extractor?.getBodyDocstring?.(node, this.source);
     if (preceding && body) return `${preceding}\n\n${body}`;
@@ -1151,6 +1206,14 @@ export class TreeSitterExtractor {
   // A Go candidate also keeps the value container it came from: the flush
   // reads its scope from there when the function shadows the name (#2596).
   private fnRefCandidates: Array<FnRefCandidate & { fromNodeId: string; goNode?: SyntaxNode }> = [];
+  /**
+   * Whether the tree is the newer C# grammar's. What that grammar writes in
+   * another way than 0.23.5 is read only where this is set, so a C# file read
+   * with 0.23.5 gives what the kernel, which is on 0.23.5, gives.
+   */
+  private newerCsharp = false;
+  /** The `?.` accesses the walk has come through so far (the newer C# grammar's trees only). */
+  private readonly csharpAccesses = new Map<number, CsharpAccess>();
   /** The Rust macros this file declares to take Rust code (rustDeclaredExpressionMacros); null until a macro is met. */
   private rustDeclaredMacros: ReadonlySet<string> | null = null;
   /**
@@ -1249,7 +1312,11 @@ export class TreeSitterExtractor {
     }
 
     const parser = getParser(this.language);
-    if (!parser) {
+    // C# has two grammars, and a missing one is a missing grammar: reading the
+    // file with the other would quietly change its graph.
+    const newerCsharp = this.language === 'csharp' && newerCsharpWanted();
+    const newerParser = newerCsharp ? getNewerCsharpParser() : null;
+    if (!parser || (newerCsharp && !newerParser)) {
       return {
         nodes: [],
         edges: [],
@@ -1297,7 +1364,8 @@ export class TreeSitterExtractor {
       }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
-      this.tree = parseWithinBudget(parser, parsed, this.language, budgetMs);
+      if (newerParser) this.tree = this.readWithNewerCsharp(newerParser, parsed, budgetMs / 4);
+      this.tree ??= parseWithinBudget(parser, parsed, this.language, budgetMs);
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
       }
@@ -1426,6 +1494,28 @@ export class TreeSitterExtractor {
       errors: this.errors,
       durationMs: Date.now() - startTime,
     };
+  }
+
+  /**
+   * The newer C# grammar's tree of `text`, or null for a file that is
+   * 0.23.5's to read, and is then read exactly as with that grammar alone: one
+   * the newer grammar reports an error in (it recovers worse from an `#if`
+   * whose branches are kept side by side, or a missing brace, and loses the
+   * class around them), one that declares a `union`, which nothing here reads
+   * yet, and one it does not finish in `budgetMs` (a class without its `{`
+   * takes it time out of proportion). It is not given a text that could crash
+   * it (holdsTooManyIsWords).
+   */
+  private readWithNewerCsharp(parser: Parser, text: string, budgetMs: number): Tree | null {
+    if (holdsTooManyIsWords(text)) return null;
+    const tree = parseWithinBudget(parser, text, this.language, budgetMs);
+    if (!tree) return null;
+    if (tree.rootNode.hasError || (/\bunion\b/.test(text) && tree.rootNode.descendantsOfType('union_declaration').length > 0)) {
+      tree.delete();
+      return null;
+    }
+    this.newerCsharp = true;
+    return tree;
   }
 
   /**
@@ -1976,6 +2066,18 @@ export class TreeSitterExtractor {
       }
     }
 
+    // The type a C# 14 `extension(IBuilder builder) { … }` block extends is
+    // referenced by the class around it: the block mints no node of its own.
+    // The block's own type parameters (`extension<T>(List<T> source)`) are no
+    // types.
+    if (this.newerCsharp && nodeType === 'receiver_parameter') {
+      const extended = getChildByField(node, 'type');
+      const owner = this.nodeStack[this.nodeStack.length - 1];
+      const declared = node.parent?.namedChildren.find((c: SyntaxNode) => c.type === 'type_parameter_list')?.namedChildren ?? [];
+      const own = new Set(declared.map((p: SyntaxNode) => getChildByField(p, 'name')?.text ?? ''));
+      if (extended && owner) this.walkCsharpTypePosition(extended, owner, own);
+    }
+
     // C# block namespaces scope only their own body: serilog's Guard.cs opens
     // `namespace JetBrains.Annotations { … }` and then declares `static class
     // Guard` at the top level, and a file's second namespace is its own. A
@@ -2005,6 +2107,7 @@ export class TreeSitterExtractor {
     // below (the captured container types have no other handler there), so it
     // can never shadow or be shadowed by an extraction branch.
     this.maybeCaptureFnRefs(node, nodeType);
+    if (this.newerCsharp && nodeType === 'conditional_access_expression') this.noteCsharpAccess(node);
 
     // `window.App = {…}` / `App.utils = {…}`: the object's functions are the
     // path's members (#2300). Its whole subtree is handled there.
@@ -2450,6 +2553,10 @@ export class TreeSitterExtractor {
       const takes = crystalDefRecord(node);
       if (takes) newNode.typeParameters = takes;
     }
+    if (this.newerCsharp && (kind === 'method' || kind === 'property')) {
+      const head = csharpHeadRecord(node, name, this.source);
+      if (head) newNode.typeParameters = head;
+    }
 
     this.nodes.push(newNode);
     if (!this.nodesById.has(newNode.id)) this.nodesById.set(newNode.id, newNode);
@@ -2511,7 +2618,13 @@ export class TreeSitterExtractor {
     if (!pkgName) return null;
 
     const typeParameters = this.extractor.getPackageRecord?.(pkgNode, this.source);
-    const ns = this.createNode('namespace', pkgName, pkgNode, typeParameters ? { typeParameters } : undefined);
+    // The newer C# grammar puts the rest of the file inside `namespace X;`; the
+    // node is the declaration, as a Java `package` is.
+    const end = this.newerCsharp ? pkgNode.children.find((c) => c?.type === ';')?.endPosition : undefined;
+    const ns = this.createNode('namespace', pkgName, pkgNode, {
+      ...(typeParameters ? { typeParameters } : {}),
+      ...(end ? { endLine: end.row + 1, endColumn: end.column } : {}),
+    });
     return ns?.id ?? null;
   }
 
@@ -6216,6 +6329,19 @@ export class TreeSitterExtractor {
     });
   }
 
+  /**
+   * Keep what a C# `?.` applies to for the calls on its other side, which the
+   * walk comes to next (see CsharpAccess). Kept on the way down: asking each
+   * call for its parents would walk the tree from its root every time.
+   */
+  private noteCsharpAccess(node: SyntaxNode): void {
+    const condition = getChildByField(node, 'condition');
+    const after = node.namedChildren.filter((c: SyntaxNode) => c.type !== 'comment' && c.type !== 'documentation_comment').pop();
+    if (!condition || !after || after.startIndex <= condition.startIndex) return;
+    const head = this.csharpAccesses.get(node.startIndex)?.head ?? condition;
+    this.csharpAccesses.set(after.startIndex, { condition, head });
+  }
+
   private collectCfmlQueryExpressions(node: SyntaxNode): void {
     if (this.cfmlQueryBounds) {
       // Only the outer batch may collect nested query text. A rejected join
@@ -7520,10 +7646,10 @@ export class TreeSitterExtractor {
           const methodName = nameNode ? getNodeText(nameNode, this.source) : '';
           if (recv && recv.type === 'invocation_expression' && methodName) {
             const innerFunc = getChildByField(recv, 'function');
-            const innerCallee = innerFunc ? chainText(innerFunc, this.source).replace(/\s+/g, '') : '';
+            const innerCallee = innerFunc ? chainText(innerFunc, this.source, this.csharpAccesses).replace(/\s+/g, '') : '';
             calleeName = innerCallee ? `${innerCallee}().${methodName}` : methodName;
           } else {
-            calleeName = chainText(func, this.source);
+            calleeName = chainText(func, this.source, this.csharpAccesses);
           }
         } else if (TS_JS_CHAIN_LANGUAGES.has(this.language)) {
           // A callee that names nothing — a call, a function, a subscript —
@@ -7535,7 +7661,7 @@ export class TreeSitterExtractor {
           calleeName = named.name;
           refStart = named.at.startPosition;
         } else {
-          calleeName = chainText(func, this.source);
+          calleeName = chainText(func, this.source, this.csharpAccesses);
         }
       }
     }
@@ -7546,6 +7672,8 @@ export class TreeSitterExtractor {
     // such call went unlinked (#2906). Spell the chain with plain dots.
     // Mirrored in the kernel's extract_call (csharp.rs).
     if (calleeName && this.language === 'csharp') calleeName = calleeName.replace(/[?!]\./g, '.');
+    // `a?.B()` is a call at `a`, as `a.B()` is.
+    if (this.newerCsharp) refStart = this.csharpAccesses.get(node.startIndex)?.head.startPosition ?? refStart;
 
     // Parenthesized type conversions — Go `(*T)(x)` / `(T)(x)` (and a
     // parenthesized callee generally) parse as a call whose "function" is a
@@ -7596,12 +7724,14 @@ export class TreeSitterExtractor {
     }
 
     if (calleeName) {
+      const passes = this.newerCsharp ? csharpCallRecord(node) : undefined;
       this.unresolvedReferences.push({
         fromNodeId: callerId,
         referenceName: calleeName,
         referenceKind: 'calls',
         line: refStart.row + 1,
         column: refStart.column,
+        ...(passes ? { candidates: passes } : {}),
       });
     }
   }
@@ -7886,6 +8016,37 @@ export class TreeSitterExtractor {
 
     if (this.language === 'vbnet') {
       this.extractVbMemberRead(node, knownParent, ownerId);
+      return;
+    }
+
+    if (this.newerCsharp && node.type === 'is_expression') {
+      // C# `x is Mode.On`: the newer grammar reads what is tested as a type,
+      // since only the declarations can tell a type from a constant. Its first
+      // name is the receiver.
+      let first = getChildByField(node, 'right');
+      if (first?.type !== 'qualified_name') return;
+      while (first?.type === 'qualified_name') first = getChildByField(first, 'qualifier');
+      if (first?.type !== 'identifier') return;
+      const text = getNodeText(first, this.source);
+      if (/^[A-Z][A-Za-z0-9_]*$/.test(text)) this.pushStaticMemberRef(text, ownerId, first);
+      return;
+    }
+
+    if (this.newerCsharp && node.type === 'cast_expression') {
+      // C# `(T)Json.Read<T>(s)`: a call with written type arguments links to
+      // nothing, so under a cast the type it is called on is referenced, as it
+      // is where 0.23.5 reads `(T)Json.Read < T > (s)`, two comparisons. Found
+      // from the cast down, one step a link.
+      let step = getChildByField(node, 'value');
+      while (step && CSHARP_CHAIN_STEPS.has(step.type)) {
+        const inner: SyntaxNode | null = step.namedChild(0);
+        if (step.type === 'invocation_expression' && inner?.type === 'member_access_expression' && getChildByField(inner, 'name')?.type === 'generic_name') {
+          const type = getChildByField(inner, 'expression');
+          const text = type?.type === 'identifier' ? getNodeText(type, this.source) : '';
+          if (/^[A-Z][A-Za-z0-9_]*$/.test(text)) this.pushStaticMemberRef(text, ownerId, type!);
+        }
+        step = inner;
+      }
       return;
     }
 
@@ -8680,6 +8841,7 @@ export class TreeSitterExtractor {
       // Function-as-value capture (#756) — function bodies are walked here,
       // not in visitNode, so the capture hook must fire in both walkers.
       this.maybeCaptureFnRefs(node, nodeType);
+      if (this.newerCsharp && nodeType === 'conditional_access_expression') this.noteCsharpAccess(node);
 
       // A named object literal in a body — an IIFE's `const App = {…}`, a
       // handler map in a function — owns its function members as one at
@@ -9790,16 +9952,17 @@ export class TreeSitterExtractor {
   /**
    * Walk a C# subtree that is KNOWN to be in a type position
    * (return type, parameter type, property type, field type, generic
-   * argument). Identifiers here are type names, not parameter names.
+   * argument). Identifiers here are type names, not parameter names, but for
+   * the type parameters in `own`.
    */
-  private walkCsharpTypePosition(node: SyntaxNode, fromNodeId: string): void {
+  private walkCsharpTypePosition(node: SyntaxNode, fromNodeId: string, own?: ReadonlySet<string>): void {
     // `predefined_type` is int/string/bool/etc. — never a project ref.
     if (node.type === 'predefined_type') return;
 
     // Bare type name: `Foo` in `Foo bar`, or the `Foo` inside `List<Foo>`.
     if (node.type === 'identifier') {
       const name = getNodeText(node, this.source);
-      if (name && !this.BUILTIN_TYPES.has(name)) {
+      if (name && !this.BUILTIN_TYPES.has(name) && !own?.has(name)) {
         this.unresolvedReferences.push({
           fromNodeId,
           referenceName: name,
@@ -9835,7 +9998,7 @@ export class TreeSitterExtractor {
     // type field.
     if (node.type === 'tuple_element') {
       const t = getChildByField(node, 'type');
-      if (t) this.walkCsharpTypePosition(t, fromNodeId);
+      if (t) this.walkCsharpTypePosition(t, fromNodeId, own);
       return;
     }
 
@@ -9846,7 +10009,7 @@ export class TreeSitterExtractor {
     // Identifiers reached here are all type-positional (parameter/field
     // names are gated out before we descend).
     for (const child of node.namedChildren) {
-      if (child) this.walkCsharpTypePosition(child, fromNodeId);
+      if (child) this.walkCsharpTypePosition(child, fromNodeId, own);
     }
   }
 
