@@ -33,6 +33,7 @@ import { ambientModuleDeclarations, declaringFileAnswers, inBlock, isDeclaration
 import { leavesWorkspaceRoot } from './workspace-packages';
 import { isMinifiedContent } from '../extraction/generated-detection';
 import { readCrystalTypeRecord } from '../extraction/crystal-type-record';
+import { csharpRecordedHead } from '../extraction/csharp-head-record';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { isFsharpCandidateInScope, clearFsharpScopeCaches } from './fsharp-scope';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
@@ -10814,9 +10815,13 @@ function csharpPastAttributes(text: string, from: number): number {
 
 /**
  * A C# declaration's source from past its attributes: its node starts at them,
- * so its first line may be `[MethodImpl(…)]`, and more of them may follow.
+ * so its first line may be `[MethodImpl(…)]`, and more of them may follow. Of a
+ * member of an `extension` block, the head recorded for it, which its own lines
+ * don't hold (extraction/csharp-head-record.ts).
  */
 function csharpDeclarationSource(node: Node, context: ResolutionContext): string {
+  const recorded = csharpRecordedHead(node);
+  if (recorded !== undefined) return recorded;
   const lines = context.getFileLines?.(node.filePath) ?? context.readFile(node.filePath)?.split(/\r?\n/) ?? [];
   const source = lines.slice(node.startLine - 1, node.endLine).join('\n');
   return source.slice(csharpPastAttributes(source, 0));
@@ -28834,14 +28839,22 @@ function typeParameterBound(typeName: string, ref: UnresolvedRef, context: Resol
   return typeParameterBoundIn(typeName, around, context);
 }
 
+/** A bound of a C# type parameter that names no type and has another after it: `notnull` in `where T : notnull, Cart`. */
+const CSHARP_KEYWORD_BOUND = /(:\s*)(?:class|struct|notnull|unmanaged)\b\??\s*,\s*/g;
+
+/** A declaration's first lines, up to its body. */
+function sourceHead(n: Node, context: ResolutionContext): string {
+  const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
+  return lines.slice(n.startLine - 1, n.startLine + 5).join(' ').split('{')[0]!;
+}
+
 /** {@link typeParameterBound}, over the heads of the given declarations. */
 function typeParameterBoundIn(typeName: string, decls: Node[], context: ResolutionContext): string | null | undefined {
   if (!/^[A-Z]\w*$/.test(typeName)) return undefined;
   const t = typeName;
   let declared = false;
   for (const n of decls) {
-    const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
-    const head = lines.slice(n.startLine - 1, n.startLine + 5).join(' ').split('{')[0]!;
+    const head = csharpRecordedHead(n)?.replace(CSHARP_KEYWORD_BOUND, '$1') ?? sourceHead(n, context);
     const bound = new RegExp(`[<,]\\s*(?:in\\s+|out\\s+|reified\\s+)?${t}\\s*(?:extends|:)\\s*([A-Z][\\w.]*)`).exec(head)?.[1] ??
       new RegExp(`\\bwhere\\s+${t}\\s*:\\s*([A-Z][\\w.]*)`).exec(head)?.[1];
     if (bound) return bound.split('.').pop()!;
@@ -28950,81 +28963,37 @@ function enclosingScopeStartLine(ref: UnresolvedRef, context: ResolutionContext)
 const fileScan = pythonNameScan;
 
 /**
- * A C# `extension(T x) { … }` block: the line its header starts on, `x` ('' for
- * `extension(T)`), `T` as a receiver's type is read (null when it can't be),
- * and what `x` is by it: `T` again, or its bound when it is a type parameter.
+ * The C# `extension(T x) { … }` block around a member of it: the line the
+ * member starts on, `x` ('' for a static member and for `extension(T)`), `T` as
+ * a receiver's type is read (null when it can't be), and what `x` is by it: `T`
+ * again, or its bound when it is a type parameter.
  */
 type CsharpExtensionBlock = { start: number; receiver: string; written: string | null; type: string | null };
 
-/** What the reader of a C# file's `extension` blocks stops at or steps over: a comment, a directive, a string, a character, the word, a brace, a `;`. */
-const CSHARP_BLOCK_TOKEN = /\/\/.*|(?<![^\n])[ \t]*#.*|\/\*[\s\S]*?(?:\*\/|$)|("""+)[\s\S]*?(?:\1|$)|(?:@\$?|\$@)"(?:[^"]|"")*"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)+'|\bextension\b|[{};]/g;
-
-/**
- * The C# `extension(T x) { … }` block on each line of a file. The block has no
- * node, so nothing else says what its members' `x` is. None in a file grammar
- * 0.23.5 read: there the block is a method named `extension`, or, with type
- * parameters, ends the class around it.
- */
+/** The C# `extension` block of the member on each line of a file, from the head recorded for it (extraction/csharp-head-record.ts). */
 function csharpExtensionBlocks(filePath: string, context: ResolutionContext): ReadonlyArray<CsharpExtensionBlock | undefined> {
   return fileScan(context, `csharp-extension-blocks\0${filePath}`, () => {
     const at: Array<CsharpExtensionBlock | undefined> = [];
-    const text = context.readFile(filePath) ?? '';
-    if (!/\bextension\s*[<(]/.test(text)) return at;
-    const nodes = context.getNodesInFile(filePath);
-    if (nodes.some((n) => n.kind === 'method' && n.name === 'extension')) return at;
-    const classes = nodes.filter((n) => n.kind === 'class');
-    let line = 1;
-    let counted = 0;
-    const lineAt = (index: number): number => {
-      for (; counted < index; counted++) if (text.charCodeAt(counted) === 10) line++;
-      return line;
-    };
-    let past = 0; // the end of the token before
-    let head = -1; // where a header being read starts
-    let block: CsharpExtensionBlock | undefined;
-    let depth = 0;
-    for (const m of text.matchAll(CSHARP_BLOCK_TOKEN)) {
-      const [token] = m;
-      if (block) {
-        if (token === '{') depth++;
-        else if (token === '}' && --depth === 0) {
-          const end = lineAt(m.index);
-          const column = m.index - text.lastIndexOf('\n', m.index);
-          const { start } = block;
-          if (classes.some((n) => n.startLine <= start && (n.endLine > end || (n.endLine === end && n.endColumn > column)))) {
-            for (let i = start; i <= end; i++) at[i] = block;
-          }
-          block = undefined;
-        }
-      } else if (token === 'extension') {
-        // A declaration starts its line, or follows the token before it.
-        if (head < 0 && /(?:^|\n)\s*$/.test(text.slice(past, m.index))) head = m.index;
-      } else if (token === '{' && head >= 0) {
-        block = csharpExtensionBlockOf(text.slice(head, m.index).replace(CSHARP_BLOCK_TOKEN, (t) => (t === 'extension' ? t : ' ')), lineAt(head));
-        depth = 1;
-        head = -1;
-      } else if (/[{};]/.test(token[0]!)) {
-        head = -1;
-      }
-      past = m.index + token.length;
+    for (const n of context.getNodesInFile(filePath)) {
+      const head = csharpRecordedHead(n);
+      if (head === undefined) continue;
+      const block = { start: n.startLine, ...csharpBlockReceiver(n, head, context) };
+      for (let line = n.startLine; line <= n.endLine; line++) at[line] = block;
     }
     return at;
   });
 }
 
-/** The block a C# header, `extension<T>(T x) where T : Cart`, opens; undefined when it is no such header. */
-function csharpExtensionBlockOf(header: string, start: number): CsharpExtensionBlock | undefined {
-  const m = /^extension\s*(?:<([\s\S]*?)>)?\s*\(([\s\S]*?)\)\s*((?:where\b[\s\S]*)?)$/.exec(header);
-  if (!m || m[2]!.split('(').length !== m[2]!.split(')').length) return undefined;
-  const parameter = m[2]!.replace(/\s+/g, ' ').trim();
-  const receiver = /[\w>\])?] ?@?\b([A-Za-z_]\w*)$/.exec(parameter)?.[1] ?? '';
+/** What the first parameter of a block member's head, `this T x`, says of `x`. */
+function csharpBlockReceiver(member: Node, head: string, context: ResolutionContext): Omit<CsharpExtensionBlock, 'start'> {
+  const self = /^this (.+)$/.exec(splitCppTopLevel(cppParenListIn(head, 0, member.name) ?? '')[0] ?? '')?.[1] ?? '';
+  const receiver = /@?\b([A-Za-z_]\w*)$/.exec(self)?.[1] ?? '';
   const raw = receiver === '' ? undefined
-    : buildLocalReceiverTypePatterns('csharp', receiver).map((p) => p.exec(`${parameter})`)?.[1]).find((t) => t !== undefined);
+    : buildLocalReceiverTypePatterns('csharp', receiver).map((p) => p.exec(`${self})`)?.[1]).find((t) => t !== undefined);
   const written = raw === undefined ? null : normalizeInferredTypeName(raw);
-  // (The header is no declaration `typeParameterBound` reads.)
-  const bound = written !== null && new RegExp(`(?:^|,)\\s*(?:\\[[^\\]]*\\]\\s*)?${written}\\s*(?:,|$)`).test(m[1] ?? '')
-    ? new RegExp(`\\bwhere\\s+${written}\\s*:\\s*(?:(?:class|struct|notnull|unmanaged)\\b\\??\\s*,\\s*)?([A-Z][\\w.]*)`).exec(m[3]!)?.[1] : undefined;
-  return { start, receiver, written, type: bound === undefined ? written : normalizeInferredTypeName(bound) };
+  // (An array of `T`, read as `T`, is not what bounds it.)
+  const bound = written === null || /\]\??\s*@?\w+$/.test(self) ? undefined : typeParameterBoundIn(written, [member], context);
+  return { receiver, written, type: bound ? normalizeInferredTypeName(bound) : written };
 }
 
 /**
@@ -29036,10 +29005,10 @@ function csharpExtensionBlockOf(header: string, start: number): CsharpExtensionB
  * a block, which its own members are in scope for.
  */
 function withoutCsharpBlockMembers(methods: Node[], context: ResolutionContext, bare?: UnresolvedRef): Node[] {
-  if (methods.length < 2 || !methods.some((m) => m.language === 'csharp')) return methods;
+  if (methods.length < 2 || !methods.some((m) => csharpRecordedHead(m) !== undefined)) return methods;
   if (bare?.language === 'csharp' && csharpExtensionBlocks(bare.filePath, context)[bare.line]) return methods;
-  const others = methods.filter((m) => m.language !== 'csharp' || csharpExtensionBlocks(m.filePath, context)[m.startLine] === undefined);
-  return others.length > 0 && others.length < methods.length ? others : methods;
+  const others = methods.filter((m) => csharpRecordedHead(m) === undefined);
+  return others.length > 0 ? others : methods;
 }
 
 /**
@@ -29202,7 +29171,7 @@ export function inferLocalReceiverType(
 
   const callIdx = Math.max(0, Math.min(lines.length - 1, ref.line - 1));
   // A member of a C# `extension(T x) { … }` block calls on the block's `x`, and
-  // a property there, which is no function, sees nothing above the block.
+  // a property there, which is no function, sees nothing above itself.
   const block = ref.language === 'csharp' ? csharpExtensionBlocks(ref.filePath, context)[ref.line] : undefined;
   const startIdx = componentScoped
     ? 0
@@ -29347,15 +29316,8 @@ export function inferLocalReceiverType(
       return own !== null || ownFrom <= startIdx ? own : scan(key, startIdx, ownFrom - 1);
     }
     const found = scan(key, startIdx, callIdx);
-    if (!block || block.receiver !== scanReceiver || (found !== null && found !== block.written)) return found;
-    // A type the project declares nothing of types `x` for a classic extension
-    // method that takes it (`target.AppendJoin(…)` in a block on
-    // `StringBuilder`). For any other call it leaves `x` untyped where no line
-    // of the member types it, as before: `request.CreateResponse(…)` in a block
-    // on `HttpRequestMessage` is the one `CreateResponse` of the project.
-    const called = ref.referenceName.startsWith(`${scanReceiver}.`) ? ref.referenceName.slice(scanReceiver.length + 1) : '';
-    return block.type === null || context.getNodesByName(block.type).some(isMethodOwnerKind) ||
-      (/^\w+$/.test(called) && matchCsharpExtensionCall(block.type, called, ref, context)) ? block.type : found;
+    // (A block written on one line has its header on the member's, with the type found there.)
+    return block?.receiver === scanReceiver && (found === null || found === block.written) ? block.type : found;
   }
 
   // Nearest declaration wins: scan backward from the call to the scope start.
@@ -34149,12 +34111,13 @@ function csharpArgumentsFit(params: CsharpParameter[], args: string[]): boolean 
   });
 }
 
-/** Whether the arguments at a C# call site can bind to `method`'s own parameters; false for what is no call or can't be read. */
+/** Whether the arguments at a C# call site can bind to `method`'s parameters past its `this`; false for what is no call or can't be read. */
 function csharpCallFits(method: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   const list = cppParenListAfter(ref.filePath, ref.line, Math.max(0, ref.column), method.name, context);
   const params = csharpParameters(method, context);
   return list !== null && params !== null &&
-    csharpArgumentsFit(params, list.trim() === '' ? [] : splitCppTopLevel(cppWithoutComments(list)));
+    csharpArgumentsFit(isCsharpExtensionMethod(method, context) ? params.slice(1) : params,
+      list.trim() === '' ? [] : splitCppTopLevel(cppWithoutComments(list)));
 }
 
 /**
@@ -42271,7 +42234,8 @@ function overloadSetOf(id: string, context: ResolutionContext): { name: string; 
   const siblings = (others.some((n) => n.id === self.id) ? others : every).filter((n) => n.id !== self.id);
   if (siblings.length === 0) return null;
   const arity = (n: Node): Arity => {
-    const list = cppParenListAfter(n.filePath, n.startLine, 0, name, context);
+    const recorded = csharpRecordedHead(n);
+    const list = recorded === undefined ? cppParenListAfter(n.filePath, n.startLine, 0, name, context) : cppParenListIn(recorded, 0, name);
     if (list === null) return null;
     const params = splitCppTopLevel(list).filter((p) => p !== '' && p !== 'void');
     const pack = (p: string) => /\.\.\.|\bparams\s|\bvararg\s/.test(p.replace(/<[^<>]*>/g, ''));

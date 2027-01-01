@@ -71,16 +71,14 @@ A file it hands back (one with an error and a character outside ASCII) is then r
 
 ## Known limits
 
-- A call of a member an `extension` block declares (`order.Ship(3)` for `extension(Order x) { void Ship(int n) … }`) is not
-  linked by the receiver's type. It links where no other method in the project has the name. Where another has, it links only
-  - through the block's class (`OrderTools.Ship(order, 3)`), or by its bare name in that class, when the class has no other
-    method of the name;
-  - by its bare name inside a block;
-  - on a receiver whose name shares a word with the block's class (`order` and `OrderTools`), when that class has no other
-    method of the name, the member takes the arguments, and no classic extension method for the receiver's type does.
+- A call of a member an `extension` block declares (`order.Ship(3)` for `extension(Order x) { void Ship(int n) … }`) links
+  by the receiver's type, as one of a classic extension method does. Where another method has the name, the block's member
+  still gives way to it (`withoutCsharpBlockMembers` in `src/resolution/name-matcher.ts`):
+  - to a method of the block's own class, even when only the member takes the arguments;
+  - to any other method on a receiver nothing types, unless the receiver's name shares a word with the block's class
+    (`order` and `OrderTools`) and the member takes the arguments.
 
-  Every other call stays the other method's, as if the block were not there (`withoutCsharpBlockMembers` in
-  `src/resolution/name-matcher.ts`), even when its arguments fit the block's member.
+  A bare name inside a block is not held to this.
 - A directive after a no-break space, an ideographic space or a form feed is not blanked, and 0.25.2 then reads the file
   without an error and skips the `#else` branch; none of 7,062 real files has one.
 - `Repo.Query<(int Id, string N)>(s)`, `Repo.Get<T>(c)!(3)` and `Repo.Load<T>(s)!["a"]` no longer make a reference to the
@@ -119,10 +117,10 @@ in 84 of the 130.
 - `x is Mode.On` is an `is_expression` with a type on its right, and `(T)Json.Read<T>(s)` a cast around a generic call:
   the type each starts with is still referenced.
 - `extension(T x) { … }` is a block of its own with a `receiver_parameter`. It makes no node; the class around it
-  references `T`. So the resolver reads the header from the file's text to know what a member's `x` is
-  (`csharpExtensionBlocks` in `src/resolution/name-matcher.ts`): its own block's `T`, or the bound of a type parameter.
-  When the project declares no such type, `x` has it only for a call of a classic extension method that takes it, and is
-  untyped otherwise, as it was.
+  references `T`. Each method and property in it is recorded with the head the compiler gives it, `Ship(this Order x, int n)`
+  (`src/extraction/csharp-head-record.ts`), and the resolver reads that in place of the member's own lines: for its
+  parameters, for its type parameters, and for what `x` is inside it. The record is in `typeParameters`; the viewer and
+  `codegraph query --json` leave it out.
 - `///` lines in a row are one `documentation_comment`, not a `comment` each; the extractor splits it at its lines.
 - `namespace A.B;` holds the rest of the file; the symbol still ends at its `;`.
 

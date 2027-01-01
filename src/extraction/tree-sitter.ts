@@ -55,6 +55,7 @@ import { pushAll } from '../utils';
 import { indexedMemberName } from '../search/object-member-names';
 import { importTypeModule, importTypeRecord } from './import-type-record';
 import { crystalCallRecord, crystalDefRecord, recordCrystalTypeHead } from './languages/crystal';
+import { csharpHeadRecord } from './csharp-head-record';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -2550,6 +2551,10 @@ export class TreeSitterExtractor {
     if (this.language === 'crystal') {
       const takes = crystalDefRecord(node);
       if (takes) newNode.typeParameters = takes;
+    }
+    if (this.newerCsharp && (kind === 'method' || kind === 'property')) {
+      const head = csharpHeadRecord(node, name, this.source);
+      if (head) newNode.typeParameters = head;
     }
 
     this.nodes.push(newNode);

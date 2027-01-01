@@ -62,4 +62,20 @@ describe('codegraph query — score rendering (#1045)', () => {
     expect(parsed.length).toBeGreaterThan(0);
     expect(typeof parsed[0].score).toBe('number');
   });
+
+  it('--json leaves out what the resolver keeps on a member of a C# `extension` block', async () => {
+    fs.writeFileSync(
+      path.join(tempDir, 'src/Tokens.cs'),
+      'public static class Tokens\n{\n    extension(Token t)\n    {\n        public void parseToken(int n) { }\n        public int parseTokenCount => 1;\n    }\n}\n',
+    );
+    const cg = CodeGraph.openSync(tempDir);
+    await cg.sync();
+    expect(cg.getNodesInFile('src/Tokens.cs').filter((n) => n.typeParameters?.[0] === 'csharp:head').map((n) => n.kind)).toEqual(['method', 'property']);
+    cg.close();
+
+    const nodes = (JSON.parse(query(tempDir, ['-l', '9', '--json'])) as Array<{ node: { name: string; language: string } }>)
+      .map((r) => r.node).filter((n) => n.language === 'csharp');
+    expect(nodes.map((n) => n.name).sort()).toEqual(['parseToken', 'parseTokenCount']);
+    for (const n of nodes) expect(n).not.toHaveProperty('typeParameters');
+  });
 });

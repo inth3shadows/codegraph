@@ -23,6 +23,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { isTestFile, kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-utils';
 import { parseQuery, boundedEditDistance, type ParsedQuery } from '../search/query-parser';
 import { isGeneratedFile } from '../extraction/generated-detection';
+import { CSHARP_HEAD_MARK } from '../extraction/csharp-head-record';
 import { splitIdentifierSegments } from '../search/identifier-segments';
 import { isModuleKey, referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './reference-tail';
 import { OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
@@ -6331,16 +6332,23 @@ export class QueryBuilder {
       const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
-        .prepare(`SELECT file_path, name, SUM(language = 'python' AND kind IN ('function', 'method')) AS python_defs
+        .prepare(`SELECT file_path, name, SUM(language = 'python' AND kind IN ('function', 'method')) AS python_defs,
+                         CASE WHEN SUM(language = 'csharp' AND type_parameters LIKE '["${CSHARP_HEAD_MARK}"%') > 0
+                              THEN GROUP_CONCAT(qualified_name || COALESCE(type_parameters, ''), char(1) ORDER BY start_line, start_column) END AS csharp_defs
                     FROM nodes WHERE file_path IN (${placeholders}) AND NOT ${OBJECT_DATA_MEMBER_SQL} GROUP BY file_path, name`)
-        .all(...chunk) as Array<{ file_path: string; name: string; python_defs: number }>;
+        .all(...chunk) as Array<{ file_path: string; name: string; python_defs: number; csharp_defs: string | null }>;
       // NUL-joined: a path or a symbol name can contain a space, never a NUL.
       // A Python name a file defines more than once (typing.overload stubs and
       // the def below them) also counts its defs, behind a \u0001 in the file's
       // half: adding or removing the implementation moves every call to the
       // name (#2963) while the set of names stays the same.
+      // So does a C# name a member of an `extension` block has: with the class
+      // of each definition in the file, in order, and the head recorded for a
+      // block's. A method moved into a block or out of it, or a block put on
+      // another type, moves calls of the name and changes no name.
       for (const row of rows) {
-        const file = row.python_defs > 1 ? `${row.file_path}\u0001${row.python_defs}` : row.file_path;
+        const defs = row.csharp_defs ?? (row.python_defs > 1 ? row.python_defs : null);
+        const file = defs === null ? row.file_path : `${row.file_path}\u0001${defs}`;
         pairs.add(`${file}\0${row.name}`);
       }
     }

@@ -1940,7 +1940,9 @@ program
       const truncationMessage = `Results truncated at ${limit}; pass --limit to widen.`;
 
       if (options.json) {
-        console.log(JSON.stringify(results, null, 2));
+        // (What a C# node keeps there is the resolver's alone: extraction/csharp-head-record.ts.)
+        const shown = results.map((r) => (r.node.language === 'csharp' ? { ...r, node: { ...r.node, typeParameters: undefined } } : r));
+        console.log(JSON.stringify(shown, null, 2));
         if (truncated) console.error(truncationMessage);
       } else {
         if (results.length === 0) {

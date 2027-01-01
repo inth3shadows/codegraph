@@ -17,6 +17,7 @@
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { escapeRegExp } from '../utils';
+import { csharpRecordedHead } from '../extraction/csharp-head-record';
 import { nodesAroundLine } from './nodes-around';
 import { dropKernelSeamMemos, routedGate } from './kernel-route';
 
@@ -223,7 +224,9 @@ function declaredTypeParameters(node: Node, context: ResolutionContext): Readonl
   const names = new Map<string, string | undefined>();
   const lines = context.getFileLines?.(node.filePath) ?? context.readFile(node.filePath)?.split(/\r?\n/) ?? null;
   if (lines) {
-    const head = lines.slice(node.startLine - 1, Math.min(node.endLine, node.startLine - 1 + HEAD_LINES)).join('\n');
+    // (A member of a C# `extension` block has the block's own in the head recorded for it.)
+    const head = csharpRecordedHead(node) ??
+      lines.slice(node.startLine - 1, Math.min(node.endLine, node.startLine - 1 + HEAD_LINES)).join('\n');
     const at = nameIndex(head, node.name);
     // (C++ declares them only in a `template <…>` head, below: the `<…>` after
     // a C++ class's name is a specialization's arguments.)
