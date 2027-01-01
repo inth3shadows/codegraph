@@ -4982,6 +4982,8 @@ function of its inputs, so a fresh computation gives the same answer. Two are st
 `getInferScanStates` keeps its map in the context's file memo, and `memoPatterns` keeps the reference's FIFO
 cap of 8,192 keys in a thread-local cache.
 
+**Before the Rust resolver is used for C#**, `csharp_declaration_source` and `is_csharp_extension_method` (`nm_core_b.rs:1668`, `:1652`) must read the head recorded for a member of an `extension` block, and a call's recorded arguments must be read where its text is (`src/extraction/csharp-head-record.ts`, `csharp-call-record.ts`): the copies read neither.
+
 **Reused from main**: the regular expressions of `jsre`, the JavaScript string helpers of `jsstring` and
 `jstext`, `strip` (`stripCommentsForRegex`, `blankStringContents`), `nodes_around` (`nodesAroundLine`),
 `jspath::posix` (`basename`, `dirname`), the DataContext and the `Context` seam.

@@ -69,16 +69,38 @@ A file it hands back (one with an error and a character outside ASCII) is then r
 
 **The viewer** asks for `getParser('csharp')`, which is 0.23.5: its conditions and highlighting are as they were.
 
+## Calls of a member of an `extension` block
+
+To the compiler `void Ship(int n)` in `extension(Order x)` is the classic extension method `Ship(this Order x, int n)`, so a
+call (`order.Ship(3)`, `OrderTools.Ship(order, 3)`) links to it as to one. Where a block's member has the call's name, the
+resolver asks of it, and of each classic extension method of the name, whether the call can be of it
+(`withoutCsharpBlockMembers` in `src/resolution/name-matcher.ts`):
+
+- It is written on a value or on the method's class, by its name or a `using` alias. A static member of a block is also
+  reached on the type the block is for and on one that derives from it, and on any type for `extension<T>(T)`.
+- The method takes what it passes: so many arguments, by `out`, `ref` or `in` where the parameter says so, and by the names
+  they are given. In a block's member a text also fits no `char`, number or `bool`, a character no `string` or `bool`, and a
+  UTF-8 text (`"a"u8`) none of these and no `object`.
+
+The extractor records what a call passes from the syntax tree, in its reference's `candidates`
+(`src/extraction/csharp-call-record.ts`), so a bracket in a text misleads nothing. When no method is left, those outside
+blocks are, as if there were no block. When several are, a block's member gives way to a method outside blocks where the call
+stands in that very member, and where nothing types the receiver, unless only the block's class shares a word with the
+receiver's name (`order` and `OrderTools`). A name that is no call (`Run(OrderTools.Ship)`) means the class's own method
+before one of its blocks', except a bare name inside a block. With more than 500 methods of one name nothing is asked, and
+those outside blocks stay.
+
+Not every lookup asks this, so the answer is checked once more (`lookPastCsharpBlocks` in `src/resolution/index.ts`): if it is
+a block's member that does not take what the call passes, or if there is none though a block's member has the name, the call is
+looked up again as if blocks' members were not indexed. A call with nothing recorded is looked up that way at once: one in a
+file 0.23.5 reads, in Visual Basic or in F#. It links as it would without blocks, and never to a block's member.
+
 ## Known limits
 
-- A call of a member an `extension` block declares (`order.Ship(3)` for `extension(Order x) { void Ship(int n) … }`) links
-  by the receiver's type, as one of a classic extension method does. Where another method has the name, the block's member
-  still gives way to it (`withoutCsharpBlockMembers` in `src/resolution/name-matcher.ts`):
-  - to a method of the block's own class, even when only the member takes the arguments;
-  - to any other method on a receiver nothing types, unless the receiver's name shares a word with the block's class
-    (`order` and `OrderTools`) and the member takes the arguments.
-
-  A bare name inside a block is not held to this.
+- Of several methods that take as many arguments, the types of the arguments do not choose, but for the literals above. So it
+  is for classic methods.
+- When a classic method's parameters change and a block's member has its name, a call in another file keeps its link until that
+  file changes or the project is indexed again: C# nodes store no parameters.
 - A directive after a no-break space, an ideographic space or a form feed is not blanked, and 0.25.2 then reads the file
   without an error and skips the `#else` branch; none of 7,062 real files has one.
 - `Repo.Query<(int Id, string N)>(s)`, `Repo.Get<T>(c)!(3)` and `Repo.Load<T>(s)!["a"]` no longer make a reference to the

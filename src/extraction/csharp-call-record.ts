@@ -35,6 +35,11 @@ export function csharpCallRecord(call: SyntaxNode): string[] | undefined {
   return list ? [CSHARP_CALL_MARK, ...list.namedChildren.filter((c) => c.type === 'argument').map(argumentEntry)] : undefined;
 }
 
+/** The entries of a call's record, one an argument; undefined for a call without one. */
+export function csharpRecordedArguments(ref: { candidates?: string[] }): string[] | undefined {
+  return ref.candidates?.[0] === CSHARP_CALL_MARK ? ref.candidates.slice(1) : undefined;
+}
+
 /** The entry of one argument. */
 function argumentEntry(argument: SyntaxNode): string {
   const name = argument.childForFieldName('name')?.text.replace(/^@/, '');

@@ -32,6 +32,16 @@ export function csharpRecordedHead(node: Pick<Node, 'typeParameters'>): string |
   return record?.[0] === CSHARP_HEAD_MARK ? record[1] : undefined;
 }
 
+/** Whether the node is a member of an `extension` block. */
+export function isCsharpBlockMember(node: Pick<Node, 'typeParameters'>): boolean {
+  return csharpRecordedHead(node) !== undefined;
+}
+
+/** The type the block of its member `node` is for: its last name, '*' or '', as the record has it. */
+export function csharpRecordedBlockType(node: Pick<Node, 'typeParameters'>): string | undefined {
+  return isCsharpBlockMember(node) ? node.typeParameters![2] : undefined;
+}
+
 /** The record of the method or property `member`, called `name`; undefined when no `extension` block declares it. */
 export function csharpHeadRecord(member: SyntaxNode, name: string, source: string): string[] | undefined {
   const block = member.parent?.type === 'extension_body' ? member.parent.parent : null;

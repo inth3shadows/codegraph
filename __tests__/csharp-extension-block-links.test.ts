@@ -2,8 +2,9 @@
  * Calls around a C# 14 `extension(T x) { … }` block. Grammar 0.23.5 reads such
  * a block as one method named `extension` that starts at its header; 0.25.2
  * reads its members, and the block itself makes no node. What a call linked to
- * before must not change with that: `x` has the type of its own block's
- * header, not that of the first block in the class.
+ * before must not change with that, but where C# calls the block's member: `x`
+ * has the type of its own block's header, not that of the first block in the
+ * class.
  *
  * Every project here is indexed twice, the second time with
  * `CODEGRAPH_CSHARP_GRAMMAR=0.23.5`, which is how the links were.
@@ -251,27 +252,42 @@ describe('a method that an `extension` block declares another of the same name b
   const inClass = (body: string, name = 'E'): string => `public static partial class ${name}\n{\n${body}}\n`;
   const use = (call: string, parameter = 'Order o'): string => `public class Use\n{\n    void Go(${parameter}) { ${call} }\n}\n`;
 
-  /** Files, and the links of `Use.cs` (or the only file), which are 0.23.5's. */
-  const CASES: Record<string, [Record<string, string>, string[]]> = {
-    'the classic method first': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('o.Mix(3);') }, ['13 E::Mix@5']],
-    'the block first': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('o.Mix(3);') }, ['13 E::Mix@9']],
-    'the same arity': [{ 'Use.cs': ORDER + inClass(CLASSIC_INT + BLOCK) + use('o.Mix(3);') }, ['13 E::Mix@5']],
-    'the same arity, the block first': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC_INT) + use('o.Mix(3);') }, ['13 E::Mix@9']],
-    'through `?.`': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('o?.Mix(3);') }, ['13 E::Mix@5']],
-    'a receiver of unknown type': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('var q = Make(); q.Mix(3);') }, ['13 E::Mix@9']],
-    'a receiver named after the class': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('e.Mix(3);', 'Order e') }, ['13 E::Mix@5']],
-    'a receiver named after the class, the block first': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('e.Mix(3);', 'Order e') }, ['13 E::Mix@9']],
-    'another class': [{ 'Use.cs': ORDER + inClass(CLASSIC) + inClass(BLOCK, 'F') + use('o.Mix(3);') }, ['16 E::Mix@5']],
+  /** Files, the links of `Use.cs` where C# calls the block's member, for the rule above each, and the links 0.23.5 gave. */
+  const OF_THE_BLOCK: Record<string, [Record<string, string>, string[], string[]]> = {
+    // The classic one takes no argument.
+    'the classic method first': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('o.Mix(3);') }, ['13 E::Mix@8'], ['13 E::Mix@5']],
+    // The classic one takes no argument.
+    'the block first': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('o.Mix(3);') }, ['13 E::Mix@7'], ['13 E::Mix@9']],
+    // C# allows only one of two with the same parameters; the first declared is as good.
+    'the same arity, the block first': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC_INT) + use('o.Mix(3);') }, ['13 E::Mix@7'], ['13 E::Mix@9']],
+    // `?.` passes what `.` passes, and the classic one takes no argument.
+    'through `?.`': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('o?.Mix(3);') }, ['13 E::Mix@8'], ['13 E::Mix@5']],
+    // Whatever the receiver is, the classic one takes no argument.
+    'a receiver of unknown type': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('var q = Make(); q.Mix(3);') }, ['13 E::Mix@7'], ['13 E::Mix@9']],
+    // The receiver is a value, and the classic one takes no argument.
+    'a receiver named after the class': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('e.Mix(3);', 'Order e') }, ['13 E::Mix@8'], ['13 E::Mix@5']],
+    // The receiver is a value, and the classic one takes no argument.
+    'a receiver named after the class, the block first': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('e.Mix(3);', 'Order e') }, ['13 E::Mix@7'], ['13 E::Mix@9']],
+    // An extension method of any class in scope that takes the call is called, and E's takes no argument.
+    'another class': [{ 'Use.cs': ORDER + inClass(CLASSIC) + inClass(BLOCK, 'F') + use('o.Mix(3);') }, ['16 F::Mix@11'], ['16 E::Mix@5']],
+    // An extension method of any class in scope that takes the call is called, and E's takes no argument.
     'another file': [{
       'Order.cs': ORDER, 'A.cs': `namespace App;\n${inClass(BLOCK, 'F')}`, 'B.cs': `namespace App;\n${inClass(CLASSIC)}`,
       'Use.cs': `namespace App;\n${use('o.Mix(3);')}`,
-    }, ['4 E::Mix@4']],
+    }, ['4 F::Mix@6'], ['4 E::Mix@4']],
+    // Each call goes to the one that takes what it passes.
     'another part of the class': [{
       'Order.cs': ORDER, 'A.cs': `namespace App;\n${inClass(BLOCK)}`, 'B.cs': `namespace App;\n${inClass(CLASSIC)}`,
       'Use.cs': `namespace App;\n${use('o.Mix(3); E.Mix(o);')}`,
-    }, ['4 E::Mix@4', '4 E::Mix@4']],
+    }, ['4 E::Mix@6', '4 E::Mix@4'], ['4 E::Mix@4', '4 E::Mix@4']],
+    // Through the class the receiver is an argument, and the classic one takes no other.
+    'through the class, with one argument more': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('E.Mix(o, 3);') }, ['13 E::Mix@8'], ['13 E::Mix@5']],
+  };
+
+  /** Files, and the links of `Use.cs` (or the only file), which are 0.23.5's. */
+  const CASES: Record<string, [Record<string, string>, string[]]> = {
+    'the same arity': [{ 'Use.cs': ORDER + inClass(CLASSIC_INT + BLOCK) + use('o.Mix(3);') }, ['13 E::Mix@5']],
     'through the class': [{ 'Use.cs': ORDER + inClass(BLOCK + CLASSIC) + use('E.Mix(o);') }, ['13 E::Mix@9']],
-    'through the class, with one argument more': [{ 'Use.cs': ORDER + inClass(CLASSIC + BLOCK) + use('E.Mix(o, 3);') }, ['13 E::Mix@5']],
     'bare, in the class': [{ 'Use.cs': ORDER + inClass(`${CLASSIC}${BLOCK}    static void In(Order o) { Mix(o); }\n`) }, ['10 E::Mix@5']],
     'a static method, bare in the class': [{ 'Use.cs': ORDER + inClass(`${STATIC}${BLOCK}    static void In() { Mix(3); }\n`) }, ['10 E::Mix@5']],
     'a bare call through `using static`': [{
@@ -305,6 +321,12 @@ describe('a method that an `extension` block declares another of the same name b
     expect((await linksOf(files, '0.23.5'))['Use.cs']).toEqual(links);
   });
 
+  it.each(Object.keys(OF_THE_BLOCK))('gives way to the block\'s where only that takes the call: %s', async (title) => {
+    const [files, links, before] = OF_THE_BLOCK[title]!;
+    expect((await linksOf(files))['Use.cs']).toEqual(links);
+    expect((await linksOf(files, '0.23.5'))['Use.cs']).toEqual(before);
+  });
+
   it('is not what a bare call or a method group inside the block means', async () => {
     const links = await linksOf({
       'A.cs': `namespace App;\n${inClass('    public static void Read(this Order o, int n) { }\n')}`,
@@ -325,7 +347,7 @@ describe('a method that an `extension` block declares another of the same name b
     expect(links['Use.cs']).toEqual(['7 E::Read@8', '9 E::Read@7', '17 F::Read@18']);
   });
 
-  it('is no rival where it is the only method of the name, whatever type from outside the block extends', async () => {
+  it('is no rival where it is the only method of the name, whatever type from outside the block extends, but on a value of another type', async () => {
     const links = await linksOf({
       'Use.cs': `namespace App;\n${inClass(`    extension(Order x)
     {
@@ -338,7 +360,8 @@ describe('a method that an `extension` block declares another of the same name b
     }
 `)}`,
     });
-    expect(links['Use.cs']).toEqual(['6 E::Send@10', '11 E::Send@10']);
+    // (`x` on line 6 is an Order, which has no extension method for an HttpRequest.)
+    expect(links['Use.cs']).toEqual(['11 E::Send@10']);
   });
 
   it('is not what a receiver named after the block\'s class calls, when it is another class\'s', async () => {

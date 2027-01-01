@@ -5195,6 +5195,13 @@ export class QueryBuilder {
     return rows.map((r) => r.name);
   }
 
+  /** The name and the file of every member of a C# `extension` block (extraction/csharp-head-record.ts), decoding nothing else. */
+  getCsharpBlockMembers(): Array<{ name: string; filePath: string }> {
+    return this.db
+      .prepare(`SELECT DISTINCT name, file_path AS filePath FROM nodes WHERE language = 'csharp' AND type_parameters LIKE '["${CSHARP_HEAD_MARK}"%'`)
+      .all() as Array<{ name: string; filePath: string }>;
+  }
+
   /** The names of a language's nodes of the given kinds (repeats included), decoding nothing else. */
   getNodeNamesOfKinds(language: Language, kinds: readonly NodeKind[]): string[] {
     // `+language`: the kind index narrows further than the language one.
