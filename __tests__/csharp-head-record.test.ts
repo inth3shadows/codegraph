@@ -87,8 +87,11 @@ describe('the head recorded for a member of an `extension` block', () => {
     'a brace in an attribute': ['extension([Text("{")] Order x) { [Text("}")] public void Mix([Text("{ (")] int n) { } }', {
       Mix: ['Mix(this Order x, int n)', 'Order'],
     }],
-    'a default value that holds a brace': ['extension(Order x) { public void Mix(string open = "{", char close = \'}\') { } }', {
-      Mix: ['Mix(this Order x, string open = "{", char close = \'}\')', 'Order'],
+    'a default value, of which only that there is one counts': [`extension(Order x)
+    {
+        public void Mix(string open = "{", char close = ')', string path = @"C:\\", int n = /* ( */ 1 << 2, Map<int, string> map = default(Map<int, string>) /* ) */) { }
+    }`, {
+      Mix: ['Mix(this Order x, string open = _, char close = _, string path = _, int n = _, Map<int, string> map = _)', 'Order'],
     }],
     'text in text with braces, in a member before': [`extension(Order x)
     {

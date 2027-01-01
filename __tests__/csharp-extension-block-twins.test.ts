@@ -125,6 +125,12 @@ describe('a call links alike to a member of an `extension` block and to the clas
       links: ['5 E::Mix@6', '6 E::Mix@6', '7 E::Mix@6'],
       classic: { links: ['5 E::Mix@5', '6 E::Mix@6', '7 E::Mix@6'], rule: 'a bracket in a text opens nothing' },
     },
+    'past a default value that holds a bracket, a quote or a comma': {
+      e: inClass('E', block('Order o', 'public void Wrap(string open = "(") { }', 'public void Cut(char c = \')\', int n = 0) { }',
+        'public void Save(string path = @"C:\\", int n = 0) { }', 'public void Fill(int a = 1 << 2, string s = "a, b", int n = 0) { }')),
+      use: use('o.Wrap(); E.Wrap(o);', 'o.Cut(\'c\', 3);', 'o.Save("a", 3);', 'o.Fill(1, "a", 3);'),
+      links: ['5 E::Wrap@5', '5 E::Wrap@5', '6 E::Cut@6', '7 E::Save@7', '8 E::Fill@8'],
+    },
     'through the class': {
       e: inClass('E', method('Mix(this Order o)'), MIX),
       use: use('E.Mix(o); E.Mix(o, 3); E.Mix(o, "a", 3);'),

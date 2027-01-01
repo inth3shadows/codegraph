@@ -14,7 +14,8 @@
  * `['csharp:head', 'Create(int n)', 'Order']`. The last entry is the type the
  * block is for, by its last name: '*' for the block's own type parameter
  * (`extension<T>(T)`), which is any type, and '' for one without a name, an
- * array or a tuple.
+ * array or a tuple. A default value is written `_`: a call only asks whether
+ * there is one, and a bracket or a comma in it would mislead the reader.
  *
  * Only a file the newer grammar reads has such members: 0.23.5 takes a block
  * for a method named `extension`.
@@ -83,18 +84,21 @@ const listText = (list: SyntaxNode | null | undefined, source: string): string =
 /** What may stand in a head and is no part of it: comments, attributes, and directives (`#pragma`, whose `#` is a node of its own). */
 const BESIDE_THE_HEAD = /^(?:comment|documentation_comment|attribute_list|#|preproc_\w+)$/;
 
-/** A part of a head on one line, without what is no part of it. */
+/** A part of a head on one line, without what is no part of it, a parameter's default value as `_`. */
 function headText(node: SyntaxNode, source: string): string {
   let text = '';
   let from = node.startIndex;
   const walk = (parent: SyntaxNode): void => {
+    let isDefault = false;
     for (const child of childrenOf(parent)) {
-      if (!BESIDE_THE_HEAD.test(child.type)) {
-        walk(child);
+      const beside = BESIDE_THE_HEAD.test(child.type);
+      if (beside || isDefault) {
+        text += `${source.slice(from, child.startIndex)}${beside ? ' ' : '_'}`;
+        from = child.endIndex;
         continue;
       }
-      text += `${source.slice(from, child.startIndex)} `;
-      from = child.endIndex;
+      isDefault = parent.type === 'parameter' && child.type === '=';
+      walk(child);
     }
   };
   walk(node);
