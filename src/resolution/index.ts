@@ -133,6 +133,8 @@ const SCOPED_CHAIN_LANGUAGES = new Set(['rust']);
 
 /** Languages whose `this.m()` the extractor records by the bare method name (isJsThisCall). */
 const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro']);
+/** The languages whose calls carry a record the resolver reads (isResolverRecord) in their reference, which the edge keeps. */
+const CALL_RECORD_LANGUAGES: ReadonlySet<string> = new Set(['crystal', 'tcl', 'haskell', 'csharp', 'razor']);
 
 /** The extractor's chained-receiver encoding: `<inner>().<method>`. */
 const CHAIN_SHAPE = /^(.+)\(\)\.(\w+)$/;
@@ -2795,7 +2797,9 @@ export class ReferenceResolver {
           // receiver and its arguments, and a Tcl call's lookup chain
           // (extraction/tcl-chain.ts), and where a Haskell call's local definition
           // starts: without it the call links nothing, or another definition.
-          ...(recordedImportType(ref.original) || ((ref.original.language === 'crystal' || ref.original.language === 'tcl' || ref.original.language === 'haskell') && isResolverRecord(ref.original.candidates)) ? { refCandidates: ref.original.candidates } : {}),
+          // And what a C# call passes (csharp-call-record.ts), also in a Razor
+          // page's `@code`, which the C# extractor reads.
+          ...(recordedImportType(ref.original) || (CALL_RECORD_LANGUAGES.has(ref.original.language) && isResolverRecord(ref.original.candidates)) ? { refCandidates: ref.original.candidates } : {}),
           // Uniform marker for function-as-value edges (#756), regardless of
           // which strategy resolved them (import vs matchFunctionRef) — lets
           // tooling label "callback registration" and lets validation diff

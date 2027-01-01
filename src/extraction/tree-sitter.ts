@@ -56,6 +56,7 @@ import { indexedMemberName } from '../search/object-member-names';
 import { importTypeModule, importTypeRecord } from './import-type-record';
 import { crystalCallRecord, crystalDefRecord, recordCrystalTypeHead } from './languages/crystal';
 import { csharpHeadRecord } from './csharp-head-record';
+import { csharpCallRecord } from './csharp-call-record';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -7723,12 +7724,14 @@ export class TreeSitterExtractor {
     }
 
     if (calleeName) {
+      const passes = this.newerCsharp ? csharpCallRecord(node) : undefined;
       this.unresolvedReferences.push({
         fromNodeId: callerId,
         referenceName: calleeName,
         referenceKind: 'calls',
         line: refStart.row + 1,
         column: refStart.column,
+        ...(passes ? { candidates: passes } : {}),
       });
     }
   }
